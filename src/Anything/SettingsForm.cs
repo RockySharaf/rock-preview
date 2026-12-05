@@ -500,7 +500,7 @@ internal sealed partial class SettingsForm : Form
             status = index.UsesService && outdated && !store ? "On, through an older version of the Rock Preview Service. Update it to this one for its fixes; Windows asks for permission once."
                 : index.UsesService ? "On: the Rock Preview Service reads your drives, so every change shows up at once."
                 : index.IsElevated ? "On, because Rock Preview runs as administrator."
-                : store ? "Off in the Microsoft Store version: it builds its index by scanning folders, which takes longer the first time. Once it's built, searches are fast."
+                : store ? "Off in the Microsoft Store version: it builds its index by scanning folders. New files still show up at once, but each start reads the drives again to catch up."
                 : service && !index.ScansInsteadOfReading ? "Ready: the Rock Preview Service is installed. None of the drives searched now is one it reads (a local NTFS drive); network, FAT32 and exFAT drives are scanned."
                 : service && outdated ? "The Rock Preview Service isn't answering. Updating it usually brings it back; Windows asks for permission once."
                 : service ? "The Rock Preview Service isn't answering. Restarting the PC usually brings it back."
@@ -601,11 +601,16 @@ internal sealed partial class SettingsForm : Form
             return (!index.ScansInsteadOfReading
                 ? "Ready: the Rock Preview Service is installed. None of the drives searched now is one it reads (a local NTFS drive); network, FAT32 and exFAT drives are scanned."
                 : "The Rock Preview Service isn't answering. Restarting the PC usually brings it back.", null);
+        // Scanning keeps up with changes as they happen; what it can't skip is the first index and reading the drives again
+        // at each start (nothing follows them while Rock Preview is closed).
         if (_app.IndexHelperNeedsAdministrator)
-            return ("Off: instant indexing needs a Windows account that is an administrator. This version scans folders instead, which is slower the first time.", null);
+            return ("Off: instant indexing needs a Windows account that is an administrator. This version scans folders instead: new files still show up at once, " +
+                    "but each start reads your drives again to catch up, which takes a while on a big drive.", null);
         if (!on)
-            return ("Off: this version builds its index by scanning folders, which is slower the first time. If you turn it on, Windows asks for permission each time Rock Preview starts, " +
-                    "and a small helper then reads the drives in seconds until you exit Rock Preview. The window stays a normal app, so dragging files in keeps working.",
+            return ("Off: Rock Preview scans folders to build its index. New, changed and deleted files still show up at once, but the first index takes longer, " +
+                    "and each time Rock Preview starts it reads your drives again to catch up (a few minutes on a big drive; searches work meanwhile). " +
+                    "If you turn it on, Windows asks for permission each time Rock Preview starts, and a small helper then reads the drives in seconds until you exit Rock Preview. " +
+                    "The window stays a normal app, so dragging files in keeps working.",
                 Do("Turn on", _app.TurnOnIndexHelper));
         return _app.HelperState switch
         {

@@ -12,8 +12,9 @@ namespace Anything;
 /// administrator rights (Microsoft refused allowElevation on 2026-11-24), so its window never restarts elevated and it
 /// indexes by scanning folders, unless its opt-in helper (<see cref="IndexHelper"/>, started elevated through
 /// shell:AppsFolder with Windows' permission) or a service Setup installed reads the drives for it. Windows starts it with
-/// Windows through the package's startup task, and its restarts go through its app alias, which starts it inside its
-/// package.
+/// Windows through the package's startup task (off unless turned on; the first window offers it once), and again after a
+/// Store update (<see cref="RegisterRestartAfterUpdate"/>); its own restarts go through its app alias, which starts it
+/// inside its package.
 /// </summary>
 internal static class StorePackage
 {
@@ -78,6 +79,22 @@ internal static class StorePackage
     }
 
     static bool IsOn(StartupTaskState state) => state is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
+
+    /// <summary>
+    /// A Store update closes Rock Preview to replace its files; registered, Windows starts it again afterwards in the tray
+    /// (-startup: no window, and the helper's question waits for one). Not after a crash, a hang or a restart of the PC:
+    /// the startup task does that when it's on, and two starts would show a window (a forwarded -startup isn't the first).
+    /// </summary>
+    public static void RegisterRestartAfterUpdate()
+    {
+        try { RegisterApplicationRestart("-startup", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT); }
+        catch (Exception) { }
+    }
+
+    const uint RESTART_NO_CRASH = 1, RESTART_NO_HANG = 2, RESTART_NO_REBOOT = 8;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterApplicationRestart(string commandLine, uint flags);
 
     /// <summary>Waits for Windows' answer on a pool thread (it never needs the UI thread, and the setting is applied at once).</summary>
     static T Wait<T>(Func<Task<T>> work) => Task.Run(work).GetAwaiter().GetResult();

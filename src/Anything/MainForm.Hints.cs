@@ -264,6 +264,52 @@ internal sealed partial class MainForm
         _elevatedBar.Visible = true;
     }
 
+    // ---- starting with Windows (the Store copy) ----------------------------------------------------
+
+    readonly FlowLayoutPanel _startupBar = new();
+    readonly Label _startupText = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 2, 6, 2) };
+    readonly LinkLabel _startupTurnOn = new() { AutoSize = true, Text = "Turn on", Margin = new Padding(0, 2, 12, 2) };
+    // Shown once ever, so it says no for good rather than promising a later (as the thumbnails bar does).
+    readonly LinkLabel _startupNoThanks = new() { AutoSize = true, Text = "No thanks", Margin = new Padding(0, 2, 0, 2) };
+    readonly LinkLabel _startupDismiss = new() { AutoSize = true, Text = "Dismiss", Margin = new Padding(0, 2, 0, 2), Visible = false };
+
+    void BuildStartupBar()
+    {
+        _startupBar.Dock = DockStyle.Top;
+        _startupBar.AutoSize = true;
+        _startupBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        _startupBar.WrapContents = true;
+        _startupBar.Padding = new Padding(6, 3, 6, 3);
+        _startupBar.BackColor = SystemColors.Info;
+        _startupBar.ForeColor = SystemColors.InfoText;
+        ExplorerTheme.StyleBarLinks(_startupBar);
+        _startupTurnOn.LinkClicked += (_, _) =>
+        {
+            if (_app.AnswerStartupOffer(turnOn: true)) { _startupBar.Visible = false; return; }
+            // Turned off in Task Manager, Windows keeps it off: only the user can turn it on again there.
+            _startupText.Text = "Windows has Rock Preview turned off in Task Manager › Startup apps. Turn it on there.";
+            _startupTurnOn.Visible = _startupNoThanks.Visible = false;
+            _startupDismiss.Visible = true;
+        };
+        _startupNoThanks.LinkClicked += (_, _) => { _app.AnswerStartupOffer(turnOn: false); _startupBar.Visible = false; };
+        _startupDismiss.LinkClicked += (_, _) => _startupBar.Visible = false;
+        _startupBar.Controls.AddRange([_startupText, _startupTurnOn, _startupNoThanks, _startupDismiss]);
+        _startupBar.Visible = false;
+    }
+
+    /// <summary>
+    /// The Store copy doesn't start with Windows unless that is turned on, so after each restart of the PC the shortcut
+    /// does nothing until Rock Preview is opened, which then reads the drives again first. The first window of a run
+    /// offers it in a bar, once ever, answered or not (<see cref="AnythingApp.TakeStartupOffer"/>).
+    /// </summary>
+    void ShowStartupOfferOnce()
+    {
+        if (!_app.TakeStartupOffer()) return;
+        string key = _app.ActiveHotkey ?? "the shortcut";
+        _startupText.Text = $"Start Rock Preview when Windows starts, so {key} works right away and your drives are already caught up? It waits in the tray.";
+        _startupBar.Visible = true;
+    }
+
     // ---- keeping thumbnails on disk ----------------------------------------------------------------
 
     readonly FlowLayoutPanel _thumbStoreBar = new();

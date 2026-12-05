@@ -18,6 +18,7 @@ internal static unsafe partial class Native
     public const uint FSCTL_QUERY_USN_JOURNAL = 0x000900F4;
 
     public const int ERROR_FILE_NOT_FOUND = 2;
+    public const int ERROR_PATH_NOT_FOUND = 3;
     public const int ERROR_ACCESS_DENIED = 5;
     public const int ERROR_NO_MORE_FILES = 18;
     public const int ERROR_HANDLE_EOF = 38;
@@ -92,6 +93,14 @@ internal static unsafe partial class Native
 
     /// <summary><see cref="TryGetMetadata(string, out FileAttributes, out long, out long, out long)"/> with date accessed too.</summary>
     public static bool TryGetMetadata(string path, out FileAttributes attributes, out long size, out long modified, out long created, out long accessed)
+        => TryGetMetadata(path, out attributes, out size, out modified, out created, out accessed, out _);
+
+    /// <summary>
+    /// <see cref="TryGetMetadata(string, out FileAttributes, out long, out long, out long, out long)"/>; on failure
+    /// <paramref name="error"/> is the Win32 error (ERROR_FILE_NOT_FOUND: gone; ERROR_PATH_NOT_FOUND: a folder above it gone).
+    /// </summary>
+    public static bool TryGetMetadata(string path, out FileAttributes attributes, out long size, out long modified, out long created, out long accessed,
+        out int error)
     {
         if (GetFileAttributesEx(LongPath(path), 0, out var d))
         {
@@ -100,8 +109,10 @@ internal static unsafe partial class Native
             modified = d.LastWriteTime;
             created = d.CreationTime;
             accessed = d.LastAccessTime;
+            error = 0;
             return true;
         }
+        error = Marshal.GetLastPInvokeError();
         attributes = 0; size = 0; modified = 0; created = 0; accessed = 0;
         return false;
     }

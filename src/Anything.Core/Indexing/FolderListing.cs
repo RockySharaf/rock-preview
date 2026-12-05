@@ -435,11 +435,10 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
     // ---- what a watcher doesn't do ----
 
     /// <summary>
-    /// Every 30 seconds, what the index does for its roots: a folder whose watcher was turned off after repeated errors is
-    /// read again once that pause is over, which watches it again; one that couldn't be read is read once it answers; a
-    /// share is read again once its last read is older than Settings' rescan interval (its change notifications can miss
-    /// changes); a drive let go of for an eject is taken back once the eject didn't happen, or a minute on; and the
-    /// removed slots rescans leave behind are reclaimed.
+    /// Every 30 seconds, what the index does for its roots: a folder whose watcher failed is watched again once it is time
+    /// to try, then read again; one that couldn't be read is read once it answers; a share is read again once its last read
+    /// is older than Settings' rescan interval (its change notifications can miss changes); a drive let go of for an eject
+    /// is taken back once the eject didn't happen, or a minute on; and the removed slots rescans leave behind are reclaimed.
     /// </summary>
     void CheckRoots()
     {
@@ -461,7 +460,7 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
                     // An eject watch that couldn't be set up (its card reader was empty) or ended (its drive went away): again.
                     if (r.Status == RootStatus.Ready) WatchRemoval(root);
                     if (Volatile.Read(ref r.ScanBusy) != 0) continue;
-                    if (r.WatcherDue) Read(root); // changes went unseen meanwhile
+                    if (r.WatcherDue) WatchAgain(root);
                     else if (r.Status == RootStatus.Offline || root.Problem != null) ReadIfBack(root);
                     else if (r.IsNetwork && r.Status == RootStatus.Ready && _networkRescanMinutes > 0 && r.LastScanUtc > 0)
                     {
@@ -474,6 +473,24 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
             }
             catch (Exception) { /* looked at again on the next check */ }
         }
+    }
+
+    /// <summary>
+    /// A folder whose watcher failed (or couldn't be made) is watched again on a pool thread (making one on a share that
+    /// doesn't answer can take twenty seconds), and read again once it is: changes went unseen meanwhile.
+    /// </summary>
+    void WatchAgain(ListedRoot root)
+    {
+        if (Interlocked.Exchange(ref root.Probing, 1) != 0) return;
+        Task.Run(() =>
+        {
+            try
+            {
+                if (!_disposed && root.Indexer.TryWatchNow()) Read(root);
+            }
+            catch (Exception) { /* looked at again on the next check */ }
+            finally { Volatile.Write(ref root.Probing, 0); }
+        });
     }
 
     /// <summary>

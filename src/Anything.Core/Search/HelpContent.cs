@@ -64,8 +64,9 @@ public static class HelpContent
     static HelpEntry Key(string[] keys, string text) => new(keys, text, [], HelpInsert.None);
 
     /// <summary>The Store copy's opt-in helper, which reads the drives until Rock Preview exits (Windows asks at each start).</summary>
-    static HelpEntry InstantIndexingInTheStore => Row("Instant indexing", "Off unless you turn it on in Settings › Indexing; without it, " +
-        "folders are scanned, which is slower the first time. Once it's on, Windows asks for permission each time Rock Preview " +
+    static HelpEntry InstantIndexingInTheStore => Row("Instant indexing", "Off unless you turn it on in Settings › Indexing. Without it, " +
+        "folders are scanned: new and changed files still show up at once, but the first index takes longer and each start reads " +
+        "your drives again to catch up. Once it's on, Windows asks for permission each time Rock Preview " +
         "starts (started with Windows, when you first open its window). A small helper then reads your drives until you exit " +
         "Rock Preview: closing the window to the tray keeps it running. The window stays a normal app, so you can still drag " +
         "files in.");

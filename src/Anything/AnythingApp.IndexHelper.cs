@@ -61,6 +61,28 @@ internal sealed partial class AnythingApp
 
     bool StoreCopyScans => StorePackage.IsInstalled && !IsDemo && !IndexManager.IsElevated;
 
+    // ---- the yellow bar offering it ----
+
+    /// <summary>The starts on which the Store copy's bar offering instant indexing may show; after that only Settings › Indexing offers it.</summary>
+    public const int StoreIndexingBarStarts = 3;
+
+    bool _storeIndexingBarCounted;
+
+    /// <summary>The bar's Not now: gone from every window until Rock Preview starts again (not saved).</summary>
+    public bool StoreIndexingBarSnoozed { get; set; }
+
+    /// <summary>The bar may show on this start: one of its first 3 (this one, once it has shown, stays one).</summary>
+    public bool StoreIndexingBarDue => _storeIndexingBarCounted || Settings.StoreIndexingBarRuns < StoreIndexingBarStarts;
+
+    /// <summary>The bar shows: this start counts as one of its 3, once.</summary>
+    public void StoreIndexingBarShown()
+    {
+        if (_storeIndexingBarCounted) return;
+        _storeIndexingBarCounted = true;
+        Settings.StoreIndexingBarRuns++;
+        Settings.Save();
+    }
+
     /// <summary>
     /// Before the index's first start: with the switch on and a window about to open, its first run plans the drives only
     /// once Windows' answer is in, rather than scan them and read them all over again a moment later.

@@ -3550,9 +3550,9 @@ internal sealed class ContentFollower : IDisposable
         }
         if (phase == ContentPhase.UpToDate && _lastPhase != ContentPhase.UpToDate && Reads - _readsAtUpToDate >= 2000 && !_inline)
         {
-            // A first pass is done: give back what it used (the same compacting GC as IndexManager after its scans).
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            // A first pass is done: give back what it used (as IndexManager does after its scans, so watched folders aren't
+            // stopped long enough to overflow).
+            MemoryRelease.Release();
         }
         if (phase == ContentPhase.UpToDate) _readsAtUpToDate = Reads;
         _lastPhase = phase;

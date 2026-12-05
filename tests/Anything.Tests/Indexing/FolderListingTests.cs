@@ -540,38 +540,59 @@ public sealed class FolderListingTests : IDisposable
     }
 
     [Fact]
-    public void Watcher_turned_off_after_repeated_errors_is_watched_again_once_its_pause_is_over()
+    public void Overflows_read_the_folder_again_and_leave_its_watcher_on()
     {
         using var listing = Listed([_root], Settings());
         var root = listing.Indexers[0];
-        var onError = typeof(FolderIndexer).GetMethod("OnWatcherError", BindingFlags.NonPublic | BindingFlags.Instance);
-        var retryAfter = typeof(FolderIndexer).GetField("_watcherRetryAfter", BindingFlags.NonPublic | BindingFlags.Instance);
-        Assert.NotNull(onError);
-        Assert.NotNull(retryAfter);
 
-        // Two errors close together (a burst of changes overflowing its buffer, twice): each reads the folder again, and
-        // the second turns the watcher off for ten minutes.
+        // Two overflows close together (a burst of changes overflowing its buffer, twice): each reads the folder again,
+        // and the watcher, which keeps running through an overflow, stays.
         for (int i = 0; i < 2; i++)
         {
             int reads = listing.ReadsDone;
-            onError.Invoke(root, [new InternalBufferOverflowException()]);
-            Assert.True(WaitFor(() => listing.ReadsDone > reads && Idle(listing)), "not read again after a watcher error");
+            root.OnWatcherError(new InternalBufferOverflowException());
+            Assert.True(WaitFor(() => listing.ReadsDone > reads && Idle(listing)), "not read again after an overflow");
         }
+        Assert.True(root.Watching);
+        Assert.False(root.WatcherDue);
+
+        int before = listing.ReadsDone;
+        string late = Path.Combine(_root, "late.txt");
+        File.WriteAllText(late, "x");
+        Assert.True(WaitFor(() => Has(listing, late)), "a change after the overflows was not listed");
+        Assert.Equal(before, listing.ReadsDone); // seen by the watcher, not by another read
+    }
+
+    [Fact]
+    public void Watcher_lost_after_an_error_is_watched_again_once_it_is_time_to_try()
+    {
+        using var listing = Listed([_root], Settings());
+        var root = listing.Indexers[0];
+        var retryAfter = typeof(FolderIndexer).GetField("_watcherRetryAfter", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(retryAfter);
+
+        // A lost watch (not an overflow) turns the watcher off: the folder is read again, and the watcher is tried again
+        // half a minute on.
+        int reads = listing.ReadsDone;
+        root.OnWatcherError(new Win32Exception(5));
+        Assert.True(WaitFor(() => listing.ReadsDone > reads && Idle(listing)), "not read again after a watcher error");
+        Assert.False(root.Watching);
         Assert.False(root.WatcherDue);
         listing.CheckRootsNow();
-        Assert.True(Idle(listing)); // still paused: nothing to do
+        Assert.True(Idle(listing)); // not time yet: nothing to do
 
-        // The pause is over: the next check reads it again, which watches it again.
+        // Time to try: the next check watches it again, then reads it again (changes went unseen meanwhile).
         retryAfter.SetValue(root, Environment.TickCount64 - 1);
         Assert.True(root.WatcherDue);
         int before = listing.ReadsDone;
         listing.CheckRootsNow();
-        Assert.True(WaitFor(() => listing.ReadsDone > before && Idle(listing)), "not read again once the pause was over");
+        Assert.True(WaitFor(() => listing.ReadsDone > before && Idle(listing)), "not read again once watched again");
+        Assert.True(root.Watching);
         Assert.False(root.WatcherDue);
 
         string late = Path.Combine(_root, "late.txt");
         File.WriteAllText(late, "x");
-        Assert.True(WaitFor(() => Has(listing, late)), "a change after the pause was not listed");
+        Assert.True(WaitFor(() => Has(listing, late)), "a change after the watcher came back was not listed");
         Assert.Equal(before + 1, listing.ReadsDone); // seen by the watcher, not by another read
         Assert.Equal(ListingState.Ready, listing.State);
     }

@@ -197,10 +197,21 @@ internal sealed partial class AppSettings
     /// </summary>
     public bool StoreInstantIndexing { get; set; }
     /// <summary>
-    /// The Store copy's yellow bar offering instant indexing was dismissed, or the helper turned off: it doesn't come back
-    /// (off is a choice there, kept without asking again), and Settings › Indexing still turns it on.
+    /// The Store copy's yellow bar offering instant indexing was declined (Don't ask again), or the helper turned off: it
+    /// doesn't come back (off is a choice there, kept without asking again), and Settings › Indexing still turns it on.
     /// </summary>
     public bool StoreIndexingBarDismissed { get; set; }
+    /// <summary>
+    /// The starts of the Store copy on which its bar offering instant indexing showed: it shows on 3 at most, then only
+    /// Settings › Indexing offers it.
+    /// </summary>
+    public int StoreIndexingBarRuns { get; set; }
+    /// <summary>
+    /// The Store copy's one-time bar offering to start with Windows (off there unless turned on) has shown: answered or
+    /// not, it never shows again (left unanswered, it would hold back the bar offering instant indexing at every start),
+    /// and Settings › General keeps the switch.
+    /// </summary>
+    public bool StoreStartupOffered { get; set; }
     /// <summary>Keep the last searches for the list under the search box (Settings › General). Off, none are saved.</summary>
     public bool RememberSearches { get; set; } = true;
     /// <summary>The searches remembered, newest first (each its own key, since a search can hold any character).</summary>
@@ -340,6 +351,8 @@ internal sealed partial class AppSettings
         s.RunHistoryEnabled = Bool("run_history_enabled", true);
         s.StoreInstantIndexing = Bool("store_instant_indexing", false);
         s.StoreIndexingBarDismissed = Bool("store_indexing_bar_dismissed", false);
+        s.StoreIndexingBarRuns = Math.Max(0, Int("store_indexing_bar_runs", 0));
+        s.StoreStartupOffered = Bool("store_startup_offered", false);
         s.RememberSearches = Bool("remember_searches", true);
         if (s.RememberSearches)
             s.SearchHistory.LoadSettings(k => v.TryGetValue(k, out var x) ? x : null);
@@ -465,6 +478,8 @@ internal sealed partial class AppSettings
         B("run_history_enabled", RunHistoryEnabled);
         B("store_instant_indexing", StoreInstantIndexing);
         B("store_indexing_bar_dismissed", StoreIndexingBarDismissed);
+        W("store_indexing_bar_runs", StoreIndexingBarRuns);
+        B("store_startup_offered", StoreStartupOffered);
         B("remember_searches", RememberSearches);
         foreach (var (key, value) in SearchHistory.ToSettings(RememberSearches)) W(key, Clean(value));
         B("check_for_updates", CheckForUpdates);

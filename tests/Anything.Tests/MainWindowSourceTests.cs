@@ -74,6 +74,49 @@ public sealed class MainWindowSourceTests
         return s <= 0.04045 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
     }
 
+    // ---- index changes while the folder view hides the results ---------------------------------------------
+
+    /// <summary>A method's text, from its signature to the brace that closes it at the class's indentation.</summary>
+    static string Method(string source, string signature)
+    {
+        int start = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, "not found: " + signature);
+        int end = source.IndexOf("\n    }", start, StringComparison.Ordinal);
+        Assert.True(end > start, "no end for: " + signature);
+        return source[start..end];
+    }
+
+    [Fact]
+    public void An_index_change_under_the_folder_view_marks_the_results_instead_of_searching()
+    {
+        // A big copy changes the index many times a second: with the folder view showing, each search found every file
+        // under the folder (millions on C:\) for results nobody could see.
+        var tick = Regex.Match(Source("MainForm.cs"), @"_changeTimer\.Tick \+= \(_, _\) =>\s*\{(?<body>.*?)\n        \};", RegexOptions.Singleline);
+        Assert.True(tick.Success, "the change timer's Tick wasn't found: the way it is written changed");
+        string body = tick.Groups["body"].Value;
+        int marked = body.IndexOf("else if (ExplorerShown) _tab.Stale = true;", StringComparison.Ordinal);
+        int search = body.IndexOf("else RunSearch(SearchReason.IndexChanged);", StringComparison.Ordinal);
+        Assert.True(marked > 0 && search > marked, body);
+    }
+
+    [Fact]
+    public void Results_marked_out_of_date_are_searched_again_once_they_show_and_not_before()
+    {
+        string browse = Source("MainForm.Browse.cs");
+        // Never while the folder view still covers them.
+        Assert.Contains("if (!_tab.Stale || !_loaded || ExplorerShown) return;", Method(browse, "void SearchIfStale()"));
+        // Leaving the folder view for the results searches them again, unless that switch started a search itself.
+        string left = Method(browse, "void UpdateLeftView()");
+        Assert.Contains("if (!explorer && _tab.Stale) QueueStaleSearch();", left);
+        string queued = Method(browse, "void QueueStaleSearch()");
+        Assert.Contains("BeginInvoke(", queued);
+        Assert.Contains("if (_searchPending && !ExplorerShown)", queued);
+        Assert.Contains("SearchIfStale();", queued);
+        // A window shown again and a tab switched to go through the same rule.
+        Assert.Contains("if (Visible) SearchIfStale();", Method(Source("MainForm.cs"), "protected override void OnVisibleChanged(EventArgs e)"));
+        Assert.Contains("SearchIfStale();", Method(Source("MainForm.Tabs.cs"), "void ShowTab(FolderTab t)"));
+    }
+
     // ---- Settings › Defaults names the Search menu's switches -----------------------------------------------
 
     [Fact]

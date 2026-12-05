@@ -807,6 +807,7 @@ internal sealed partial class MainForm
             if (explorer) _explorer.BringToFront();
             ApplyViewMode();
             if (hadFocus) { if (explorer) _explorer.FocusView(); else FocusList(); }
+            if (!explorer && _tab.Stale) QueueStaleSearch();
         }
         if (explorer) { _list.Visible = false; _grid.Visible = false; }
         else if (_cutPathsStale) QueueClipboardRefresh(); // what is cut wasn't read while the folder view showed
@@ -820,6 +821,42 @@ internal sealed partial class MainForm
         // Every way in or out of the folder view comes here, also those that clear the search box without a search.
         DropListingResults();
         UpdateFolderBar();
+    }
+
+    /// <summary>
+    /// Searches again for the active tab if its results went out of date while nobody could see them: the window was
+    /// hidden, or the folder view was over them. Not while the folder view still shows: they stay marked until it goes.
+    /// </summary>
+    void SearchIfStale()
+    {
+        if (!_tab.Stale || !_loaded || ExplorerShown) return;
+        var reason = _tab.StaleNewQuery ? SearchReason.NewQuery : SearchReason.IndexChanged;
+        _tab.Stale = _tab.StaleNewQuery = false;
+        RunSearch(reason);
+    }
+
+    bool _staleSearchQueued;
+
+    /// <summary>
+    /// The results show again after the folder view, out of date: searched again once this switch is done, unless what
+    /// brought them up started a search of its own meanwhile (typed words, Back to a search), which is newer anyway.
+    /// </summary>
+    void QueueStaleSearch()
+    {
+        if (_staleSearchQueued) return;
+        _staleSearchQueued = true;
+        BeginInvoke(() =>
+        {
+            _staleSearchQueued = false;
+            if (IsDisposed || !Visible) return; // the window searches when it shows (OnVisibleChanged)
+            if (_searchPending && !ExplorerShown)
+            {
+                _pendingNewQuery |= _tab.StaleNewQuery;
+                _tab.Stale = _tab.StaleNewQuery = false;
+                return;
+            }
+            SearchIfStale();
+        });
     }
 
     void UpdateNavButtons(bool explorer)

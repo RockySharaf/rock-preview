@@ -135,6 +135,7 @@ internal sealed partial class MainForm : Form
         BuildLeftOutBar();
         BuildFolderBar();
         BuildElevatedDropBar();
+        BuildStartupBar();
         BuildThumbStoreBar();
         BuildThumbStoreFullBar();
         BuildThumbnailsHint();
@@ -147,6 +148,7 @@ internal sealed partial class MainForm : Form
         BackColor = ExplorerTheme.Content;
         Controls.Add(_body);
         Controls.Add(_infoBar);
+        Controls.Add(_startupBar);
         Controls.Add(_elevatedBar);
         Controls.Add(_folderBar);
         Controls.Add(_leftOutBar);
@@ -162,8 +164,11 @@ internal sealed partial class MainForm : Form
         _changeTimer.Tick += (_, _) =>
         {
             _changeTimer.Stop();
-            if (Visible && WindowState != FormWindowState.Minimized) RunSearch(SearchReason.IndexChanged);
-            else _staleWhileHidden = true;
+            if (!Visible || WindowState == FormWindowState.Minimized) _staleWhileHidden = true;
+            // The folder view shows Windows' own listing and hides the results: they're searched again when they show
+            // (a copy into C:\ would otherwise search every file under the folder again and again).
+            else if (ExplorerShown) _tab.Stale = true;
+            else RunSearch(SearchReason.IndexChanged);
         };
         _listingTimer.Tick += (_, _) =>
         {
@@ -249,12 +254,15 @@ internal sealed partial class MainForm : Form
         _infoAction.AutoSize = true;
         _infoAction.Margin = new Padding(0, 2, 12, 2);
         _infoAction.LinkClicked += (_, _) => _app.TurnOnInstantIndexing(this);
-        var dismiss = new LinkLabel { AutoSize = true, Text = "Dismiss", Margin = new Padding(0, 2, 0, 2) };
+        bool store = StorePackage.IsInstalled;
+        // The Store copy's offer is optional (Windows asks at each start once it's on), so it can wait for another start
+        // or be declined for good; the GitHub copy's is dismissed for this window.
+        var dismiss = new LinkLabel { AutoSize = true, Text = store ? "Don't ask again" : "Dismiss", Margin = new Padding(0, 2, 0, 2) };
         dismiss.LinkClicked += (_, _) =>
         {
             _infoDismissed = true;
-            // The Store copy's offer is optional for good: dismissed, it comes back in no window and at no start.
-            if (StorePackage.IsInstalled && !_app.Settings.StoreIndexingBarDismissed)
+            // Declined for good: it comes back in no window and at no start.
+            if (store && !_app.Settings.StoreIndexingBarDismissed)
             {
                 _app.Settings.StoreIndexingBarDismissed = true;
                 _app.Settings.Save();
@@ -262,7 +270,19 @@ internal sealed partial class MainForm : Form
             }
             UpdateInfoBar();
         };
-        _infoBar.Controls.AddRange([_infoLabel, _infoAction, dismiss]);
+        _infoBar.Controls.AddRange([_infoLabel, _infoAction]);
+        if (store)
+        {
+            // Gone from every window until Rock Preview starts again (not saved).
+            var notNow = new LinkLabel { AutoSize = true, Text = "Not now", Margin = new Padding(0, 2, 12, 2) };
+            notNow.LinkClicked += (_, _) =>
+            {
+                _app.StoreIndexingBarSnoozed = true;
+                foreach (var w in _app.Windows) w.UpdateInfoBar();
+            };
+            _infoBar.Controls.Add(notNow);
+        }
+        _infoBar.Controls.Add(dismiss);
         _infoBar.Visible = false;
     }
 
@@ -744,6 +764,8 @@ internal sealed partial class MainForm : Form
             if (_initialMaximized) WindowState = FormWindowState.Maximized;
         }
         BuildColumns();
+        // Before the first UpdateInfoBar (in ApplyUiSettings): a run that offers to start with Windows shows no other offer.
+        ShowStartupOfferOnce();
         ApplyUiSettings();
         SetPreviewWidth();
         ApplyNavPaneVisibility();
@@ -767,12 +789,7 @@ internal sealed partial class MainForm : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (Visible && _staleWhileHidden && _loaded)
-        {
-            var reason = _tab.StaleNewQuery ? SearchReason.NewQuery : SearchReason.IndexChanged;
-            _staleWhileHidden = _tab.StaleNewQuery = false;
-            RunSearch(reason);
-        }
+        if (Visible) SearchIfStale();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -963,9 +980,10 @@ internal sealed partial class MainForm : Form
     /// <summary>
     /// Instant indexing that is off (turn it on), or a service older than this release (update it: its fixes, and its
     /// name). In the Store's copy, which never installs the service, only while its helper is switched off in Settings ›
-    /// Indexing (the link turns it on), and only until the bar is dismissed or the helper turned off: off is a choice
-    /// there (no question from Windows at each start), so the offer isn't made again. Never while the helper reads the
-    /// drives or Windows' permission was just declined (the switch is on then).
+    /// Indexing (the link turns it on), on its first 3 starts at most, and only until it is declined (Don't ask again) or
+    /// the helper turned off: off is a choice there (no question from Windows at each start), so the offer isn't made
+    /// again. Not now hides it until the next start. Never while the helper reads the drives or Windows' permission was
+    /// just declined (the switch is on then), and not in a run that offered to start with Windows: one offer at a time.
     /// </summary>
     void UpdateInfoBar()
     {
@@ -976,16 +994,22 @@ internal sealed partial class MainForm : Form
         bool off = _app.IndexManager.ScansInsteadOfReading;
         bool store = StorePackage.IsInstalled;
         bool show = !_infoDismissed && !_app.IsDemo // the demo index isn't real indexing
-                    && (store ? off && _app.OffersIndexHelper && !_app.Settings.StoreInstantIndexing && !_app.Settings.StoreIndexingBarDismissed : outdated || off);
+                    && (store ? off && _app.OffersIndexHelper && !_app.Settings.StoreInstantIndexing && !_app.Settings.StoreIndexingBarDismissed
+                                && !_app.StoreIndexingBarSnoozed && !_app.StartupOfferedThisRun && _app.StoreIndexingBarDue
+                        : outdated || off);
         if (show)
         {
             string version = _app.OutdatedService is { Major: > 0 } v ? $" ({v.ToString(3)})" : "";
-            string text = store ? "Instant indexing is off, so Rock Preview is scanning folders (slower). If you turn it on, Windows asks for permission each time Rock Preview starts."
+            // The Store copy reads its drives again at every start (no service to keep up while it's closed): that is
+            // what the helper saves, and what it costs is Windows' question at each start.
+            string text = store ? "Each time Rock Preview starts, it reads your drives again to catch up, which can take a few minutes on a big drive. " +
+                                  "Instant indexing reads them in seconds, but Windows asks for permission each time Rock Preview starts."
                 : outdated ? $"Rock Preview's background service is an older version{version}. Update it to this one: Windows asks for permission one time."
                 : "Instant indexing is off, so Rock Preview is scanning folders (slower). Turn it on once and it stays on: Windows asks for permission one time.";
             string action = outdated && !store ? "Update the service" : "Turn on instant indexing";
             if (_infoLabel.Text != text) _infoLabel.Text = text;
             if (_infoAction.Text != action) _infoAction.Text = action;
+            if (store) _app.StoreIndexingBarShown(); // this start counts as one of its 3
         }
         if (_infoBar.Visible != show) _infoBar.Visible = show;
     }

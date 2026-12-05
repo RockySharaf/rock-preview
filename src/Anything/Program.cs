@@ -82,6 +82,9 @@ static class Program
         {
             if (cmd.Exit) return 0;
 
+            // Back in the tray after a Store update closes it (only this running copy registers, once it's the one).
+            if (StorePackage.IsInstalled && !cmd.Demo) StorePackage.RegisterRestartAfterUpdate();
+
             ApplicationConfiguration.Initialize();
             Application.OleRequired(); // drag and drop: Windows' folder view and navigation pane register their drop targets as they start
             ShellProcessReference.Register(); // a copy started in the folder view runs on in this process: exit waits for it

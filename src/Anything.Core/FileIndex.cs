@@ -545,8 +545,54 @@ public sealed class FileIndex
         Array.Resize(ref _kids, n);
     }
 
-    /// <summary>Raise <see cref="Changed"/> explicitly (for callers batching several mutations).</summary>
-    public void RaiseChanged() => Changed?.Invoke();
+    // The scope BatchChanges opened on this thread: which index, how deep, and whether anything changed inside it.
+    [ThreadStatic] static FileIndex? t_batchFor;
+    [ThreadStatic] static int t_batchDepth;
+    [ThreadStatic] static bool t_batchChanged;
+
+    /// <summary>
+    /// Raise <see cref="Changed"/> explicitly (for callers batching several mutations). Inside this thread's
+    /// <see cref="BatchChanges"/> scope it is raised once, when the scope ends.
+    /// </summary>
+    public void RaiseChanged()
+    {
+        if (t_batchDepth > 0 && ReferenceEquals(t_batchFor, this))
+        {
+            t_batchChanged = true;
+            return;
+        }
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Until the scope ends, this thread's changes raise <see cref="Changed"/> once at its end instead of after each call
+    /// (a batch of a thousand watcher events is one notice, not a thousand). Other threads' changes don't wait. Scopes
+    /// nest; one opened while this thread batches another index doesn't batch this one.
+    /// </summary>
+    internal ChangedBatch BatchChanges()
+    {
+        if (t_batchDepth > 0 && !ReferenceEquals(t_batchFor, this)) return default;
+        t_batchFor = this;
+        t_batchDepth++;
+        return new ChangedBatch(this);
+    }
+
+    /// <summary>A <see cref="BatchChanges"/> scope: ending it raises <see cref="Changed"/> once if anything changed.</summary>
+    internal ref struct ChangedBatch
+    {
+        readonly FileIndex? _index;
+
+        internal ChangedBatch(FileIndex index) => _index = index;
+
+        public void Dispose()
+        {
+            if (_index == null || --t_batchDepth > 0) return;
+            t_batchFor = null;
+            if (!t_batchChanged) return;
+            t_batchChanged = false;
+            _index.Changed?.Invoke();
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     bool IsAliveNoCheck(int id) => (uint)id < (uint)_count && _alive[id];

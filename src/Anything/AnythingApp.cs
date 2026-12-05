@@ -667,6 +667,46 @@ internal sealed partial class AnythingApp : ApplicationContext
         _welcome.ShowNear(_lastActive);
     }
 
+    // ---- starting with Windows, offered once (the Store copy) ------------------------------------
+
+    bool _startupOfferLooked;
+
+    /// <summary>The offer to start with Windows showed in this run: the bar offering instant indexing waits for another start.</summary>
+    public bool StartupOfferedThisRun { get; private set; }
+
+    /// <summary>
+    /// Asked by each window as it opens; true for the first window of the run only, when it is to offer starting with
+    /// Windows: the Store copy, where it's off unless turned on (the package's startup task), once ever. Without it the
+    /// shortcut does nothing after each restart of the PC, and each start catches up on the drives first. A start in the
+    /// tray (with Windows) has it on already. Kept as made at once, answered or not: an offer left unanswered must not
+    /// come back at every start and hold back the bar offering instant indexing each time (Settings › General has it).
+    /// </summary>
+    public bool TakeStartupOffer()
+    {
+        if (_startupOfferLooked) return false;
+        _startupOfferLooked = true;
+        StartupOfferedThisRun = StorePackage.IsInstalled && !IsDemo && !Settings.StartWithWindows && !Settings.StoreStartupOffered;
+        if (StartupOfferedThisRun)
+        {
+            Settings.StoreStartupOffered = true;
+            Settings.Save();
+        }
+        return StartupOfferedThisRun;
+    }
+
+    /// <summary>
+    /// The offer's answer (Settings › General keeps the switch). Turn on returns whether Windows starts Rock Preview with
+    /// Windows now: not when Task Manager › Startup apps turned it off, which only the user can undo there.
+    /// </summary>
+    public bool AnswerStartupOffer(bool turnOn)
+    {
+        if (!turnOn) return false;
+        Settings.StartWithWindows = true;
+        Settings.ApplyStartWithWindows(); // what Windows did
+        Settings.Save();
+        return Settings.StartWithWindows;
+    }
+
     // ---- new versions -------------------------------------------------------------------------
 
     public static Version CurrentVersion => typeof(AnythingApp).Assembly.GetName().Version is { } v

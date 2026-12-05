@@ -125,7 +125,10 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             if (root != null && _state == IndexState.Scanning)
             {
                 bool scannedInstead = _fallbackMode && root.Kind == RootKind.Folder && root.RootPath.Length == 3 && root.DriveKind == DriveKind.Fixed;
-                return ScanningText(root.RootPath, root.ProgressCount, scannedInstead, CanTurnOnInstantIndexing);
+                // Catching up when the root had its entries as the scan began: a rescan, or a copy the helper read and saved
+                // (not "complete" for a folder scan, yet all searchable). Not during its first scan.
+                return ScanningText(root.RootPath, root.ProgressCount, scannedInstead, CanTurnOnInstantIndexing,
+                    catchingUp: root is FolderIndexer { CatchingUp: true });
             }
             return _status;
         }
@@ -133,12 +136,15 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
 
     /// <summary>
     /// The status bar while a root is scanned. A fixed drive scanned because neither the service nor administrator rights
-    /// could read it says instant indexing is off, where it can be turned on; where it can't, just that folders are scanned.
+    /// could read it says instant indexing is off, where it can be turned on. Where it can't (the Store copy), it says
+    /// whether this is the drive's first scan or a scan catching up on what changed (at each start, say): its files are
+    /// all searchable meanwhile, and changes show up during it.
     /// </summary>
-    internal static string ScanningText(string rootPath, long objects, bool scannedInstead, bool canTurnOnInstantIndexing) =>
+    internal static string ScanningText(string rootPath, long objects, bool scannedInstead, bool canTurnOnInstantIndexing, bool catchingUp = false) =>
         !scannedInstead ? $"Scanning {rootPath} ({objects:N0} objects)"
         : canTurnOnInstantIndexing ? $"Instant indexing is off: scanning folders ({rootPath}, {objects:N0} objects)"
-        : $"Scanning folders ({rootPath}, {objects:N0} objects)";
+        : catchingUp ? $"Catching up on changes: scanning folders ({rootPath}, {objects:N0} objects)"
+        : $"Scanning folders for the first time ({rootPath}, {objects:N0} objects)";
 
     static bool CheckElevated()
     {
@@ -454,7 +460,11 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             // older service won't read is just scanned.
             if (!IsElevated && p.Kind == DriveKind.Fixed) _fallbackMode = true;
         }
-        return new FolderIndexer(this, p.Name, p.Explicit) { DriveKind = p.Kind, IsNetwork = p.Network, Plan = p };
+        // A local drive's change buffer is 1 MB (about 2,000 files of a burst while the app is held up); a share takes 64 KB at most.
+        return new FolderIndexer(this, p.Name, p.Explicit)
+        {
+            DriveKind = p.Kind, IsNetwork = p.Network, Plan = p, WatchBuffer = p.Network ? 64 * 1024 : 1 << 20,
+        };
     }
 
     /// <summary>An NTFS volume's records: directly as administrator, else through the Rock Preview service (checked once).</summary>
@@ -765,7 +775,16 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             EnsureRemovalWatch(root, now);
             lock (_rescans) if (_rescans.ContainsKey(root)) continue;
             if (root is FolderIndexer due && due.WatcherDue)
-                ((IIndexerHost)this).RequestRescan(root, "watching for changes again"); // changes went unseen meanwhile
+            {
+                // Watched again first: only then is a rescan worth it (changes went unseen meanwhile). A watcher that still
+                // can't be made costs nothing but its next try.
+                RunRootTask(root, null, ct =>
+                {
+                    if (!due.TryWatchNow() || ct.IsCancellationRequested) return;
+                    SetState(IndexState.Scanning, $"Rescanning {root.RootPath} (watching for changes again)");
+                    ScanRoot(root, ct);
+                });
+            }
             else if (root.RetryAtTicks != 0 && now >= root.RetryAtTicks)
             {
                 root.RetryAtTicks = 0;
@@ -958,12 +977,11 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         }
     }
 
-    /// <summary>Full blocking GC that also compacts the large object heap and decommits free memory.</summary>
-    static void ReleaseMemory()
-    {
-        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-    }
+    /// <summary>
+    /// Gives the memory back: the full compacting collection, or with folders watched a background one now and the full one
+    /// once they are quiet (<see cref="MemoryRelease"/>: a quarter-second stop would overflow their change buffers).
+    /// </summary>
+    static void ReleaseMemory() => MemoryRelease.Release();
 
     // ---- persistence ----
 

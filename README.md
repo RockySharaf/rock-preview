@@ -368,9 +368,10 @@ its file is all there is to do.
 > *Instant indexing for all drives*: it installs the small **Rock Preview Service** and Windows asks for permission one
 > time. After that Rock Preview runs as a normal app (no more prompts) and the service reads the drives for it, like
 > Everything's service. You can also turn it on later from the yellow bar or **Settings › Indexing**. Without it,
-> Rock Preview still works: it indexes by scanning folders, which is slower the first time. Each update replaces the
-> service too (stopped, replaced and started again; Windows asks for permission); if that was declined, the app offers
-> it in its yellow bar when it starts.
+> Rock Preview still works: it indexes by scanning folders. New files still show up at once, but the first index
+> takes longer and each start reads the drives again to catch up. Each update replaces the service too (stopped,
+> replaced and started again; Windows asks for permission); if that was declined, the app offers it in its yellow bar
+> when it starts.
 
 > **Windows SmartScreen** may say "Windows protected your PC" because the download isn't code-signed. Click **More
 > info › Run anyway**. The [Microsoft Store version](#microsoft-store-version) installs without the warning.
@@ -381,17 +382,20 @@ Rock Preview is in the **[Microsoft Store](https://apps.microsoft.com/detail/9NC
 but Microsoft signs it, so Windows installs it without a warning, and the Store installs, updates and uninstalls it. A
 few things work differently there:
 
-- **Instant indexing is optional**: unless you turn it on, the Store version builds its index by scanning folders. The
-  first index takes longer; once it's built, searches are just as fast and it keeps up as files change. Turn it on in
-  **Settings › Indexing** (or from the yellow bar) and Windows asks for permission each time Rock Preview starts (if it
-  started with Windows, when you first open its window); a small helper then reads the drives in seconds until you exit
-  Rock Preview, which closing its window to the tray doesn't do. It needs a Windows account that is an administrator.
-  Rock Preview never runs its own window as administrator (there's no **Run as Administrator**), so dragging files in
-  keeps working. If the GitHub version's Setup installed the **Rock Preview Service** for you on this PC, that service
-  reads the drives for the Store version instead, with no prompts.
+- **Instant indexing is optional**: unless you turn it on, the Store version builds its index by scanning folders.
+  New, changed and deleted files show up at once either way, but the first index takes longer, and each time Rock
+  Preview starts it reads the drives again in the background to catch up on what changed while it was closed (searches
+  work meanwhile). Turn it on in **Settings › Indexing** (or from the yellow bar) and Windows asks for permission each
+  time Rock Preview starts (if it started with Windows, when you first open its window); a small helper then reads the
+  drives in seconds until you exit Rock Preview, which closing its window to the tray doesn't do. It needs a Windows
+  account that is an administrator. Rock Preview never runs its own window as administrator (there's no **Run as
+  Administrator**), so dragging files in keeps working. If the GitHub version's Setup installed the **Rock Preview
+  Service** for you on this PC, that service reads the drives for the Store version instead, with no prompts.
 - **Use instead of Windows File Explorer** isn't in it: the Store version leaves File Explorer as it is.
-- **Start when Windows starts** is off until you turn it on in **Settings › General**. Task Manager's **Startup apps**
-  can turn it off too.
+- **Start when Windows starts** is off until you turn it on: Rock Preview offers it once when it first starts, and
+  **Settings › General** has it. Task Manager's **Startup apps** can turn it off too. With it on, the hotkey works
+  right after you sign in and the drives are caught up by the time you search.
+- After a Store update, Rock Preview comes back in the tray by itself.
 - There's no Setup, update check or **Update now**: the Store does all of that. Uninstall it from Windows'
   **Settings › Apps**.
 

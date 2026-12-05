@@ -333,12 +333,7 @@ internal sealed partial class MainForm
         ApplyViewMode();
         UpdateLeftView(); // and the folder bar and the empty text
         _tabStrip.SelectedIndex = _tabs.IndexOf(t);
-        if (t.Stale && _loaded)
-        {
-            var reason = t.StaleNewQuery ? SearchReason.NewQuery : SearchReason.IndexChanged;
-            t.Stale = t.StaleNewQuery = false;
-            RunSearch(reason);
-        }
+        SearchIfStale(); // t is the active tab
     }
 
     /// <summary>Remembers the active tab's place in its results (by id, so it survives the results being refreshed).</summary>

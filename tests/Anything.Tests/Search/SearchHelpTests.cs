@@ -415,6 +415,10 @@ public sealed class SearchHelpTests
         Assert.Contains("until you exit Rock Preview", text);
         Assert.Contains("tray keeps it running", text);
         Assert.Contains("drag files in", text);
+        // Scanning keeps up with changes; it is the first index and the re-read at each start that are slower.
+        Assert.Contains("new and changed files still show up at once", text);
+        Assert.Contains("each start reads your drives again to catch up", text);
+        Assert.DoesNotContain("slower the first time", HelpContent.PlainText(HelpContent.Build(null, store: true)));
         // Plain words: no sentence over thirty, as everywhere in the help.
         Assert.All(Regex.Split(text, @"(?<=\.)\s+"), s => Assert.True(s.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 30, s));
     }
