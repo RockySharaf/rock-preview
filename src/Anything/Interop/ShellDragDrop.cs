@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Anything.Core;
 using Anything.Explorer;
 using ComTypes = System.Runtime.InteropServices.ComTypes;
 
@@ -24,7 +25,13 @@ internal static class ShellDragDrop
     {
         IntPtr data = CreateDataObject(paths);
         if (data == IntPtr.Zero) return false;
-        try { SHDoDragDrop(source, data, IntPtr.Zero, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, out _); }
+        try
+        {
+            // Rock Preview's own files may be copied on the target's own thread: dropped on our own folder view they were
+            // copied inside Drop on this one, which froze the window. A target of ours counts its work through its own lease.
+            using var lease = AsyncDropData.Lease(data, DropDataSource.Own, inProcessTarget: false);
+            SHDoDragDrop(source, lease.Data, IntPtr.Zero, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, out _);
+        }
         finally { Marshal.Release(data); }
         return true;
     }
@@ -51,7 +58,7 @@ internal static class ShellDragDrop
                     var bhid = BHID_DataObject;
                     var iid = IID_IDataObject;
                     if (array.BindToHandler(IntPtr.Zero, ref bhid, ref iid, out IntPtr data) != S_OK || data == IntPtr.Zero) return IntPtr.Zero;
-                    SetPreferredEffect(data, DROPEFFECT_COPY);
+                    SetDword(data, AsyncDropRules.PreferredDropEffect, DROPEFFECT_COPY);
                     return data;
                 }
                 finally { Marshal.ReleaseComObject(array); }
@@ -79,36 +86,78 @@ internal static class ShellDragDrop
         }
         catch (Exception) { return; } // a data object that won't say (E_NOTIMPL and the like) is left as it is
         finally { if (obj != null && Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
-        SetPreferredEffect(data, DROPEFFECT_COPY);
+        SetDword(data, AsyncDropRules.PreferredDropEffect, DROPEFFECT_COPY);
     }
 
-    static ComTypes.FORMATETC PreferredEffectFormat => new()
+    static ComTypes.FORMATETC PreferredEffectFormat => DwordFormat(AsyncDropRules.PreferredDropEffect);
+
+    static ComTypes.FORMATETC DwordFormat(string format) => new()
     {
-        cfFormat = unchecked((short)RegisterClipboardFormat("Preferred DropEffect")),
+        cfFormat = unchecked((short)RegisterClipboardFormat(format)),
         dwAspect = ComTypes.DVASPECT.DVASPECT_CONTENT,
         lindex = -1,
         tymed = ComTypes.TYMED.TYMED_HGLOBAL,
     };
 
-    /// <summary>"Preferred DropEffect": what a drop does when no key is held (Explorer, the desktop and most programs follow it).</summary>
-    static void SetPreferredEffect(IntPtr data, int effect)
+    /// <summary>
+    /// Writes a DWORD format into the data, such as "Preferred DropEffect" (what a drop does when no key is held:
+    /// Explorer, the desktop and most programs follow it). True when the data took it.
+    /// </summary>
+    internal static bool SetDword(IntPtr data, string format, int value)
     {
+        data = AsyncDropData.Unwrap(data);
+        if (data == IntPtr.Zero) return false;
         object? obj = null;
         try
         {
             obj = Marshal.GetObjectForIUnknown(data);
-            if (obj is not ComTypes.IDataObject dataObject) return;
-            var format = PreferredEffectFormat;
+            if (obj is not ComTypes.IDataObject dataObject) return false;
+            var formatEtc = DwordFormat(format);
             IntPtr global = GlobalAlloc(0x0040 /* GPTR: fixed, zeroed */, (UIntPtr)4); // the data object frees it (release = true)
-            if (global == IntPtr.Zero) return;
-            Marshal.WriteInt32(global, effect);
+            if (global == IntPtr.Zero) return false;
+            Marshal.WriteInt32(global, value);
             var medium = new ComTypes.STGMEDIUM { tymed = ComTypes.TYMED.TYMED_HGLOBAL, unionmember = global };
             bool taken = false;
-            try { dataObject.SetData(ref format, ref medium, true); taken = true; }
+            try { dataObject.SetData(ref formatEtc, ref medium, true); taken = true; }
             catch (Exception) { } // read-only data (E_NOTIMPL, E_ACCESSDENIED...): the drop goes on without it
             finally { if (!taken) GlobalFree(global); }
+            return taken;
         }
-        catch (Exception) { }
+        catch (Exception) { return false; }
+        finally { if (obj != null && Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
+    }
+
+    /// <summary>A DWORD format the data holds ("Preferred DropEffect", "Performed DropEffect"), or null.</summary>
+    internal static int? GetDword(IntPtr data, string format)
+    {
+        data = AsyncDropData.Unwrap(data);
+        if (data == IntPtr.Zero) return null;
+        object? obj = null;
+        try
+        {
+            obj = Marshal.GetObjectForIUnknown(data);
+            if (obj is System.Windows.Forms.IDataObject managed) // WinForms' own, from this process: it keeps the stream it was given
+                return managed.GetData(format) is MemoryStream stream ? ClipboardRules.ReadDropEffect(stream.ToArray()) : null;
+            if (obj is not IDataObjectRaw dataObject) return null;
+            var formatEtc = HGlobalFormat(unchecked((short)RegisterClipboardFormat(format)));
+            if (dataObject.GetData(ref formatEtc, out var medium) != S_OK) return null;
+            try
+            {
+                if (medium.tymed != TYMED_HGLOBAL || medium.unionmember == IntPtr.Zero) return null;
+                int size = (int)Math.Min(8UL, (ulong)GlobalSize(medium.unionmember));
+                IntPtr block = GlobalLock(medium.unionmember);
+                if (block == IntPtr.Zero) return null;
+                try
+                {
+                    var bytes = new byte[size];
+                    Marshal.Copy(block, bytes, 0, size);
+                    return ClipboardRules.ReadDropEffect(bytes);
+                }
+                finally { GlobalUnlock(medium.unionmember); }
+            }
+            finally { ReleaseStgMedium(ref medium); }
+        }
+        catch (Exception) { return null; } // a data object that won't say has none
         finally { if (obj != null && Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
     }
 
@@ -211,22 +260,23 @@ internal static class ShellDragDrop
     /// The file-system paths in a drag's data, or none: when one item has no path (a mail, a file inside a zip, a phone's
     /// photo) there are none, since such a drop can't be copying files onto themselves. Read from the shell's own item
     /// list when the data has one, which makes no files; CF_HDROP is read only when it hasn't (WinForms' own data),
-    /// because asking a zip folder's data for it makes it extract the files to disk first.
+    /// because asking a zip folder's data for it makes it extract the files to disk first. At most <paramref name="max"/>.
     /// </summary>
-    public static IReadOnlyList<string> DraggedPaths(IntPtr data)
+    public static IReadOnlyList<string> DraggedPaths(IntPtr data, int max = int.MaxValue)
     {
+        data = AsyncDropData.Unwrap(data); // Rock Preview's own drag: its wrapper is a managed object that names no paths itself
         if (data == IntPtr.Zero) return [];
         object? obj = null;
         try
         {
             obj = Marshal.GetObjectForIUnknown(data);
-            if (obj is System.Windows.Forms.IDataObject managed) return managed.GetData(DataFormats.FileDrop) as string[] ?? []; // WinForms' own, from this process
+            if (obj is System.Windows.Forms.IDataObject managed) return AtMost(managed.GetData(DataFormats.FileDrop) as string[] ?? [], max); // WinForms' own, from this process
             if (obj is not IDataObjectRaw dataObject) return [];
             var idList = HGlobalFormat(unchecked((short)RegisterClipboardFormat("Shell IDList Array")));
-            if (dataObject.QueryGetData(ref idList) == S_OK) return ShellItemPaths(data);
+            if (dataObject.QueryGetData(ref idList) == S_OK) return ShellItemPaths(data, max);
             var hdrop = HGlobalFormat(CF_HDROP);
             if (dataObject.QueryGetData(ref hdrop) != S_OK || dataObject.GetData(ref hdrop, out var medium) != S_OK) return [];
-            try { return medium.tymed == TYMED_HGLOBAL ? DropFilePaths(medium.unionmember) : []; }
+            try { return medium.tymed == TYMED_HGLOBAL ? AtMost(DropFilePaths(medium.unionmember), max) : []; }
             finally { ReleaseStgMedium(ref medium); } // frees the memory, or hands it back to the source (pUnkForRelease)
         }
         catch (Exception) { return []; } // a data object that won't say (E_NOTIMPL, a source that went away...) has none
@@ -242,13 +292,16 @@ internal static class ShellDragDrop
     };
 
     /// <summary>Each dragged item's file-system path, from the shell's item list; none when one item has no path.</summary>
-    static IReadOnlyList<string> ShellItemPaths(IntPtr data)
+    static IReadOnlyList<string> AtMost(IReadOnlyList<string> paths, int max) => paths.Count <= max ? paths : [.. paths.Take(max)];
+
+    static IReadOnlyList<string> ShellItemPaths(IntPtr data, int max = int.MaxValue)
     {
         var iid = IID_IShellItemArray;
         if (SHCreateShellItemArrayFromDataObject(data, ref iid, out IShellItemArray? array) != S_OK || array == null) return [];
         try
         {
             if (array.GetCount(out uint count) != S_OK) return [];
+            count = (uint)Math.Min(count, (uint)Math.Max(0, max));
             var paths = new List<string>((int)Math.Min(count, 4096u));
             for (uint i = 0; i < count; i++)
             {
@@ -425,20 +478,21 @@ internal sealed class CopyFirstDropTarget(IntPtr hwnd, Func<Point, object?> keyA
     bool dragImage, bool owned = true, Action<Point?>? spot = null, Action? ended = null) : IDropTargetNative
 {
     static readonly object Unset = new();
-    IntPtr _data;
+    IntPtr _data;       // OLE's data, the source's own: the drag image and the dragged paths are read from it
+    DropLease? _lease;  // what the targets under the pointer are given (Passed)
     IReadOnlyList<string>? _paths;
     object? _key = Unset;
     IDropTargetNative? _inner;
     IDropTargetHelper? _helper;
     bool _wide; // the target under the pointer takes only what copying isn't: the drop offers every effect
 
+    /// <summary>The data the targets under the pointer get: a wrapper that lets the shell copy on its own thread, or OLE's own.</summary>
+    IntPtr Passed => _lease?.Data is { } leased && leased != IntPtr.Zero ? leased : _data;
+
     public int DragEnter(IntPtr pDataObj, int grfKeyState, POINTL pt, ref int pdwEffect)
     {
-        ReleaseData();
-        _data = pDataObj;
-        if (_data != IntPtr.Zero) Marshal.AddRef(_data);
+        TakeData(pDataObj);
         _key = Unset;
-        ShellDragDrop.PreferCopy(pDataObj);
         if (dragImage)
         {
             try { _helper ??= (IDropTargetHelper)new DragDropHelper(); } catch (COMException) { }
@@ -464,7 +518,7 @@ internal sealed class CopyFirstDropTarget(IntPtr hwnd, Func<Point, object?> keyA
             int e = allowed;
             if (_inner != null)
             {
-                if (_inner.DragEnter(_data, keys, pt, ref e) >= 0) result = Widen(keys, pt, e, allowed, all);
+                if (_inner.DragEnter(Passed, keys, pt, ref e) >= 0) result = Widen(keys, pt, e, allowed, all);
                 else ForgetInner(); // it said no: nothing to leave
             }
         }
@@ -518,6 +572,13 @@ internal sealed class CopyFirstDropTarget(IntPtr hwnd, Func<Point, object?> keyA
         int result = ShellDragDrop.DROPEFFECT_NONE;
         try
         {
+            if (pDataObj != _data)
+            {
+                // OLE drops the data it entered with; other data starts afresh, the target under the pointer told again.
+                LeaveInner();
+                TakeData(pDataObj);
+                _key = Unset;
+            }
             if (!Equals(key, _key))
             {
                 LeaveInner();
@@ -527,14 +588,20 @@ internal sealed class CopyFirstDropTarget(IntPtr hwnd, Func<Point, object?> keyA
                 int enter = allowed;
                 if (_inner != null)
                 {
-                    if (_inner.DragEnter(pDataObj, grfKeyState, pt, ref enter) < 0) ForgetInner(); // it said no: nothing to leave
+                    if (_inner.DragEnter(Passed, grfKeyState, pt, ref enter) < 0) ForgetInner(); // it said no: nothing to leave
                     else Widen(grfKeyState, pt, enter, allowed, all);
                 }
             }
             if (_inner != null)
             {
                 int e = _wide ? all : allowed;
-                if (_inner.Drop(pDataObj, grfKeyState, pt, ref e) >= 0) result = e;
+                int hr;
+                bool running;
+                _lease?.BeforeDrop();
+                try { hr = _inner.Drop(Passed, grfKeyState, pt, ref e); }
+                finally { running = _lease?.AfterDrop() ?? false; }
+                // The shell may still be copying on its own thread: the source is never told to delete what it moves.
+                if (hr >= 0) result = AsyncDropRules.EffectForSource(e, running, _lease?.SourceAsksAsync ?? false);
                 ForgetInner(); // Drop ends the drag for it: no DragLeave after
             }
         }
@@ -569,8 +636,25 @@ internal sealed class CopyFirstDropTarget(IntPtr hwnd, Func<Point, object?> keyA
         _inner = null;
     }
 
+    /// <summary>
+    /// Holds the drag's data, copy preferred, and wraps it once for the whole drag: the folders under the pointer then
+    /// copy on the shell's own thread, not inside Drop on this one (the window froze until a copy ended).
+    /// </summary>
+    void TakeData(IntPtr data)
+    {
+        ReleaseData();
+        _data = data;
+        if (_data == IntPtr.Zero) return;
+        Marshal.AddRef(_data);
+        ShellDragDrop.PreferCopy(AsyncDropData.Unwrap(data));
+        try { _lease = AsyncDropData.Lease(data, DropDataSource.Drag, inProcessTarget: true); }
+        catch (Exception) { _lease = null; } // the data as it is: the drop runs as it always did
+    }
+
     void ReleaseData()
     {
+        _lease?.Dispose(); // a drop the shell goes on with keeps its own hold on the wrapper
+        _lease = null;
         if (_data != IntPtr.Zero) Marshal.Release(_data);
         _data = IntPtr.Zero;
         _paths = null;

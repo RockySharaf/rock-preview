@@ -690,20 +690,11 @@ internal sealed partial class MainForm
         QueueStatusUpdate();
     }
 
-    void DeleteSelected(bool permanent)
-    {
-        var paths = SelectedPaths(100_000);
-        if (paths.Count == 0) return;
-        if (paths.Any(p => p.Length <= 3)) return; // never offer to delete a drive root
-        bool released = ReleasePreviewOf(paths);
-        if (!FileOps.Delete(this, paths, permanent) && released) QueuePreview(); // cancelled or failed: shown again
-    }
-
     /// <summary>
-    /// Lets go of the previewed file before it (or a folder holding it) is renamed or deleted from the results: a played
-    /// or paused media file stays open in the player, and the shell would report it as in use by Rock Preview. True when
-    /// it did: when the rename or delete then doesn't happen (cancelled, or it failed), <see cref="QueuePreview"/> shows
-    /// the selection again, as a selection change would.
+    /// Lets go of the previewed file before it (or a folder holding it) is renamed from the results: a played or paused
+    /// media file stays open in the player, and the shell would report it as in use by Rock Preview. True when it did:
+    /// when the rename then doesn't happen (cancelled, or it failed), <see cref="QueuePreview"/> shows the selection
+    /// again, as a selection change would. Deletes hold the preview back for as long as they run (MainForm.Delete.cs).
     /// </summary>
     bool ReleasePreviewOf(IEnumerable<string> paths)
     {
@@ -777,7 +768,14 @@ internal sealed partial class MainForm
         if (folders.Count > 0) extras.Insert(1, new("Open in new &tab", () => { foreach (var f in folders) NewTab(f); }));
         if (paths.Count == 1 && !_app.IsDemo && _app.Settings.RunHistoryEnabled) extras.Add(new("Set R&un Count...", () => SetRunCount(paths[0])));
         bool shown;
-        try { shown = ShellContextMenu.Show(owner, paths, screen, extras, RenameFocused); }
+        // The shell's Delete and a folder's Paste ran their whole operation on this thread: Rock Preview runs them itself,
+        // the delete on a thread of its own, the paste on the shell's.
+        try
+        {
+            shown = ShellContextMenu.Show(owner, paths, screen, extras, RenameFocused,
+                onDelete: permanent => DeletePaths(paths, permanent),
+                onPaste: paths.Count == 1 ? () => ShellPaste.ClipboardInto(Handle, paths[0]) : null);
+        }
         catch { shown = false; }
         if (!shown) ShowFallbackMenu(screen);
     }

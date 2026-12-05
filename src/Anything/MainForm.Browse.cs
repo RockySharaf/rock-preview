@@ -472,9 +472,15 @@ internal sealed partial class MainForm
         else CopyFiles(cut);
     }
 
+    /// <summary>
+    /// The command bar's and Edit menu's Paste: the clipboard's files copied or moved on the shell's own thread, as Ctrl+V
+    /// in the view does. No keys are typed into the view (SendKeys waited, running other messages in the middle).
+    /// </summary>
     void CmdPaste()
     {
-        if (ExplorerShown) _explorer.SendToView("^v");
+        if (!ExplorerShown) return;
+        _explorer.FocusView();
+        _explorer.Paste();
     }
 
     void CmdRename()
@@ -483,9 +489,14 @@ internal sealed partial class MainForm
         else RenameFocused();
     }
 
+    /// <summary>
+    /// The command bar's Delete: in the folder view the view's own delete verb, which runs on the shell's thread (the
+    /// preview lets go of the files first, see <see cref="OnTabDeletingSelection"/>); in the results a delete on a
+    /// thread of its own (<see cref="DeletePaths"/>).
+    /// </summary>
     void CmdDelete()
     {
-        if (ExplorerShown) { if (!_explorer.InvokeVerbOnSelection("delete")) _explorer.SendToView("{DELETE}"); }
+        if (ExplorerShown) { if (!_explorer.DeleteSelection()) _explorer.SendToView("{DELETE}"); }
         else DeleteSelected(false);
     }
 

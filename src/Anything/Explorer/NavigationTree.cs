@@ -73,6 +73,12 @@ internal sealed partial class NavigationTree : Control
     /// <summary>The user picked a folder (click or keyboard). Argument: parsing name ("C:\Users", "::{20D04FE0-...}").</summary>
     public event Action<string>? FolderSelected;
 
+    /// <summary>
+    /// Delete or Shift+Delete (true: for good) on a plain folder (Anything.Core.FileOpRules.IsPlainTreeFolder): the
+    /// window deletes it on a thread of its own. Argument: its path. Without a handler the tree deletes it itself.
+    /// </summary>
+    public event Action<string, bool>? FolderDeleteRequested;
+
     /// <summary>Why the shell tree could not be created (null when it works).</summary>
     [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string? Error { get; private set; }
@@ -831,11 +837,66 @@ internal sealed partial class NavigationTree : Control
 
     static bool IsLabelEditKey(Keys keyData) => (keyData & Keys.Alt) == 0 && (keyData & Keys.KeyCode) != Keys.Tab;
 
-    /// <summary>While the tree has focus its keys go to it, not to the form's menu shortcuts (F2, Delete, Ctrl+C in rename...).</summary>
+    /// <summary>
+    /// While the tree has focus its keys go to it, not to the form's menu shortcuts (F2, Delete, Ctrl+C in rename...);
+    /// Delete on a plain folder is the window's (<see cref="TakeDeleteKey"/>).
+    /// </summary>
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (FocusInTree(out bool inEdit) && (inEdit ? IsLabelEditKey(keyData) : IsTreeKey(keyData))) return false;
+        if (FocusInTree(out bool inEdit))
+        {
+            if (!inEdit && TakeDeleteKey(msg, keyData)) return true;
+            if (inEdit ? IsLabelEditKey(keyData) : IsTreeKey(keyData)) return false;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>
+    /// Delete and Shift+Delete on a plain folder go to <see cref="FolderDeleteRequested"/>, which deletes it off the
+    /// window's thread: the tree's own delete ran on it, and the window froze until it ended (measured: 2.1 s for a
+    /// folder of 2,000 files; its question, too, was this thread's). A held key's repeats are dropped, as in the folder
+    /// view. Anything else (a pin, a library's or This PC's own folders, a drive, a zip) keeps the tree's own Delete.
+    /// </summary>
+    bool TakeDeleteKey(Message msg, Keys keyData)
+    {
+        if (FolderDeleteRequested is not { } delete) return false;
+        if (Anything.Core.ViewKeyRules.ForKey((int)(keyData & Keys.KeyCode), (keyData & Keys.Control) != 0, (keyData & Keys.Shift) != 0,
+                (keyData & Keys.Alt) != 0) != Anything.Core.ViewKeyAction.Delete)
+            return false;
+        if (SelectedPlainFolder() is not { } path) return false;
+        if (((long)msg.LParam & 0x40000000) == 0) delete(path, (keyData & Keys.Shift) != 0);
+        return true;
+    }
+
+    /// <summary>The path of the one selected item when it is a plain folder under a real folder or drive, else null.</summary>
+    string? SelectedPlainFolder()
+    {
+        if (_tree == null) return null;
+        try
+        {
+            if (_tree.GetSelectedItems(out var items) != NavTreeNative.S_OK || items == null) return null;
+            try
+            {
+                if (items.GetCount(out uint n) != NavTreeNative.S_OK || n != 1) return null;
+                if (items.GetItemAt(0, out var item) != NavTreeNative.S_OK || item == null) return null;
+                try
+                {
+                    const uint mask = 0x20000000 | 0x40000000 | 0x00400000 | 0x00010000 | 0x00000020; // SFGAO_FOLDER | FILESYSTEM | STREAM | LINK | CANDELETE
+                    uint attributes = item.GetAttributes(mask, out uint a) >= 0 ? a : 0; // S_FALSE: not all of them, still told
+                    string? path = ShellNative.NameOf(item, SIGDN.FileSysPath);
+                    string? parent = null;
+                    if (_tree.GetNextItem(item, NSTCGNI.PARENT, out var up) == NavTreeNative.S_OK && up != null)
+                    {
+                        try { parent = ParsingName(up); }
+                        finally { Marshal.ReleaseComObject(up); }
+                    }
+                    return Anything.Core.FileOpRules.IsPlainTreeFolder(attributes, path, ParsingName(item), parent) ? path : null;
+                }
+                finally { Marshal.ReleaseComObject(item); }
+            }
+            finally { Marshal.ReleaseComObject(items); }
+        }
+        catch (Exception e) when (e is COMException or InvalidCastException) { return null; }
     }
 
     protected override bool IsInputKey(Keys keyData)

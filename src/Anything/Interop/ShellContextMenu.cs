@@ -128,9 +128,12 @@ internal sealed class ShellContextMenu
     /// <summary>
     /// Shows the menu at <paramref name="screenPoint"/>. Returns false when the shell menu could not be built
     /// (the caller then shows a fallback menu). <paramref name="onRename"/> handles the "rename" verb,
-    /// which the shell cannot perform outside of an Explorer view.
+    /// which the shell cannot perform outside of an Explorer view. <paramref name="onDelete"/> handles "delete" (told
+    /// whether Shift was down: for good), and <paramref name="onPaste"/> a folder's "paste" (false: the shell's own runs):
+    /// the shell's run their whole operation inside InvokeCommand on this thread, and the window froze until it ended.
     /// </summary>
-    public static bool Show(IWin32Window owner, IReadOnlyList<string> paths, Point screenPoint, IReadOnlyList<ExtraMenuItem> extras, Action? onRename)
+    public static bool Show(IWin32Window owner, IReadOnlyList<string> paths, Point screenPoint, IReadOnlyList<ExtraMenuItem> extras, Action? onRename,
+        Action<bool>? onDelete = null, Func<bool>? onPaste = null)
     {
         if (paths.Count == 0) return false;
         var pidls = new List<IntPtr>();
@@ -221,6 +224,13 @@ internal sealed class ShellContextMenu
                     onRename();
                     return true;
                 }
+                // CMIC_MASK_ASYNCOK changes nothing for these two (measured): Rock Preview runs them itself, as it does rename.
+                if (string.Equals(verb, "delete", StringComparison.OrdinalIgnoreCase) && onDelete is not null)
+                {
+                    onDelete(shift || Native.IsKeyDown(Keys.ShiftKey)); // Shift as the menu opened or as Delete is chosen: for good, as in Explorer
+                    return true;
+                }
+                if (string.Equals(verb, "paste", StringComparison.OrdinalIgnoreCase) && onPaste is not null && onPaste()) return true;
                 var info = new CMINVOKECOMMANDINFOEX
                 {
                     cbSize = Marshal.SizeOf<CMINVOKECOMMANDINFOEX>(),

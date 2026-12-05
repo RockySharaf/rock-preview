@@ -87,7 +87,7 @@ static class Program
 
             ApplicationConfiguration.Initialize();
             Application.OleRequired(); // drag and drop: Windows' folder view and navigation pane register their drop targets as they start
-            ShellProcessReference.Register(); // a copy started in the folder view runs on in this process: exit waits for it
+            ShellProcessReference.Register(); // a copy started in the folder view runs on in this process: exit waits for it (and for a delete or drop Rock Preview started)
             AppSettings.MigrateFromAnything(cmd.Demo); // the app used to be called "Anything"
             // Theme must be chosen before any window exists; the full settings load happens in AnythingApp.Create.
             Application.SetColorMode(AppSettings.ColorModeFor(AppSettings.Load(AppSettings.DefaultPath(cmd.Demo)).Theme));
@@ -119,7 +119,8 @@ static class Program
     /// (atidxx64.dll) then reads freed memory and the app crashes as it closes, and Windows' crash report holds the
     /// program file for a minute (an update in that minute couldn't replace it). The app has nothing left to do at that
     /// point: pinned folders still being put in order are waited for, and so is the shell's work in the process (a copy,
-    /// move or delete started in the folder view, which would otherwise stop mid-file).
+    /// move or delete started in the folder view, or a delete or drop Rock Preview started, which would otherwise stop
+    /// mid-file).
     /// </summary>
     static void EndWithoutUnloading()
     {

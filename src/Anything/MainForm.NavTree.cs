@@ -38,6 +38,9 @@ internal sealed partial class MainForm
                 OpenFolder(location);
             };
             tree.FolderOpenInNewTab += OpenTabBehind; // a middle-click, or "Open in new tab": the tab showing stays
+            // Its Delete key on a plain folder: deleted on a thread of its own, as the results' Delete is (the tree's own
+            // delete ran on the window's thread, which froze until it ended).
+            tree.FolderDeleteRequested += (path, permanent) => DeletePaths([path], permanent);
         }
         // Docked from the back of the z-order: the header on top, Quick access, the line, then the places fill the rest.
         _navPanel.Controls.AddRange([_tree, _pinDivider, _pinTree, _pinHeader]);

@@ -68,37 +68,52 @@ internal static class FileOps
 
     /// <summary>
     /// Recycle (or permanently delete), the shell asking first as File Explorer's Delete does (the user's Recycle Bin
-    /// setting; always for a permanent delete). Returns true when the operation ran.
+    /// setting; always for a permanent delete). It runs on whichever thread calls it (with COM; BackgroundDelete runs it
+    /// on one of its own): only the owner window's handle goes to the shell, so its question and errors are owned by and
+    /// modal to that window, and no window object is touched. The boxes it needs are <see cref="ReportDelete"/>'s.
     /// </summary>
-    public static bool Delete(IWin32Window owner, IReadOnlyList<string> paths, bool permanent)
+    public static DeleteResult DeleteNow(IntPtr owner, IReadOnlyList<string> paths, bool permanent)
     {
-        if (paths.Count == 0) return false;
-        switch (ShellFileOperation.Delete(owner.Handle, paths, permanent, out int error, out var skipped))
-        {
-            case ShellFileOperation.Outcome.Done:
-                if (skipped.Count > 0) ShowSkipped(owner, skipped);
-                return true;
-            case ShellFileOperation.Outcome.NotDone: return false;
-            case ShellFileOperation.Outcome.Failed:
-                MessageBox.Show(owner, $"Unable to delete (error 0x{error:X}).", "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return false;
-        }
+        if (paths.Count == 0) return new(false, ShellFileOperation.Outcome.NotDone, 0, []);
+        var outcome = ShellFileOperation.Delete(owner, paths, permanent, out int error, out var skipped);
+        if (outcome != ShellFileOperation.Outcome.Unavailable)
+            return new(outcome == ShellFileOperation.Outcome.Done, outcome, error, skipped);
         // The copy engine isn't there: the older shell function, which asks the same way without FOF_NOCONFIRMATION.
         var op = new Native.SHFILEOPSTRUCT
         {
-            hwnd = owner.Handle,
+            hwnd = owner,
             wFunc = Native.FO_DELETE,
             pFrom = string.Join('\0', paths) + '\0',
             fFlags = (ushort)(permanent ? 0 : Native.FOF_ALLOWUNDO | Native.FOF_WANTNUKEWARNING),
         };
         int r = Native.SHFileOperation(ref op);
-        if (r != 0 && !op.fAnyOperationsAborted)
-            MessageBox.Show(owner, $"Unable to delete (error 0x{r:X}).", "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        return r == 0;
+        return new(r == 0, outcome, 0, [], r, op.fAnyOperationsAborted);
+    }
+
+    /// <summary>
+    /// On the UI thread, once a delete has ended: the boxes it needs (items it couldn't be given, a failure the shell
+    /// didn't show itself), owned by <paramref name="owner"/>. None without an owner: a box out of nowhere would look
+    /// like a crash.
+    /// </summary>
+    public static void ReportDelete(IWin32Window? owner, DeleteResult result)
+    {
+        if (owner is null) return;
+        switch (result.Outcome)
+        {
+            case ShellFileOperation.Outcome.Done:
+                if (result.Skipped.Count > 0) ShowSkipped(owner, result.Skipped);
+                return;
+            case ShellFileOperation.Outcome.NotDone: return; // cancelled at the shell's question, or the shell said why
+            case ShellFileOperation.Outcome.Failed:
+                MessageBox.Show(owner, $"Unable to delete (error 0x{result.Error:X}).", "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+        }
+        if (result.OldShellResult != 0 && !result.OldShellAborted)
+            MessageBox.Show(owner, $"Unable to delete (error 0x{result.OldShellResult:X}).", "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     /// <summary>The items a delete left where they were because the shell couldn't be given them: how many, the first few, and why.</summary>
-    static void ShowSkipped(IWin32Window owner, List<(string Path, int Error)> skipped)
+    static void ShowSkipped(IWin32Window owner, IReadOnlyList<(string Path, int Error)> skipped)
     {
         string nl = Environment.NewLine;
         string count = skipped.Count == 1 ? "1 item couldn't be deleted" : $"{skipped.Count:N0} items couldn't be deleted";
@@ -175,4 +190,17 @@ internal static class FileOps
         try { Clipboard.SetDataObject(data, true, 5, 50); }
         catch (System.Runtime.InteropServices.ExternalException) { }
     }
+}
+
+/// <summary>What a delete came to, for the window to tell on the UI thread (<see cref="FileOps.ReportDelete"/>).</summary>
+/// <param name="Done">The delete ran (the copy engine's Done, or the older function's success).</param>
+/// <param name="Outcome">What the copy engine said; Unavailable: the older shell function ran instead.</param>
+/// <param name="Error">The HRESULT of a failure the shell didn't show itself (<see cref="ShellFileOperation.Outcome.Failed"/>).</param>
+/// <param name="Skipped">Paths still there that the shell couldn't be given, with the reason.</param>
+/// <param name="OldShellResult">The older shell function's result, when the copy engine wasn't there (0 = it ran).</param>
+/// <param name="OldShellAborted">The older function's own question was cancelled: nothing more to say.</param>
+internal sealed record DeleteResult(bool Done, ShellFileOperation.Outcome Outcome, int Error,
+    IReadOnlyList<(string Path, int Error)> Skipped, int OldShellResult = 0, bool OldShellAborted = false)
+{
+    public IReadOnlyList<string> SkippedPaths => [.. Skipped.Select(s => s.Path)];
 }

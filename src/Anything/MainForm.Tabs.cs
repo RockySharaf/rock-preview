@@ -64,6 +64,7 @@ internal sealed partial class MainForm
             Explorer.SelectionContentChanged += () => { if (Window?._tab == this) Window.QueueStatusUpdate(); }; // the selection's size
             Explorer.NavigationFailed += msg => Window?.OnTabNavigationFailed(this, msg);
             Explorer.FolderOpenInNewTab += location => Window?.OpenTabBehind(location); // its menu's "Open in new tab"
+            Explorer.DeletingSelection += watch => Window?.OnTabDeletingSelection(this, watch);
         }
 
         /// <summary>The window the tab is in.</summary>

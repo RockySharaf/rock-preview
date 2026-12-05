@@ -40,6 +40,7 @@ internal sealed partial class ExplorerHost : Control
     readonly System.Windows.Forms.Timer _selectTimer = new() { Interval = 100 };
     readonly System.Windows.Forms.Timer _themeTimer = new() { Interval = 400 };
     readonly System.Windows.Forms.Timer _newFolderTimer = new() { Interval = NewFolderRename.WaitMilliseconds };
+    readonly System.Windows.Forms.Timer _pastedTimer = new() { Interval = 250 };
     string? _lastSelection;
     int _lastSelectionCount = -1;
     int _lastFocused = -1;
@@ -72,6 +73,11 @@ internal sealed partial class ExplorerHost : Control
     /// <summary>Raised when the first selected item (or the selection count) changes.</summary>
     public event Action? SelectionChanged;
     public event Action<string>? NavigationFailed;
+    /// <summary>
+    /// The view is about to delete its selection (the Delete key, the command bar), on the shell's own thread: the
+    /// window lets go of a previewed file first, and opens none of them until the watch says the delete looks over.
+    /// </summary>
+    public event Action<Anything.Interop.ShellProcessReference.ShellVerbWatch>? DeletingSelection;
 
     /// <summary>
     /// The selection is only the item Back, Forward or Up selected by itself (the one they came from): the user hasn't
@@ -88,6 +94,7 @@ internal sealed partial class ExplorerHost : Control
         _selectTimer.Tick += (_, _) => TrySelectPending();
         _themeTimer.Tick += (_, _) => { _themeTimer.Stop(); ApplyViewTheme(); };
         _newFolderTimer.Tick += (_, _) => { _newFolderTimer.Stop(); EndNewFolderWatch(); };
+        _pastedTimer.Tick += (_, _) => SelectPastedNow();
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
     }
 
@@ -194,6 +201,7 @@ internal sealed partial class ExplorerHost : Control
             _selectTimer.Dispose();
             _themeTimer.Dispose();
             _newFolderTimer.Dispose();
+            _pastedTimer.Dispose();
             WatchUserInput(false);
             EndNewFolderWatch();
             ReleaseBrowser();
@@ -1379,6 +1387,64 @@ internal sealed partial class ExplorerHost : Control
         finally { Marshal.ReleaseComObject(fv); }
     }
 
+    /// <summary>
+    /// Deletes the selection as the view's Delete key would, but on the shell's own thread: the view's verb returns at
+    /// once, where its key ran the whole delete on this thread and the window froze until it ended. Shift held (the shell
+    /// reads this thread's key state) deletes for good, after the shell asks. False when nothing is selected or the view
+    /// refused: the key then goes to the view as before. True, doing nothing, while an earlier delete from this view is
+    /// still taking any of the selected items away.
+    /// </summary>
+    public bool DeleteSelection()
+    {
+        var fv = GetView<IFolderView2>(ShellNative.IID_IFolderView2);
+        if (fv == null) return false;
+        try
+        {
+            if (fv.ItemCount(0x1 /* SVGIO_SELECTION */, out int selected) != ShellNative.S_OK || selected == 0) return false;
+            // The items go only gradually (the first after about 2 s for 2,000 files), still selected meanwhile: a second
+            // Delete would start the same delete again, and the shell would report each item the other took as not found.
+            // The view's own Delete ran on this thread, so a second press came only once the items had gone.
+            var (paths, works) = SelectionToDelete();
+            _deletes.RemoveAll(d => d.Watch.Over);
+            if (FileOpRules.RepeatsADelete(paths, [.. _deletes.Select(d => d.Paths)])) return true;
+            var watch = Anything.Interop.ShellProcessReference.WatchShellVerb();
+            DeletingSelection?.Invoke(watch);
+            bool taken = false;
+            try { taken = fv.InvokeVerbOnSelection("delete") == ShellNative.S_OK; }
+            // The shell's thread takes no reference on the process: exit and updates wait for it through the watch. A
+            // refused delete ends the watch at once, so nothing stays held back for it.
+            finally { if (taken) watch.Start(); else watch.Cancel(); }
+            if (!taken) return false;
+            _deletes.Add((works, watch));
+            return true;
+        }
+        catch (COMException) { return false; }
+        finally { Marshal.ReleaseComObject(fv); }
+    }
+
+    /// <summary>The most selected items read to tell a repeated Delete: a bigger selection holds back their folders.</summary>
+    const int DeleteReadMax = 1000;
+
+    /// <summary>This view's deletes the shell's thread may still be running, with what each works on.</summary>
+    readonly List<(TouchedPaths Paths, Anything.Interop.ShellProcessReference.ShellVerbWatch Watch)> _deletes = [];
+
+    /// <summary>
+    /// The selection a delete would work on, as paths (the location itself for items without one, a phone's), and what
+    /// that delete holds while it runs: those paths, or for a selection of more than <see cref="DeleteReadMax"/> the
+    /// folders holding the ones read.
+    /// </summary>
+    (IReadOnlyList<string> Paths, TouchedPaths Works) SelectionToDelete()
+    {
+        var paths = GetSelectedPaths(DeleteReadMax + 1);
+        if (paths.Count == 0)
+        {
+            string place = CurrentParsingName ?? CurrentPath ?? "";
+            return ([place], new TouchedPaths([place]));
+        }
+        if (paths.Count <= DeleteReadMax) return (paths, new TouchedPaths(paths));
+        return (paths, new TouchedPaths(paths.Select(p => Path.GetDirectoryName(p) ?? p)));
+    }
+
     public void SelectNone()
     {
         var view = GetView<IShellView>(ShellNative.IID_IShellView);
@@ -1418,6 +1484,194 @@ internal sealed partial class ExplorerHost : Control
     {
         FocusView();
         SendKeys.SendWait(keys);
+    }
+
+    // ---- paste --------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Ctrl+V, Shift+Insert, Edit › Paste, the command bar: the clipboard's files into the open folder, copied or moved on
+    /// the shell's own thread (<see cref="ShellPaste"/>); the view's own paste ran the whole copy on this thread and the
+    /// window froze until it ended. False when the clipboard holds no files or the folder takes none.
+    /// </summary>
+    public bool PasteFromClipboard()
+    {
+        if (ShellPaste.ReadClipboard() is not { } data) return false;
+        try { return PasteData(data) != ShellPaste.Started.NotStarted; }
+        finally { Marshal.Release(data.Data); }
+    }
+
+    /// <summary>
+    /// The paste itself, with the data handed in, into the folder the view shows (a library, a zip folder too). Once it
+    /// has ended, what it brought is selected (<see cref="SelectPastedNow"/>).
+    /// </summary>
+    internal ShellPaste.Started PasteData(ShellPaste.PasteData data, Action<int?>? done = null)
+    {
+        var fv = GetView<IFolderView2>(ShellNative.IID_IFolderView2);
+        if (fv == null) return ShellPaste.Started.NotStarted;
+        IntPtr folder = IntPtr.Zero;
+        try
+        {
+            var iid = IID_IShellFolder;
+            if (fv.GetFolder(ref iid, out folder) != ShellNative.S_OK || folder == IntPtr.Zero) return ShellPaste.Started.NotStarted;
+            var pasted = PastedItemsOf(fv, data);
+            return ShellPaste.Into(FindForm()?.Handle ?? Handle, folder, data, performed =>
+            {
+                if (pasted != null && performed != AsyncDropRules.None) SelectPasted(pasted);
+                done?.Invoke(performed);
+            });
+        }
+        catch (COMException) { return ShellPaste.Started.NotStarted; }
+        finally
+        {
+            if (folder != IntPtr.Zero) Marshal.Release(folder);
+            Marshal.ReleaseComObject(fv);
+        }
+    }
+
+    /// <summary>The command bar's and Edit menu's Paste: files as above; anything else the view's own paste (its background menu's command).</summary>
+    public void Paste()
+    {
+        if (!PasteFromClipboard()) InvokeBackgroundCommand("paste", byMenuItem: false);
+    }
+
+    // ---- selecting what a paste brought -------------------------------------------------------
+
+    /// <summary>Where a paste's items land, to be selected once it has ended, and the view's selection as last seen.</summary>
+    sealed class PastedItems(string folder, HashSet<string> paths, int selectedCount, string? firstSelected)
+    {
+        public readonly string Folder = folder;
+        public readonly HashSet<string> Paths = paths; // the folder, and each pasted item's name
+        public readonly HashSet<string> Found = new(StringComparer.OrdinalIgnoreCase);
+        public int SelectedCount = selectedCount;      // any other selection since is the user's
+        public string? FirstSelected = firstSelected;
+        public int Looks;                              // looks through the view's items begun
+        public int Next = -1;                          // the item the look under way has got to; -1: none under way
+    }
+
+    PastedItems? _pasted;
+
+    /// <summary>How many looks through the view's items, 250 ms apart, find the pasted items: the view hears of them only after the shell has made them.</summary>
+    const int PastedLooks = 16;
+
+    /// <summary>How long one go at it may keep the window's thread (a look is spread over goes 15 ms apart): 2,000 items at once froze it for 0.85 s.</summary>
+    const int PastedGoMs = 20;
+
+    /// <summary>The most of the view's items looked through, the newest (which the view keeps last) in a bigger folder.</summary>
+    const int PastedScanMax = 5000;
+
+    /// <summary>
+    /// Where the items <paramref name="data"/> holds will land in the folder the view shows, or null when that can't be
+    /// told: a folder without a path (a library, a phone), items without one, or the folder they come from (a copy there
+    /// makes "- Copy" items, and the originals mustn't be taken for them).
+    /// </summary>
+    PastedItems? PastedItemsOf(IFolderView2 fv, ShellPaste.PasteData data)
+    {
+        if (CurrentPath is not { Length: > 0 } folder) return null;
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string source in data.Paths)
+        {
+            string trimmed = source.TrimEnd('\\');
+            if (string.Equals(Path.GetDirectoryName(trimmed), folder.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return null;
+            if (Path.GetFileName(trimmed) is { Length: > 0 } name) paths.Add(Path.Combine(folder, name));
+        }
+        if (paths.Count == 0) return null;
+        int selected = fv.ItemCount(0x1 /* SVGIO_SELECTION */, out int s) == ShellNative.S_OK ? s : -1;
+        return new PastedItems(folder, paths, selected, FirstSelectedPath(fv));
+    }
+
+    void SelectPasted(PastedItems pasted)
+    {
+        _pasted = pasted;
+        _pastedTimer.Interval = 15;
+        _pastedTimer.Start();
+    }
+
+    void StopSelectingPasted()
+    {
+        _pastedTimer.Stop();
+        _pasted = null;
+    }
+
+    /// <summary>
+    /// Selects the items a paste brought and shows the first, as the view's own paste did: Rock Preview's paste drops on
+    /// the folder, which the view never sees. Only while the view still shows that folder and the user hasn't changed
+    /// the selection since the paste began (nor since the last go); looked for again until all are found or a few
+    /// seconds pass, a little at a time so the window goes on meanwhile.
+    /// </summary>
+    void SelectPastedNow()
+    {
+        var p = _pasted;
+        if (p == null || IsDisposed || !string.Equals(CurrentPath, p.Folder, StringComparison.OrdinalIgnoreCase))
+        {
+            StopSelectingPasted();
+            return;
+        }
+        var fv = GetView<IFolderView2>(ShellNative.IID_IFolderView2);
+        if (fv == null) { StopSelectingPasted(); return; }
+        try
+        {
+            int selected = fv.ItemCount(0x1 /* SVGIO_SELECTION */, out int s) == ShellNative.S_OK ? s : -1;
+            if (selected != p.SelectedCount || !string.Equals(FirstSelectedPath(fv), p.FirstSelected, StringComparison.OrdinalIgnoreCase))
+            {
+                StopSelectingPasted(); // the user's own selection stands
+                return;
+            }
+            if (fv.ItemCount(0x2 /* SVGIO_ALLVIEW */, out int count) != ShellNative.S_OK) return;
+            if (p.Next < 0)
+            {
+                if (++p.Looks > PastedLooks) { StopSelectingPasted(); return; }
+                p.Next = Math.Max(0, count - Math.Max(PastedScanMax, p.Paths.Count * 2));
+            }
+            var iid = ShellNative.IID_IShellItem;
+            long until = Environment.TickCount64 + PastedGoMs;
+            while (p.Next < count && p.Found.Count < p.Paths.Count && Environment.TickCount64 < until)
+            {
+                int i = p.Next++;
+                if (fv.GetItem(i, ref iid, out var ptr) != ShellNative.S_OK || ptr == IntPtr.Zero) continue;
+                object? obj = null;
+                try
+                {
+                    obj = Marshal.GetObjectForIUnknown(ptr);
+                    if (obj is not IShellItem item || ShellNative.NameOf(item, SIGDN.FileSysPath) is not { } path) continue;
+                    if (!p.Paths.Contains(path) || !p.Found.Add(path)) continue;
+                    fv.SelectItem(i, p.Found.Count == 1
+                        ? ShellNative.SVSI_SELECT | ShellNative.SVSI_DESELECTOTHERS | ShellNative.SVSI_ENSUREVISIBLE | ShellNative.SVSI_FOCUSED
+                        : ShellNative.SVSI_SELECT);
+                }
+                finally
+                {
+                    if (obj != null) Marshal.ReleaseComObject(obj);
+                    Marshal.Release(ptr);
+                }
+            }
+            p.SelectedCount = fv.ItemCount(0x1 /* SVGIO_SELECTION */, out s) == ShellNative.S_OK ? s : -1;
+            p.FirstSelected = FirstSelectedPath(fv);
+            if (p.Found.Count >= p.Paths.Count) { StopSelectingPasted(); return; }
+            bool looked = p.Next >= count;
+            if (looked) p.Next = -1; // the next look once the view may have heard of more
+            _pastedTimer.Interval = looked ? 250 : 15;
+        }
+        catch (COMException) { StopSelectingPasted(); }
+        finally { Marshal.ReleaseComObject(fv); }
+    }
+
+    /// <summary>The first selected item's file-system path, or null: compared by name, as the view's indexes may move when items come.</summary>
+    static string? FirstSelectedPath(IFolderView2 fv)
+    {
+        if (fv.GetSelectedItem(-1, out int first) != ShellNative.S_OK || first < 0) return null;
+        var iid = ShellNative.IID_IShellItem;
+        if (fv.GetItem(first, ref iid, out var ptr) != ShellNative.S_OK || ptr == IntPtr.Zero) return null;
+        object? obj = null;
+        try
+        {
+            obj = Marshal.GetObjectForIUnknown(ptr);
+            return obj is IShellItem item ? ShellNative.NameOf(item, SIGDN.FileSysPath) : null;
+        }
+        finally
+        {
+            if (obj != null) Marshal.ReleaseComObject(obj);
+            Marshal.Release(ptr);
+        }
     }
 
     static readonly Guid FMTID_Storage = new("B725F130-47EF-101A-A5F1-02608C9EEBAC");
@@ -1518,7 +1772,11 @@ internal sealed partial class ExplorerHost : Control
     [DllImport("user32.dll")] static extern IntPtr GetFocus();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
 
-    /// <summary>Lets the shell view handle its accelerators (Delete, F2, Ctrl+C/X/V/A...) before Rock Preview's menus.</summary>
+    /// <summary>
+    /// Lets the shell view handle its accelerators (F2, Ctrl+C/X/A...) before Rock Preview's menus. Delete and
+    /// Shift+Delete delete on the shell's thread (<see cref="DeleteSelection"/>), and Ctrl+V and Shift+Insert paste
+    /// Rock Preview's way (<see cref="PasteFromClipboard"/>) when the clipboard holds files.
+    /// </summary>
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (FocusInView(out bool inRename) && inRename && IsRenameKey(keyData)) return false;
@@ -1533,6 +1791,16 @@ internal sealed partial class ExplorerHost : Control
                 // Only while the file view itself has focus: in the navigation pane, Delete must not act on the view's selection.
                 if (view.GetWindow(out var viewHwnd) == ShellNative.S_OK && (msg.HWnd == viewHwnd || IsChild(viewHwnd, msg.HWnd)))
                 {
+                    // Delete and paste are Rock Preview's: the view's own run the whole delete or copy on this thread (the
+                    // window froze until it ended). With nothing selected, or no files on the clipboard, the key goes on
+                    // to the view, as before.
+                    var action = ViewKeyRules.ForKey((int)(keyData & Keys.KeyCode), (keyData & Keys.Control) != 0,
+                        (keyData & Keys.Shift) != 0, (keyData & Keys.Alt) != 0);
+                    // A held key's repeats are dropped: the shell deletes or pastes on its own thread, so each would start
+                    // the same delete or move again while the first is still under way (a copy as many times over).
+                    if (action != ViewKeyAction.None && ((long)msg.LParam & 0x40000000) != 0) return true;
+                    if (action == ViewKeyAction.Delete && DeleteSelection()) return true;
+                    if (action == ViewKeyAction.Paste && PasteFromClipboard()) return true;
                     var m = new MSG { hwnd = msg.HWnd, message = msg.Msg, wParam = msg.WParam, lParam = msg.LParam };
                     if (view.TranslateAccelerator(ref m) == ShellNative.S_OK) return true;
                     if (keyData == Keys.Back) { GoUp(); return true; }

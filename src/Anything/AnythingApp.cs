@@ -866,7 +866,7 @@ internal sealed partial class AnythingApp : ApplicationContext
         if (!UpdatesItself || _exiting || NewVersion is null || UpdateProgress is not null) return;
         if (UpdateError is not null && _autoUpdateTried == NewVersion) return; // it didn't work for this version: Update now in the bar
         if (_windows.Any(w => w.Visible)) return; // in use: when its windows are closed, or tonight
-        if (ShellProcessReference.Busy) return; // a copy from the folder view still going: the next hourly look tries again
+        if (ShellProcessReference.Busy) return; // a copy from the folder view, or a delete or drop Rock Preview started, still going: the next hourly look tries again
         _autoUpdateTried = NewVersion;
         UpdateNow(background: true, unattended: true);
     }
@@ -933,7 +933,7 @@ internal sealed partial class AnythingApp : ApplicationContext
             return;
         }
         if (Settings.LastScheduledUpdate >= slot) return;
-        if (ShellProcessReference.Busy) return; // a copy from the folder view still going (overnight): the next minute's look tries again
+        if (ShellProcessReference.Busy) return; // a copy from the folder view, or a delete or drop Rock Preview started, still going (overnight): the next minute's look tries again
         _nightlyBusy = true;
         try
         {
