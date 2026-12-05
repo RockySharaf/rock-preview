@@ -260,7 +260,8 @@ public sealed class FolderWatcherTests : IDisposable
         using var changed = new ManualResetEventSlim(false);
         host.Index.Changed += changed.Set;
         File.Create(Path.Combine(_root, "empty.txt")).Dispose(); // one Created event: Index.Add, which raises nothing itself
-        Assert.True(changed.Wait(2_000), "no Changed for a new file");
+        // Windows reports the change within milliseconds, but the whole suite runs in parallel: 2 s once wasn't enough.
+        Assert.True(changed.Wait(10_000), "no Changed for a new file");
         Assert.True(Has(host, "empty.txt"));
     }
 }
