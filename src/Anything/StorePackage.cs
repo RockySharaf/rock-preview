@@ -13,8 +13,8 @@ namespace Anything;
 /// indexes by scanning folders, unless its opt-in helper (<see cref="IndexHelper"/>, started elevated through
 /// shell:AppsFolder with Windows' permission) or a service Setup installed reads the drives for it. Windows starts it with
 /// Windows through the package's startup task (off unless turned on; the first window offers it once), and again after a
-/// Store update (<see cref="RegisterRestartAfterUpdate"/>); its own restarts go through its app alias, which starts it
-/// inside its package.
+/// Store update (<see cref="RegisterRestartAfterUpdate"/>, taken back when the user quits); its own restarts go through
+/// its app alias, which starts it inside its package.
 /// </summary>
 internal static class StorePackage
 {
@@ -91,10 +91,25 @@ internal static class StorePackage
         catch (Exception) { }
     }
 
+    /// <summary>
+    /// Takes that registration back when the user quits (the tray's Exit, -exit, a restart of its own, the last window
+    /// closed, Task Manager): the process can stay a while after that, finishing a delete or a drop it handed to the
+    /// shell, and a Store update applied meanwhile would otherwise start the app the user had just closed. A copy started
+    /// during that wait registers itself, so only that one comes back.
+    /// </summary>
+    public static void UnregisterRestartAfterUpdate()
+    {
+        try { UnregisterApplicationRestart(); }
+        catch (Exception) { }
+    }
+
     const uint RESTART_NO_CRASH = 1, RESTART_NO_HANG = 2, RESTART_NO_REBOOT = 8;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     static extern int RegisterApplicationRestart(string commandLine, uint flags);
+
+    [DllImport("kernel32.dll")]
+    static extern int UnregisterApplicationRestart();
 
     /// <summary>Waits for Windows' answer on a pool thread (it never needs the UI thread, and the setting is applied at once).</summary>
     static T Wait<T>(Func<Task<T>> work) => Task.Run(work).GetAwaiter().GetResult();

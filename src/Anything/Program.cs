@@ -82,7 +82,8 @@ static class Program
         {
             if (cmd.Exit) return 0;
 
-            // Back in the tray after a Store update closes it (only this running copy registers, once it's the one).
+            // Back in the tray after a Store update closes it (only this running copy registers, once it's the one; ExitApp
+            // takes it back when the user quits).
             if (StorePackage.IsInstalled && !cmd.Demo) StorePackage.RegisterRestartAfterUpdate();
 
             ApplicationConfiguration.Initialize();

@@ -65,19 +65,63 @@ public static class FileOpRules
     public static bool CountsForDelete(bool openBeforeDelete, bool isProgressWindow) => !openBeforeDelete || isProgressWindow;
 
     /// <summary>
-    /// Whether a delete of <paramref name="selected"/> would repeat one still under way (each holding the paths it works
-    /// on): the folder view's delete runs on the shell's thread and its items go only gradually, so a second Delete
-    /// pressed meanwhile would start a second delete of the same items, and the shell would report every item the other
-    /// took first as not found. Refused while any selected item is still being deleted.
+    /// Whether the folder view's delete has settled for what waits on it in the window: a second Delete of its items, and
+    /// the preview of one. The shell runs the delete on a thread it starts for it, from shcore.dll as SHCreateThread does
+    /// (<paramref name="shellThreads"/> such threads started by the verb, <paramref name="shellThreadsAlive"/> of them still
+    /// running): settled once that thread has ended, and not before, whatever the windows say. Measured: it runs from the
+    /// shell's question to the last item and ends 0.1 s after a No or a cancel, and 2.5 to 5 s after the last item. The
+    /// window rule (<paramref name="looksOver"/>, <see cref="DeleteLooksOver"/>, which exit and updates wait for) is wrong
+    /// both ways for this: every operation of the process shares the progress window, so another one's copy kept a
+    /// cancelled delete looking under way for as long as it ran; and it lets go while the delete still runs (2 s before its
+    /// thread ended, measured; at its 10-minute cap; with no window in a big delete's first 10 s), when a second Delete
+    /// would start a second delete of the items still listed and the preview would open one being deleted. No such thread
+    /// seen (another Windows): every thread the verb started has ended (<paramref name="threadsStarted"/>,
+    /// <paramref name="threadsAlive"/>), or the window rule. Settled anyway <see cref="SettleMaxMs"/> after the delete began
+    /// (<paramref name="elapsedMs"/>): a shell extension loaded for the verb could start a thread of its own from shcore.dll
+    /// that lives on, and a refused Delete does nothing at all, so it must not wait on such a thread for good.
     /// </summary>
-    public static bool RepeatsADelete(IReadOnlyList<string> selected, IReadOnlyCollection<TouchedPaths> underWay)
-    {
-        if (underWay.Count == 0) return false;
-        foreach (string path in selected)
-            foreach (var d in underWay)
-                if (d.Touches(path)) return true;
-        return false;
-    }
+    public static bool DeleteSettled(bool looksOver, int threadsStarted, int threadsAlive, int shellThreads, int shellThreadsAlive, long elapsedMs = 0)
+        => elapsedMs >= SettleMaxMs
+           || (shellThreads > 0 ? shellThreadsAlive == 0 : looksOver || (threadsStarted > 0 && threadsAlive == 0));
+
+    /// <summary>The longest a delete holds back a second Delete and the preview, whatever its threads do: 30 minutes.</summary>
+    public const long SettleMaxMs = 30 * 60 * 1000;
+
+    /// <summary>
+    /// The threads a call started: those of the process after it (<paramref name="after"/>) that weren't there before
+    /// (<paramref name="before"/>). The folder view's delete verb starts one for the delete and returns (measured: one
+    /// each time, recycling or deleting for good, with or without its question).
+    /// </summary>
+    public static List<int> ThreadsStarted(IReadOnlySet<int> before, IEnumerable<int> after) => [.. after.Where(t => !before.Contains(t))];
+
+    /// <summary>The most selected items the folder view's delete reads to tell what it works on (past that, their folders).</summary>
+    public const int DeleteReadMax = 10_000;
+
+    /// <summary>
+    /// What the folder view's delete of <paramref name="selected"/> (read up to <see cref="DeleteReadMax"/> + 1) works on,
+    /// held back from a second Delete and from the preview while it runs: those items, so the rest of the folder stays
+    /// free. For a selection too big to read whole, the items not read are unknown: the folder shown
+    /// (<paramref name="folder"/>) and those of the items read; in a view without a folder of its own (a library, search
+    /// results: <paramref name="folder"/> null), whose items come from many folders, everything. With no paths (a phone's
+    /// items), the place shown (<paramref name="place"/>).
+    /// </summary>
+    public static TouchedPaths DeleteHolds(IReadOnlyList<string> selected, string place, string? folder)
+        => selected.Count == 0 ? new TouchedPaths([place])
+           : selected.Count <= DeleteReadMax ? new TouchedPaths(selected)
+           : string.IsNullOrEmpty(folder) ? TouchedPaths.Everything
+           : new TouchedPaths(selected.Select(p => Path.GetDirectoryName(p) ?? p).Append(folder));
+
+    /// <summary>
+    /// Whether a delete holding <paramref name="wouldHold"/> (<see cref="DeleteHolds"/>) would repeat one still under way
+    /// (each holding what it works on): the folder view's delete runs on the shell's thread and its items go only
+    /// gradually, so a second Delete pressed meanwhile would start a second delete of the same items, and the shell would
+    /// report every item the other took first as not found. Refused while the two share anything: a selected item being
+    /// deleted, a selected folder holding one, or for a selection too big to read whole, its folder (Ctrl+A over 20,000
+    /// files while the last 5,000 were recycled: the first 10,001 read held none of them, and the delete would have taken
+    /// all 20,000). A big selection in another folder goes ahead.
+    /// </summary>
+    public static bool RepeatsADelete(TouchedPaths wouldHold, IReadOnlyCollection<TouchedPaths> underWay)
+        => underWay.Any(d => d.Overlaps(wouldHold));
 
     /// <summary>
     /// Whether a navigation pane item is a plain folder Rock Preview may delete itself, off the window's thread (the
@@ -118,6 +162,7 @@ public static class FileOpRules
 public sealed class TouchedPaths
 {
     readonly HashSet<string> _paths = new(StringComparer.OrdinalIgnoreCase);
+    readonly bool _everything;
 
     public TouchedPaths(IEnumerable<string> paths)
     {
@@ -129,13 +174,41 @@ public sealed class TouchedPaths
         }
     }
 
-    /// <summary>How many paths it holds.</summary>
+    TouchedPaths(bool everything) => _everything = everything;
+
+    /// <summary>
+    /// Every path: what a delete too big to read whole holds in a view of items from many folders (a library, search
+    /// results), where the items it didn't read could be anywhere.
+    /// </summary>
+    public static TouchedPaths Everything { get; } = new(true);
+
+    /// <summary>It holds every path (<see cref="Everything"/>).</summary>
+    public bool IsEverything => _everything;
+
+    /// <summary>How many paths it holds (none listed for <see cref="Everything"/>).</summary>
     public int Count => _paths.Count;
+
+    /// <summary>
+    /// Whether the two share anything: a path of one is, or is inside, a path of the other (a file being deleted, its
+    /// folder selected). <see cref="Everything"/> shares something with any that holds a path.
+    /// </summary>
+    public bool Overlaps(TouchedPaths other)
+    {
+        if (_everything) return other._everything || other.Count > 0;
+        if (other._everything) return Count > 0;
+        foreach (string p in other._paths)
+            if (Touches(p)) return true;
+        foreach (string p in _paths)
+            if (other.Touches(p)) return true;
+        return false;
+    }
 
     /// <summary>Whether <paramref name="path"/> is one of the paths, or inside a folder that is.</summary>
     public bool Touches(string? path)
     {
-        if (string.IsNullOrEmpty(path) || _paths.Count == 0) return false;
+        if (string.IsNullOrEmpty(path)) return false;
+        if (_everything) return true;
+        if (_paths.Count == 0) return false;
         string p = path.TrimEnd('\\');
         while (p.Length > 0)
         {

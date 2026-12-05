@@ -205,6 +205,158 @@ public sealed class FolderWatcherTests : IDisposable
     }
 
     [Fact]
+    public void A_watcher_that_fails_as_it_starts_is_not_kept_and_is_tried_again()
+    {
+        // Windows reports a refused watch on a thread of its own, after EnableRaisingEvents has returned: here the error
+        // comes before the watcher is kept. Kept anyway, it was dead and never tried again (only a missing one is).
+        var clock = new Clock();
+        var host = new Host();
+        using var root = new FolderIndexer(host, _root) { Ticks = clock.Read };
+        int fail = 1;
+        root.WatcherStartedForTest = _ => { if (Interlocked.Exchange(ref fail, 0) == 1) root.OnWatcherError(new Win32Exception(5)); };
+        root.Scan(CancellationToken.None);
+        Assert.False(root.Watching);
+        Assert.Single(host.Rescans);
+        root.StartMonitoring(); // the rescan it asked for doesn't watch it before its time
+        Assert.False(root.Watching);
+        clock.Now += 30_000;
+        Assert.True(root.WatcherDue);
+        Assert.True(root.TryWatchNow());
+        Assert.True(root.Watching);
+        Assert.False(root.WatcherDue);
+    }
+
+    /// <summary>What a share answers a change buffer over 64 KB with: ERROR_INVALID_PARAMETER, after the watcher started.</summary>
+    static void RefuseOver64KB(FolderIndexer root, FileSystemWatcher w, List<int> sizes)
+    {
+        lock (sizes) sizes.Add(w.InternalBufferSize);
+        if (w.InternalBufferSize > 64 * 1024) root.OnWatcherError(new Win32Exception(87));
+    }
+
+    [Fact]
+    public void A_link_to_a_share_that_refuses_a_1_MB_buffer_is_watched_again_at_once_with_64_KB()
+    {
+        // A folder that is a link to a share is planned as local and given 1 MB (measured: refused with error 87).
+        var clock = new Clock();
+        var host = new Host();
+        var sizes = new List<int>();
+        using var root = new FolderIndexer(host, _root) { WatchBuffer = 1 << 20, Ticks = clock.Read };
+        root.WatcherStartedForTest = w => RefuseOver64KB(root, w, sizes);
+        root.Scan(CancellationToken.None);
+        Assert.False(root.Watching);
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        Assert.True(root.WatcherDue); // at once: the buffer was refused, not the watch
+        root.StartMonitoring(); // as the rescan it asked for does
+        Assert.True(root.Watching);
+        Assert.Equal([1 << 20, 64 * 1024], sizes);
+
+        // Overflows never grow it past 64 KB again.
+        root.OnWatcherError(new InternalBufferOverflowException());
+        Assert.True(WaitFor(() => host.Rescans.Count == 2), "no catch-up scan asked for");
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        Assert.True(root.Watching);
+        Assert.Equal([1 << 20, 64 * 1024], sizes);
+    }
+
+    [Fact]
+    public void A_refused_buffer_reported_after_the_watcher_was_kept_is_also_watched_again_at_once_with_64_KB()
+    {
+        // The order measured on a share: the error came a moment after EnableRaisingEvents returned, the watcher kept.
+        var clock = new Clock();
+        var host = new Host();
+        using var root = new FolderIndexer(host, _root) { WatchBuffer = 1 << 20, Ticks = clock.Read };
+        root.Scan(CancellationToken.None);
+        Assert.True(root.Watching);
+        root.OnWatcherError(new Win32Exception(87));
+        Assert.False(root.Watching);
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        Assert.True(root.WatcherDue);
+        root.StartMonitoring();
+        Assert.True(root.Watching);
+    }
+
+    [Fact]
+    public void A_buffer_grown_past_64_KB_that_a_share_refuses_goes_back_to_64_KB_for_good()
+    {
+        // A folder tab's root starts at 64 KB and doubles at an overflow: behind a link to a share, 128 KB is refused.
+        var clock = new Clock();
+        var host = new Host();
+        using var root = new FolderIndexer(host, _root) { Ticks = clock.Read };
+        root.Scan(CancellationToken.None);
+        root.OnWatcherError(new InternalBufferOverflowException());
+        Assert.True(WaitFor(() => host.Rescans.Count == 1), "no catch-up scan asked for");
+        Assert.Equal(128 * 1024, root.WatchBufferBytes);
+        root.OnWatcherError(new Win32Exception(87)); // what the restarted watch is answered with
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        Assert.True(root.WatcherDue);
+        root.StartMonitoring();
+        Assert.True(root.Watching);
+        root.OnWatcherError(new InternalBufferOverflowException());
+        Assert.True(WaitFor(() => host.Rescans.Count == 3), "no catch-up scan asked for");
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        Assert.True(root.Watching);
+    }
+
+    [Fact]
+    public void A_link_to_a_share_held_at_64_KB_is_paused_after_two_overflows_as_a_share_is()
+    {
+        // Its buffer can't grow either: busy (a sync job writing into it), it overflowed during every catch-up scan, and
+        // each overflow asked for another full listing over the network, back to back for as long as the writes went on.
+        var clock = new Clock();
+        var host = new Host();
+        var sizes = new List<int>();
+        using var root = new FolderIndexer(host, _root) { WatchBuffer = 1 << 20, Ticks = clock.Read };
+        root.WatcherStartedForTest = w => RefuseOver64KB(root, w, sizes);
+        root.Scan(CancellationToken.None);
+        root.StartMonitoring(); // as the rescan the refusal asked for does: watched again at 64 KB
+        Assert.True(root.Watching);
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        int asked = host.Rescans.Count;
+
+        // A first overflow: one catch-up scan, still watched.
+        root.OnWatcherError(new InternalBufferOverflowException());
+        Assert.True(WaitFor(() => host.Rescans.Count == asked + 1), "no catch-up scan asked for");
+        Assert.True(root.Watching);
+        Assert.False(root.WatcherDue);
+
+        // Another a minute later: one more scan, then no watcher (so no more overflows) for 10 minutes.
+        clock.Now += 60_000;
+        root.OnWatcherError(new Win32Exception(1022)); // ERROR_NOTIFY_ENUM_DIR, a share's overflow
+        Assert.True(WaitFor(() => host.Rescans.Count == asked + 2), "no catch-up scan asked for");
+        Assert.True(WaitFor(() => !root.Watching), "the watcher was not turned off");
+        root.Scan(CancellationToken.None); // the scan it asked for, and the manager's StartMonitoring after it: not before its time
+        root.StartMonitoring();
+        Assert.False(root.Watching);
+        clock.Now += 10 * 60_000 - 1;
+        Assert.False(root.WatcherDue);
+        clock.Now += 1;
+        Assert.True(root.WatcherDue); // the manager then watches it and rescans it (it gets no scheduled network rescans)
+        Assert.True(root.TryWatchNow());
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+        lock (sizes) Assert.All(sizes.Skip(1), s => Assert.Equal(64 * 1024, s)); // never asked for more than 64 KB again
+    }
+
+    [Fact]
+    public void A_watch_refused_at_64_KB_too_fails_as_any_other_does()
+    {
+        // No loop: the buffer is let down once; refused again at 64 KB, the usual wait before the next try.
+        var clock = new Clock();
+        var host = new Host();
+        using var root = new FolderIndexer(host, _root) { WatchBuffer = 1 << 20, Ticks = clock.Read };
+        root.WatcherStartedForTest = _ => root.OnWatcherError(new Win32Exception(87));
+        root.Scan(CancellationToken.None);
+        Assert.True(root.WatcherDue);
+        Assert.False(root.TryWatchNow());
+        Assert.False(root.Watching);
+        Assert.False(root.WatcherDue);
+        clock.Now += 29_000;
+        Assert.False(root.WatcherDue);
+        clock.Now += 1_000;
+        Assert.True(root.WatcherDue);
+        Assert.Equal(64 * 1024, root.WatchBufferBytes);
+    }
+
+    [Fact]
     public void Local_watch_buffers_start_at_the_host_size_and_double_on_overflow_up_to_8_MB()
     {
         var host = new Host();

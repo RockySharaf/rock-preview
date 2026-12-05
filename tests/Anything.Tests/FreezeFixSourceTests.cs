@@ -99,8 +99,51 @@ public sealed class FreezeFixSourceTests
         // for up to 10 minutes: the watch notes the windows open when it is made, before the verb runs.
         string reference = Source(Path.Combine("Interop", "ShellProcessReference.cs"));
         Assert.Contains("FileOpRules.CountsForDelete(_openBefore.Contains(", reference);
-        Assert.Contains("d.Watch is { Over: false }", Source("MainForm.Delete.cs"));
+        Assert.Contains("d.Watch is { Settled: false }", Source("MainForm.Delete.cs"));
         Assert.DoesNotContain("ShellWindowShownNow", Source("MainForm.Delete.cs"));
+    }
+
+    [Fact]
+    public void TheRepeatGuardAndThePreviewWaitForTheDeleteToSettleNotForTheSharedProgressWindow()
+    {
+        // Another operation's progress window (every operation of the process shares it) kept a cancelled delete looking
+        // under way, the Delete key swallowed and the preview blank, for as long as it stayed open (up to 10 minutes).
+        string host = Source(Path.Combine("Explorer", "ExplorerHost.cs"));
+        Assert.Contains("_deletes.RemoveAll(d => d.Settled);", host);
+        Assert.Contains("FileOpRules.RepeatsADelete(works, [.. _deletes.Select(d => d.Holds)])", host);
+        // A big selection holds the folder shown, or in a view without one (a library, search results) everything.
+        Assert.Contains("FileOpRules.DeleteHolds(paths, place, CurrentPath)", host);
+        string delete = Source("MainForm.Delete.cs");
+        Assert.Contains("new DeleteUnderWay(watch.Holds, tab, watch)", delete);
+        Assert.Contains("d.Watch is { Settled: true } || !d.Holds(path, _tab)", delete); // HeldByDelete
+        Assert.Contains("Paths.IsEverything ? Tab == current : Paths.Touches(path)", delete);
+        // A refused Delete says why in the status bar: a key that did nothing at all looked broken.
+        var refused = Regex.Match(host, @"if \(FileOpRules\.RepeatsADelete\(works, \[\.\. _deletes\.Select\(d => d\.Holds\)\]\)\)\s*\{\s*DeleteWaiting\?\.Invoke\(\);");
+        Assert.True(refused.Success, "a refused Delete no longer tells the window");
+        Assert.Contains("Explorer.DeleteWaiting += () => Window?.OnTabDeleteWaiting(this);", Source("MainForm.Tabs.cs"));
+        Assert.Contains("if (folderView && _deleteWaitNote != null)", Source("MainForm.cs"));
+        Assert.DoesNotContain("GetSelectedPaths(", delete); // what the delete works on is read once, by the folder view
+        string reference = Source(Path.Combine("Interop", "ShellProcessReference.cs"));
+        Assert.Contains("FileOpRules.DeleteSettled(Over, _threadsStarted, alive, _shellThreads, shellAlive, Environment.TickCount64 - _created)", reference);
+        Assert.Contains("FileOpRules.ThreadsStarted(_threadsBefore, after.Select(t => t.Id))", reference);
+        // The delete's own thread is told apart by where it starts (SHCreateThread's, in shcore.dll), and its handle is
+        // kept past Over: the window rule let go while it still ran (2 s before, measured; at its 10-minute cap).
+        Assert.Contains("_threads.Add((handle, StartsInShcore(handle)))", reference);
+        Assert.Contains("NtQueryInformationThread(thread, ThreadQuerySetWin32StartAddress", reference);
+        Assert.Contains("if (w.Over && w.Settled) s_verbWatches.Remove(w);", reference);
+        // Exit and updates still wait on the strict rule: the hold goes only when the watch ends, and it ends only when
+        // the delete looks over (or after 10 minutes), or when the verb refused it.
+        var end = Regex.Match(reference, @"void End\(\)(.*?)\n        }", RegexOptions.Singleline);
+        Assert.True(end.Success, "ShellVerbWatch.End wasn't found");
+        Assert.Contains("Interlocked.Exchange(ref _hold, null)?.Dispose();", end.Groups[1].Value);
+        Assert.DoesNotContain("CloseThreads()", end.Groups[1].Value);
+        Assert.Single(Regex.Matches(reference, @"_hold, null\)").Cast<Match>());
+        Assert.Contains("if (elapsed >= MaxMs || FileOpRules.DeleteLooksOver(_windowSeenAt >= 0, shown, elapsed, now - _windowSeenAt)) End();", reference);
+        Assert.Contains("public void Cancel() => End();", reference);
+        // Its own threads only, in microseconds: Toolhelp's snapshot of every thread of the system froze the window for
+        // 70 to 95 ms, twice at each Delete (measured).
+        Assert.Contains("NtGetNextThread(GetCurrentProcess()", reference);
+        Assert.DoesNotContain("CreateToolhelp32Snapshot", reference);
     }
 
     [Fact]
@@ -127,11 +170,13 @@ public sealed class FreezeFixSourceTests
         Assert.True(method.Success, "ExplorerHost.DeleteSelection wasn't found");
         string verbCall = method.Groups[1].Value;
         int repeat = verbCall.IndexOf("FileOpRules.RepeatsADelete(", StringComparison.Ordinal);
-        int watch = verbCall.IndexOf("ShellProcessReference.WatchShellVerb()", StringComparison.Ordinal);
+        int watch = verbCall.IndexOf("ShellProcessReference.WatchShellVerb(works)", StringComparison.Ordinal);
         int raised = verbCall.IndexOf("DeletingSelection?.Invoke(watch)", StringComparison.Ordinal);
+        int threads = verbCall.IndexOf("watch.NoteThreads()", StringComparison.Ordinal);
         int verb = verbCall.IndexOf("InvokeVerbOnSelection(\"delete\")", StringComparison.Ordinal);
         Assert.True(repeat >= 0 && watch > repeat, "a second Delete of items still being deleted is no longer refused first");
         Assert.True(raised > watch && verb > raised, "DeleteSelection no longer tells the window before the view's delete verb");
+        Assert.True(threads > raised && verb > threads, "the process's threads are no longer noted right before the verb (its thread for the delete can't be told apart)");
         // The shell's delete thread takes no reference on the process (measured): exit and updates wait through the watch.
         Assert.True(verbCall.IndexOf("watch.Start()", StringComparison.Ordinal) > verb,
             "the folder view's delete is no longer counted as work exit and updates wait for");

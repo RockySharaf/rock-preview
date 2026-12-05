@@ -78,6 +78,11 @@ internal sealed partial class ExplorerHost : Control
     /// window lets go of a previewed file first, and opens none of them until the watch says the delete looks over.
     /// </summary>
     public event Action<Anything.Interop.ShellProcessReference.ShellVerbWatch>? DeletingSelection;
+    /// <summary>
+    /// A Delete did nothing: an earlier delete from this view, still running, holds what it would take (DeleteSelection).
+    /// The window says so for a few seconds.
+    /// </summary>
+    public event Action? DeleteWaiting;
 
     /// <summary>
     /// The selection is only the item Back, Forward or Up selected by itself (the one they came from): the user hasn't
@@ -1391,8 +1396,9 @@ internal sealed partial class ExplorerHost : Control
     /// Deletes the selection as the view's Delete key would, but on the shell's own thread: the view's verb returns at
     /// once, where its key ran the whole delete on this thread and the window froze until it ended. Shift held (the shell
     /// reads this thread's key state) deletes for good, after the shell asks. False when nothing is selected or the view
-    /// refused: the key then goes to the view as before. True, doing nothing, while an earlier delete from this view is
-    /// still taking any of the selected items away.
+    /// refused: the key then goes to the view as before. True, doing nothing, while an earlier delete from this view that
+    /// hasn't settled (ShellVerbWatch.Settled) holds anything this one would (FileOpRules.RepeatsADelete): any of the
+    /// selected items, or for a selection too big to read whole its folder (in a library or search results, anything).
     /// </summary>
     public bool DeleteSelection()
     {
@@ -1404,45 +1410,45 @@ internal sealed partial class ExplorerHost : Control
             // The items go only gradually (the first after about 2 s for 2,000 files), still selected meanwhile: a second
             // Delete would start the same delete again, and the shell would report each item the other took as not found.
             // The view's own Delete ran on this thread, so a second press came only once the items had gone.
-            var (paths, works) = SelectionToDelete();
-            _deletes.RemoveAll(d => d.Watch.Over);
-            if (FileOpRules.RepeatsADelete(paths, [.. _deletes.Select(d => d.Paths)])) return true;
-            var watch = Anything.Interop.ShellProcessReference.WatchShellVerb();
+            // Held until the earlier delete has settled (its thread has ended), not until the progress window goes: every
+            // operation of the process shares that window, and another one's could keep it open for minutes.
+            var works = SelectionToDelete();
+            _deletes.RemoveAll(d => d.Settled);
+            if (FileOpRules.RepeatsADelete(works, [.. _deletes.Select(d => d.Holds)]))
+            {
+                DeleteWaiting?.Invoke(); // said in the window: a Delete that does nothing at all looks broken
+                return true;
+            }
+            var watch = Anything.Interop.ShellProcessReference.WatchShellVerb(works);
             DeletingSelection?.Invoke(watch);
             bool taken = false;
+            watch.NoteThreads(); // right before the verb: the thread it starts for the delete is told apart
             try { taken = fv.InvokeVerbOnSelection("delete") == ShellNative.S_OK; }
             // The shell's thread takes no reference on the process: exit and updates wait for it through the watch. A
             // refused delete ends the watch at once, so nothing stays held back for it.
             finally { if (taken) watch.Start(); else watch.Cancel(); }
             if (!taken) return false;
-            _deletes.Add((works, watch));
+            _deletes.Add(watch);
             return true;
         }
         catch (COMException) { return false; }
         finally { Marshal.ReleaseComObject(fv); }
     }
 
-    /// <summary>The most selected items read to tell a repeated Delete: a bigger selection holds back their folders.</summary>
-    const int DeleteReadMax = 1000;
-
-    /// <summary>This view's deletes the shell's thread may still be running, with what each works on.</summary>
-    readonly List<(TouchedPaths Paths, Anything.Interop.ShellProcessReference.ShellVerbWatch Watch)> _deletes = [];
+    /// <summary>This view's deletes that haven't settled yet (each holding what it works on).</summary>
+    readonly List<Anything.Interop.ShellProcessReference.ShellVerbWatch> _deletes = [];
 
     /// <summary>
-    /// The selection a delete would work on, as paths (the location itself for items without one, a phone's), and what
-    /// that delete holds while it runs: those paths, or for a selection of more than <see cref="DeleteReadMax"/> the
-    /// folders holding the ones read.
+    /// What a delete of the selection works on, held while it runs (FileOpRules.DeleteHolds): the selected items, so the
+    /// rest of the folder stays free; for a selection of more than FileOpRules.DeleteReadMax, the folder shown, or in a
+    /// view without one (a library, search results), whose unread items may be anywhere, everything; the location itself
+    /// for items without a path (a phone's). Read once: the window's preview holds back the same (ShellVerbWatch.Holds).
     /// </summary>
-    (IReadOnlyList<string> Paths, TouchedPaths Works) SelectionToDelete()
+    TouchedPaths SelectionToDelete()
     {
-        var paths = GetSelectedPaths(DeleteReadMax + 1);
-        if (paths.Count == 0)
-        {
-            string place = CurrentParsingName ?? CurrentPath ?? "";
-            return ([place], new TouchedPaths([place]));
-        }
-        if (paths.Count <= DeleteReadMax) return (paths, new TouchedPaths(paths));
-        return (paths, new TouchedPaths(paths.Select(p => Path.GetDirectoryName(p) ?? p)));
+        var paths = GetSelectedPaths(FileOpRules.DeleteReadMax + 1);
+        string place = CurrentParsingName ?? CurrentPath ?? "";
+        return FileOpRules.DeleteHolds(paths, place, CurrentPath);
     }
 
     public void SelectNone()

@@ -817,6 +817,7 @@ internal sealed partial class MainForm : Form
         _iconTimer.Dispose();
         _previewTimer.Dispose();
         _deleteWatch.Dispose();
+        _deleteWaitNoteTimer.Dispose();
         ClearPreview();
         base.OnFormClosed(e);
     }
@@ -1404,7 +1405,9 @@ internal sealed partial class MainForm : Form
             // Not over a search's own error (a bad regex, say), which nothing else would say.
             listingLine = listing.State == ListingState.Unavailable ? $"{_zapLabel} can't be read: {problem}" : $"Some of the folders can't be read: {problem}";
         string right;
-        if (listingLine != null)
+        if (folderView && _deleteWaitNote != null)
+            right = _deleteWaitNote; // a Delete just did nothing: why, for a few seconds
+        else if (listingLine != null)
             right = listingLine;
         else if (im.State is IndexState.Loading or IndexState.Scanning or IndexState.Error && !string.IsNullOrEmpty(im.StatusText))
             right = im.StatusText;

@@ -65,6 +65,7 @@ internal sealed partial class MainForm
             Explorer.NavigationFailed += msg => Window?.OnTabNavigationFailed(this, msg);
             Explorer.FolderOpenInNewTab += location => Window?.OpenTabBehind(location); // its menu's "Open in new tab"
             Explorer.DeletingSelection += watch => Window?.OnTabDeletingSelection(this, watch);
+            Explorer.DeleteWaiting += () => Window?.OnTabDeleteWaiting(this);
         }
 
         /// <summary>The window the tab is in.</summary>

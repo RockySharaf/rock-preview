@@ -69,10 +69,15 @@ internal static unsafe class ShellProcessReference
     /// thread takes no reference on the process and never says it has ended (measured: none held through a 9 s recycle
     /// of 2,000 files), so exit would have ended the process mid-delete, and a second Delete could start the same delete
     /// again. Made just before the verb runs, noting the shell's windows already open then (a Properties window, a
-    /// message box: not the delete's, FileOpRules.CountsForDelete); started once the verb has taken the delete, and from
-    /// then counted as work exit and updates wait for. Over a few seconds after a window of the delete's (its question,
-    /// its progress) has gone, or when none came at all (FileOpRules.DeleteLooksOver); at most 10 minutes. UI thread;
-    /// looked at every half second, also while exit waits (its wait runs the window messages).
+    /// message box: not the delete's, FileOpRules.CountsForDelete) and, right before the verb, the process's threads;
+    /// started once the verb has taken the delete, and from then counted as work exit and updates wait for. Over a few
+    /// seconds after a window of the delete's (its question, its progress) has gone, or when none came at all
+    /// (FileOpRules.DeleteLooksOver); at most 10 minutes. Settled, for the window (a second Delete of its items, the
+    /// preview of one), once the thread the verb started for the delete has ended, and only then, for 30 minutes at most
+    /// (FileOpRules.DeleteSettled):
+    /// the progress window every operation of the process shares can stay open for another one long after this delete
+    /// has ended or was cancelled, and the window rule can say over while the delete still runs. UI thread; looked at
+    /// every half second until it is both over and settled, also while exit waits (its wait runs the window messages).
     /// </summary>
     internal sealed class ShellVerbWatch
     {
@@ -81,16 +86,67 @@ internal static unsafe class ShellProcessReference
         readonly long _created = Environment.TickCount64;
         long _windowSeenAt = -1;
         IDisposable? _hold;
+        HashSet<int>? _threadsBefore;
+        /// <summary>
+        /// The threads the verb started, each a handle to wait on, and whether it runs from shcore.dll (SHCreateThread's
+        /// start, as the delete's own thread does). Kept past Over, until settled.
+        /// </summary>
+        List<(IntPtr Handle, bool Shell)> _threads = [];
+        int _threadsStarted, _shellThreads;
+        bool _settled;
 
-        internal ShellVerbWatch(HashSet<IntPtr> openBefore) => _openBefore = openBefore;
+        internal ShellVerbWatch(HashSet<IntPtr> openBefore, TouchedPaths holds)
+        {
+            _openBefore = openBefore;
+            Holds = holds;
+        }
 
-        /// <summary>The delete looks over, or never started: what was held back for it may go on.</summary>
+        /// <summary>
+        /// What the delete works on (its items, or for a selection too big to read whole their folders): a second Delete
+        /// of any of them, and the preview of one, wait until it has settled.
+        /// </summary>
+        public TouchedPaths Holds { get; }
+
+        /// <summary>The delete looks over, or never started: exit and updates stop waiting for it.</summary>
         public bool Over { get; private set; }
+
+        /// <summary>
+        /// The delete has ended, was cancelled or never started (its thread has ended; with no such thread seen, it looks
+        /// over): a second Delete of its items, and the preview it held back, may go on.
+        /// </summary>
+        public bool Settled
+        {
+            get
+            {
+                if (_settled) return true;
+                var (alive, shellAlive) = ThreadsAlive();
+                if (!FileOpRules.DeleteSettled(Over, _threadsStarted, alive, _shellThreads, shellAlive, Environment.TickCount64 - _created))
+                    return false;
+                _settled = true;
+                CloseThreads();
+                return true;
+            }
+        }
+
+        /// <summary>Right before the verb runs: the process's threads, so the one it starts for the delete is told apart.</summary>
+        public void NoteThreads() => _threadsBefore = ProcessThreads();
 
         /// <summary>The verb has taken the delete: exit and updates wait for it from now on, until it looks over.</summary>
         public void Start()
         {
             if (Over || _hold != null) return;
+            if (_threadsBefore != null && OpenProcessThreads(SYNCHRONIZE | THREAD_QUERY_INFORMATION) is { } after)
+            {
+                var started = FileOpRules.ThreadsStarted(_threadsBefore, after.Select(t => t.Id)).ToHashSet();
+                foreach (var (id, handle) in after)
+                {
+                    if (started.Contains(id)) _threads.Add((handle, StartsInShcore(handle)));
+                    else CloseHandle(handle);
+                }
+                _threadsStarted = _threads.Count;
+                _shellThreads = _threads.Count(t => t.Shell);
+            }
+            _threadsBefore = null;
             _hold = Hold();
             s_verbWatches.Add(this);
             if (s_verbTimer == null)
@@ -114,31 +170,116 @@ internal static unsafe class ShellProcessReference
             if (elapsed >= MaxMs || FileOpRules.DeleteLooksOver(_windowSeenAt >= 0, shown, elapsed, now - _windowSeenAt)) End();
         }
 
+        // The threads' handles stay open: Settled still needs them (the window rule can end the watch while the delete's
+        // own thread runs on). They are closed once it has settled.
         void End()
         {
             if (Over) return;
             Over = true;
-            s_verbWatches.Remove(this);
             Interlocked.Exchange(ref _hold, null)?.Dispose();
+        }
+
+        /// <summary>How many of the threads the verb started still run, and how many of those run from shcore.dll.</summary>
+        (int All, int Shell) ThreadsAlive()
+        {
+            int all = 0, shell = 0;
+            foreach (var (handle, inShell) in _threads)
+            {
+                if (WaitForSingleObject(handle, 0) != WAIT_TIMEOUT) continue;
+                all++;
+                if (inShell) shell++;
+            }
+            return (all, shell);
+        }
+
+        void CloseThreads()
+        {
+            foreach (var (handle, _) in _threads) CloseHandle(handle);
+            _threads = [];
         }
     }
 
+    /// <summary>
+    /// The process's threads now, each opened with <paramref name="access"/> (the caller closes every handle), with its
+    /// ID; null when they can't be listed. ntdll's NtGetNextThread walks this process's own threads, in hundredths of a
+    /// millisecond: Toolhelp's snapshot of every thread of the system took 70 to 95 ms, twice for each Delete, the window
+    /// frozen meanwhile (measured with 7,800 threads running).
+    /// </summary>
+    static List<(int Id, IntPtr Handle)>? OpenProcessThreads(uint access)
+    {
+        var threads = new List<(int Id, IntPtr Handle)>();
+        IntPtr current = IntPtr.Zero;
+        try
+        {
+            // Each handle stays open while the walk goes on: the next thread is found from the one before.
+            while (NtGetNextThread(GetCurrentProcess(), current, access, 0, 0, out IntPtr next) == 0)
+            {
+                current = next;
+                threads.Add(((int)GetThreadId(next), next));
+            }
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { }
+        return threads.Count > 0 ? threads : null;
+    }
+
+    /// <summary>The process's threads now, by ID; null when they can't be listed.</summary>
+    static HashSet<int>? ProcessThreads()
+    {
+        if (OpenProcessThreads(THREAD_QUERY_LIMITED_INFORMATION) is not { } threads) return null;
+        var ids = new HashSet<int>();
+        foreach (var (id, handle) in threads)
+        {
+            if (id != 0) ids.Add(id);
+            CloseHandle(handle);
+        }
+        return ids;
+    }
+
+    /// <summary>
+    /// Whether a thread runs from shcore.dll: where SHCreateThread starts the threads it makes, the folder view's delete's
+    /// among them (measured: every time, at the same address). Only such a thread holds a delete back past the window
+    /// rule: another one born at the same moment (the thread pool's, .NET's) could live on for long after the delete.
+    /// </summary>
+    static bool StartsInShcore(IntPtr thread)
+    {
+        try
+        {
+            if (NtQueryInformationThread(thread, ThreadQuerySetWin32StartAddress, out IntPtr start, IntPtr.Size, IntPtr.Zero) != 0 || start == IntPtr.Zero)
+                return false;
+            IntPtr shcore = GetModuleHandle("shcore.dll");
+            return shcore != IntPtr.Zero
+                   && GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, start, out IntPtr module)
+                   && module == shcore;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return false; }
+    }
+
+    /// <summary>Watches looked at every half second: until each is over (the window rule) and settled (its thread).</summary>
     static readonly List<ShellVerbWatch> s_verbWatches = [];
     static System.Windows.Forms.Timer? s_verbTimer;
 
-    /// <summary>Watches a delete about to be handed to the shell's own thread (<see cref="ShellVerbWatch"/>). UI thread.</summary>
-    public static ShellVerbWatch WatchShellVerb()
+    /// <summary>
+    /// Watches a delete of <paramref name="holds"/> about to be handed to the shell's own thread (<see cref="ShellVerbWatch"/>).
+    /// UI thread.
+    /// </summary>
+    public static ShellVerbWatch WatchShellVerb(TouchedPaths holds)
     {
         var open = new HashSet<IntPtr>();
         foreach (var (handle, _) in ShellWindows()) open.Add(handle);
-        return new ShellVerbWatch(open);
+        return new ShellVerbWatch(open, holds);
     }
 
     static void LookAtShellVerbs()
     {
-        var windows = ShellWindows();
+        List<(IntPtr Handle, bool Progress)>? windows = null;
         long now = Environment.TickCount64;
-        foreach (var w in s_verbWatches.ToArray()) w.Look(windows, now);
+        foreach (var w in s_verbWatches.ToArray())
+        {
+            if (!w.Over) w.Look(windows ??= ShellWindows(), now);
+            // Over can come before the delete's thread has ended: looked at until then too, which lets go of its handles
+            // even if nothing in the window asks any more.
+            if (w.Over && w.Settled) s_verbWatches.Remove(w);
+        }
         if (s_verbWatches.Count == 0) s_verbTimer?.Stop();
     }
 
@@ -273,4 +414,18 @@ internal static unsafe class ShellProcessReference
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out uint value, int size);
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+
+    const uint THREAD_QUERY_INFORMATION = 0x0040, THREAD_QUERY_LIMITED_INFORMATION = 0x0800, SYNCHRONIZE = 0x00100000, WAIT_TIMEOUT = 0x102;
+    const int ThreadQuerySetWin32StartAddress = 9;
+    const uint GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT = 0x2, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = 0x4;
+
+    // Exported by ntdll since Windows Vista (not in the SDK's headers): the next thread of a process after the one given.
+    [DllImport("ntdll.dll")] static extern int NtGetNextThread(IntPtr process, IntPtr thread, uint access, uint attributes, uint flags, out IntPtr next);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationThread(IntPtr thread, int infoClass, out IntPtr info, int length, IntPtr returnLength);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern uint GetThreadId(IntPtr thread);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetModuleHandleW")] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleExW")] static extern bool GetModuleHandleEx(uint flags, IntPtr address, out IntPtr module);
 }

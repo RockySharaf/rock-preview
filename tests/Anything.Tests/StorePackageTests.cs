@@ -235,6 +235,27 @@ public sealed class StorePackageTests
     }
 
     [Fact]
+    public void The_restart_after_a_Store_update_is_taken_back_when_the_user_quits()
+    {
+        // Registered at start; an exit of the user's (the tray's Exit, -exit, Restart, Task Manager, the last window) takes
+        // it back first thing, before the process may stay on for the shell's work with its single-copy lock let go of: a
+        // Store update then started the app the user had quit (or a second copy, whose forwarded -startup opened a window).
+        Assert.Contains("RegisterApplicationRestart(\"-startup\", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)", Source("StorePackage.cs"));
+        Assert.Matches(new Regex(@"public static void UnregisterRestartAfterUpdate\(\)\s*\{\s*try \{ UnregisterApplicationRestart\(\); \}"), Source("StorePackage.cs"));
+        string app = Source("AnythingApp.cs");
+        string exit = Method(app, "public void ExitApp()");
+        int quitting = exit.IndexOf("_exiting = true;", StringComparison.Ordinal);
+        int unregister = exit.IndexOf("if (StorePackage.IsInstalled && !IsDemo && !_closedByWindows) StorePackage.UnregisterRestartAfterUpdate();", StringComparison.Ordinal);
+        Assert.True(quitting > 0 && unregister > quitting, "ExitApp no longer takes the restart back as it starts");
+        Assert.True(unregister < exit.IndexOf("ExitThread()", StringComparison.Ordinal));
+        // Only Windows closing it keeps the restart: the Restart Manager's WM_QUERYENDSESSION, which WinForms reports as
+        // WindowsShutDown. Task Manager's close is the user's.
+        string closing = Method(app, "public void OnWindowClosing(MainForm w, FormClosingEventArgs e)");
+        Assert.Contains("if (e.CloseReason == CloseReason.WindowsShutDown) _closedByWindows = true;", closing);
+        Assert.Single(Regex.Matches(app, @"_closedByWindows = true").Cast<Match>());
+    }
+
+    [Fact]
     public void The_window_s_own_route_to_administrator_rights_stays_hidden_in_the_Store_copy()
     {
         // Tools › Run as Administrator, the -admin switch and the restart behind them: none of them in the package.

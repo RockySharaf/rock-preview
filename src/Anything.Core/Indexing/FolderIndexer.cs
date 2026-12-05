@@ -31,6 +31,8 @@ internal sealed class FolderIndexer : RootIndexer
     const int MaxWatchBuffer = 8 << 20;
     /// <summary>A share refuses a change buffer bigger than this (ERROR_INVALID_PARAMETER).</summary>
     const int NetworkWatchBuffer = 64 * 1024;
+    /// <summary>ERROR_INVALID_PARAMETER: what a share answers a change buffer over 64 KB with.</summary>
+    const int ErrorInvalidParameter = 87;
     /// <summary>A share's errors this close together turn its watcher off for as long (scheduled rescans keep it current).</summary>
     const long NetworkPauseMs = 10 * 60_000;
     /// <summary>A local watcher that failed is tried again after this long, doubling with each failure in a row...</summary>
@@ -58,12 +60,23 @@ internal sealed class FolderIndexer : RootIndexer
     // A share whose change notifications fail or overflow every time would otherwise be rescanned in a loop: after two
     // watcher errors close together (overflows count too, as a share's buffer can't grow), the watcher stays off for a
     // while and scheduled rescans keep the root current. A local root is never paused that long: its watcher is tried
-    // again after 30 seconds, then a minute, and so on, and an overflow grows its buffer instead.
+    // again after 30 seconds, then a minute, and so on, and an overflow grows its buffer instead (but a link to a share,
+    // whose buffer can't grow either, is paused after two overflows as a share is: _bufferRefused).
     long _lastWatcherError; // 0 = none yet
     long _watcherRetryAfter;
     int _watcherFailures;
     long _watcherStartedAt;
     bool _creatingWatcher;
+    /// <summary>
+    /// Watcher errors other than overflows, counted: one that comes while a watcher is being made (Windows can report a
+    /// refused watch on a thread of its own before the watcher is kept) means that watcher is dead, and it isn't kept.
+    /// </summary>
+    int _watcherErrors;
+    /// <summary>
+    /// The system refused this root a change buffer over 64 KB: a folder that is a link to a share, which the plan takes
+    /// for a local one. Its buffer stays at 64 KB from then on, and its overflows pause it as a share's do.
+    /// </summary>
+    bool _bufferRefused;
     int _watchBuffer;
     /// <summary>The watcher's buffer overflowed: handled on the monitor thread (a catch-up scan; a bigger buffer if local).</summary>
     volatile bool _overflowed;
@@ -80,7 +93,8 @@ internal sealed class FolderIndexer : RootIndexer
 
     /// <summary>
     /// The change buffer a watcher starts with: 64 KB unless the host says more. A local root's doubles at each overflow
-    /// (up to 8 MB); a share's stays at 64 KB, the most it accepts.
+    /// (up to 8 MB); a share's stays at 64 KB, the most it accepts, and so does a local folder's once the system refused
+    /// it more (a link to a share).
     /// </summary>
     internal int WatchBuffer { get; init; } = NetworkWatchBuffer;
 
@@ -90,7 +104,16 @@ internal sealed class FolderIndexer : RootIndexer
         get { lock (_gate) return CurrentWatchBuffer; }
     }
 
-    int CurrentWatchBuffer => IsNetwork ? NetworkWatchBuffer : Math.Clamp(_watchBuffer > 0 ? _watchBuffer : WatchBuffer, 4096, MaxWatchBuffer);
+    int CurrentWatchBuffer => IsNetwork ? NetworkWatchBuffer : Math.Clamp(_watchBuffer > 0 ? _watchBuffer : WatchBuffer, 4096, LargestWatchBuffer);
+
+    /// <summary>The most this root's buffer may grow to: 8 MB, or 64 KB once the system refused it more (a link to a share).</summary>
+    int LargestWatchBuffer => _bufferRefused ? NetworkWatchBuffer : MaxWatchBuffer;
+
+    /// <summary>
+    /// Test hook: called with each new watcher just after it starts, before it is kept (outside the lock). A test raises
+    /// the error a share sends back there, which can come before the watcher is kept.
+    /// </summary>
+    internal Action<FileSystemWatcher>? WatcherStartedForTest { get; set; }
 
     /// <summary>The clock for watcher retries and pauses (Environment.TickCount64; tests move their own).</summary>
     internal Func<long> Ticks { get; init; } = () => Environment.TickCount64;
@@ -616,7 +639,7 @@ internal sealed class FolderIndexer : RootIndexer
 
     void EnsureWatcher()
     {
-        int epoch, buffer;
+        int epoch, buffer, errors;
         lock (_gate)
         {
             if (_disposed || Released) return;
@@ -638,6 +661,7 @@ internal sealed class FolderIndexer : RootIndexer
             _creatingWatcher = true;
             epoch = _monitorEpoch;
             buffer = CurrentWatchBuffer;
+            errors = _watcherErrors;
         }
         // Built outside the lock: on an unreachable share the constructor alone can take twenty seconds, and stopping
         // (exit, a settings change) must not wait for it.
@@ -657,6 +681,7 @@ internal sealed class FolderIndexer : RootIndexer
             w.Renamed += (_, e) => Enqueue(new FsEvent(EventKind.Renamed, e.FullPath, e.OldFullPath));
             w.Error += (_, e) => OnWatcherError(e.GetException());
             w.EnableRaisingEvents = true;
+            WatcherStartedForTest?.Invoke(w);
         }
         catch
         {
@@ -669,14 +694,19 @@ internal sealed class FolderIndexer : RootIndexer
         lock (_gate)
         {
             _creatingWatcher = false;
-            if (w != null && epoch == _monitorEpoch && !_disposed && !Released && _watcher == null)
+            // A share that refuses the watch says so on a thread of its own, after EnableRaisingEvents has returned (a
+            // link to a share refused a 1 MB buffer so, measured): an error already seen means this watcher is dead. Kept,
+            // it would never be tried again (only a missing watcher is), and changes would stop showing until a restart.
+            // OnWatcherError has asked for the retry and the rescan already.
+            bool failedAsItStarted = _watcherErrors != errors;
+            if (w != null && !failedAsItStarted && epoch == _monitorEpoch && !_disposed && !Released && _watcher == null)
             {
                 _watcher = w;
                 w = null;
                 started = true;
                 _watcherStartedAt = Ticks();
             }
-            else if (w == null && !_disposed && !Released) ScheduleWatcherRetry(Ticks());
+            else if (w == null && !failedAsItStarted && !_disposed && !Released) ScheduleWatcherRetry(Ticks());
         }
         if (started) MemoryRelease.WatcherStarted();
         w?.Dispose(); // stopped, released or disposed while it was being made
@@ -733,10 +763,19 @@ internal sealed class FolderIndexer : RootIndexer
         long now = Ticks();
         lock (_gate)
         {
+            _watcherErrors++;
             if (IsNetwork)
             {
                 if (_lastWatcherError != 0 && now - _lastWatcherError < NetworkPauseMs) _watcherRetryAfter = now + NetworkPauseMs;
                 _lastWatcherError = now;
+            }
+            else if (ex is Win32Exception { NativeErrorCode: ErrorInvalidParameter } && CurrentWatchBuffer > NetworkWatchBuffer)
+            {
+                // A folder that is a link to a share, planned as local: the share refused the buffer (over 64 KB), not the
+                // watch. 64 KB from now on, and tried again at once (the rescan asked for below makes the watcher), which
+                // is no failure in a row. Refused again at 64 KB, it fails as any other error does.
+                _bufferRefused = true;
+                _watcherRetryAfter = Math.Max(1, now);
             }
             else
             {
@@ -754,7 +793,10 @@ internal sealed class FolderIndexer : RootIndexer
     /// watcher inside .NET), a watcher that stopped (a share's overflow can stop it) is made again, then one catch-up scan.
     /// In that order, so the new watcher is in place before the scan starts listing. A share's buffer can't grow, so a
     /// busy one could overflow during every catch-up scan and be listed over the network back to back: its second error
-    /// within 10 minutes turns the watcher off for 10 minutes instead, as any other error does.
+    /// within 10 minutes turns the watcher off for 10 minutes instead, as any other error does. The same for a folder that
+    /// is a link to a share (planned as local) once the share has refused it a bigger buffer: held at 64 KB, it is a
+    /// share's in all but name, and a sync job writing into it rescanned it over the network for as long as it wrote.
+    /// Paused, it is watched and rescanned again once the 10 minutes are up (WatcherDue).
     /// </summary>
     void HandleOverflow()
     {
@@ -763,7 +805,7 @@ internal sealed class FolderIndexer : RootIndexer
         bool alive, pause = false;
         lock (_gate)
         {
-            if (IsNetwork)
+            if (IsNetwork || _bufferRefused)
             {
                 long now = Ticks();
                 pause = _lastWatcherError != 0 && now - _lastWatcherError < NetworkPauseMs;
@@ -772,7 +814,7 @@ internal sealed class FolderIndexer : RootIndexer
             }
             else
             {
-                int grown = (int)Math.Min((long)CurrentWatchBuffer * 2, MaxWatchBuffer);
+                int grown = (int)Math.Min((long)CurrentWatchBuffer * 2, LargestWatchBuffer);
                 if (grown != CurrentWatchBuffer)
                 {
                     _watchBuffer = grown;

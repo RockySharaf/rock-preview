@@ -31,6 +31,11 @@ internal sealed partial class AnythingApp : ApplicationContext
     Version? _updateNoticeHidden;
     int _changePending, _statePending, _drivesSeq;
     bool _exiting;
+    /// <summary>
+    /// Windows closed the app (how a Store update closes it, through the Restart Manager, and a sign-out): the Store
+    /// copy's restart after an update stays registered. Any other exit is the user's, and takes it back.
+    /// </summary>
+    bool _closedByWindows;
 
     public AppSettings Settings { get; }
     public IIndexManager IndexManager { get; }
@@ -420,6 +425,7 @@ internal sealed partial class AnythingApp : ApplicationContext
         if (_exiting || w.ForceClose) return;
         if (e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing)
         {
+            if (e.CloseReason == CloseReason.WindowsShutDown) _closedByWindows = true;
             e.Cancel = true;
             Post(ExitApp);
             return;
@@ -450,6 +456,9 @@ internal sealed partial class AnythingApp : ApplicationContext
     {
         if (_exiting) return;
         _exiting = true;
+        // The user quit: a Store update must not start the app again, now or while the process still finishes the shell's
+        // work after its windows have gone (Program.EndWithoutUnloading). Closed by Windows (a Store update), it comes back.
+        if (StorePackage.IsInstalled && !IsDemo && !_closedByWindows) StorePackage.UnregisterRestartAfterUpdate();
         _updateCts?.Cancel(); // an Update now still downloading stops (its partial file is deleted)
         foreach (var w in _windows.Where(x => x != _lastActive)) w.SaveStateTo(Settings);
         _lastActive?.SaveStateTo(Settings);
