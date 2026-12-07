@@ -150,6 +150,6 @@ public sealed class StoreFirstRunTests
         string readme = File.ReadAllText(Path.Combine(RepoRoot(), "README.md"));
         Assert.DoesNotContain("slower the first time", readme);
         Assert.DoesNotContain("keeps up as files change", readme);
-        Assert.Contains("After a Store update, Rock Preview comes back in the tray by itself.", readme);
+        Assert.Contains("When the Store updates it, Rock Preview asks Windows to start it again in the tray.", readme);
     }
 }

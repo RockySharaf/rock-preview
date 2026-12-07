@@ -395,7 +395,7 @@ few things work differently there:
 - **Start when Windows starts** is off until you turn it on: Rock Preview offers it once when it first starts, and
   **Settings › General** has it. Task Manager's **Startup apps** can turn it off too. With it on, the hotkey works
   right after you sign in and the drives are caught up by the time you search.
-- After a Store update, Rock Preview comes back in the tray by itself.
+- When the Store updates it, Rock Preview asks Windows to start it again in the tray.
 - There's no Setup, update check or **Update now**: the Store does all of that. Uninstall it from Windows'
   **Settings › Apps**.
 
