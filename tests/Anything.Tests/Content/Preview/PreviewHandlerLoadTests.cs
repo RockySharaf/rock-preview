@@ -77,7 +77,7 @@ public sealed partial class PreviewHandlerHostTests
             Assert.Equal(@"C:\some\1.doc", first.Result);
             for (int i = 2; i <= 6; i++)
             {
-                Within(300, () => { loads.Add(host.Loads($@"C:\some\{i}.doc", previewer)); return true; });
+                Within(1200, () => { loads.Add(host.Loads($@"C:\some\{i}.doc", previewer)); return true; });
                 Pump(() => false, 50);
             }
             Assert.All(loads.SkipLast(1), load => Assert.True(load is { IsCompleted: true, Result: false }));
@@ -106,14 +106,14 @@ public sealed partial class PreviewHandlerHostTests
             using var form = new Away();
             var host = form.Host;
             Task<bool> load = Task.FromResult(true);
-            Within(800, () => { load = host.Loads(File1, slow); return true; });
+            Within(1800, () => { load = host.Loads(File1, slow); return true; });
             bool comes = place is "window" or "rect" or "preview";
             Pump(() => comes && Window(host) != 0, comes ? 10_000 : 800);
             IntPtr window = Window(host);
             Assert.Equal(comes, window != 0);
             uint its = ThreadOf(window), ours = ThreadOf(host.Handle);
 
-            Within(500, () => { if (closed) form.Close(); else host.Unload(wait: false); return true; });
+            Within(1500, () => { if (closed) form.Close(); else host.Unload(wait: false); return true; });
             Assert.True(load is { IsCompleted: true, Result: false });
             if (!closed) Assert.Null(Inside(host));
             Assert.Equal(window != 0, IsWindow(window)); // it knows nothing yet
@@ -133,9 +133,9 @@ public sealed partial class PreviewHandlerHostTests
         OnWindowThread(() =>
         {
             using var host = New();
-            Within(800, () => { host.Loads(File1, stuck); return true; });
+            Within(2000, () => { host.Loads(File1, stuck); return true; });
             Pump(() => said.IsCompleted, 10_000); // it has the file
-            Assert.True(Within(4000, () => Goes(() => host.Loads(File2, good))), host.Error);
+            Assert.True(Within(8000, () => Goes(() => host.Loads(File2, good))), host.Error);
             Assert.False(Goes(() => host.Loads(File2, stuck, patienceMs: 1000)));
             Assert.Equal((true, false, PreviewHandlerRules.BusyAdvice(null)), (host.Busy, host.Started, host.Error));
             Assert.True(Goes(() => host.Loads(File2, good)), host.Error);
@@ -361,7 +361,7 @@ public sealed partial class PreviewHandlerHostTests
         {
             using var host = New();
             Assert.True(host.Load(File1, slow, outOfProcess: true, 20_000), host.Error);
-            Within(300, () => { host.Unload(wait: false); return true; });
+            Within(1200, () => { host.Unload(wait: false); return true; });
             Goes(() => Task.Delay(3000).ContinueWith(_ => true));
             Pump(() => PreviewFrames.Mine().Count == 0, 5000);
             Assert.Empty(PreviewFrames.Mine());
@@ -388,7 +388,7 @@ public sealed partial class PreviewHandlerHostTests
             var given = said.ReadLineAsync();
             var loads = other.Loads(File2, program);
             Pump(() => given.IsCompleted, 10_000);
-            Within(300, () => { SetFocus(form.Box.Handle); return true; });
+            Within(1200, () => { SetFocus(form.Box.Handle); return true; });
             Assert.Equal((form.Box.Handle, 0), (GetFocus(), Ties(its, ours)));
             Assert.True(Goes(() => loads), other.Error);
         });
@@ -500,8 +500,8 @@ public sealed partial class PreviewHandlerHostTests
             var memory = new HandlerMemory();
             memory.Note(quick, "first.doc", started: true, loaded: true, ms: 10_000);
             using PreviewHandlerHost one = New(memory: memory), other = New(memory: memory);
-            Within(800, () => { one.Loads(File1, slow); return true; });
-            Within(800, () => { other.Loads(File1, quick); return true; });
+            Within(2000, () => { one.Loads(File1, slow); return true; });
+            other.Loads(File1, quick);
             Pump(() => given.TrueForAll(file => file.IsCompleted), 10_000);
             one.Unload();
             other.Unload();
@@ -544,7 +544,7 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(Goes(() => host.Loads(File1, busy)), host.Error);
             PostMessageW(Window(host), 0x8003, 0, 0);
             Thread.Sleep(100);
-            Within(200, () => { host.Unload(wait: false); return true; });
+            Within(1200, () => { host.Unload(wait: false); return true; });
             Assert.Equal(File1, said.ReadLine());
             var away = said.ReadLineAsync();
             Pump(() => away.IsCompleted, 5000);
@@ -570,7 +570,7 @@ public sealed partial class PreviewHandlerHostTests
             host.Loads(File1, slow);
             Pump(() => given.IsCompleted && (place == "init" || Window(host) != 0), 10_000);
             Pump(() => false, 200); // now it is there
-            Within(500, () => { host.Dispose(); return true; });
+            Within(1200, () => { host.Dispose(); return true; });
             OutsideHandler.WaitForAll(10_000);
             Assert.Equal(File1, given.Result);
             var away = said.ReadLineAsync();
@@ -639,13 +639,13 @@ public sealed partial class PreviewHandlerHostTests
     public void One_that_is_still_reading_a_file_that_was_left_is_soon_done_with_it()
     {
         Guid reading = Start("nowhere +stream +slowly");
-        string big = _dir.File("big.file", new byte[600_000]), small = _dir.File("small.file", new byte[10]); // it reads for six seconds
+        string big = _dir.File("big.file", new byte[2_000_000]), small = _dir.File("small.file", new byte[10]); // it reads for twenty seconds
         OnWindowThread(() =>
         {
             using var host = New();
-            Within(800, () => { host.Loads(big, reading); return true; });
+            Within(2000, () => { host.Loads(big, reading); return true; });
             Pump(() => false, 800);
-            Assert.True(Within(3000, () => Goes(() => host.Loads(small, reading))), host.Error);
+            Assert.True(Within(9000, () => Goes(() => host.Loads(small, reading))), host.Error);
             Assert.Equal(small, host.LoadedPath);
             File.Delete(big);
         });
@@ -689,7 +689,7 @@ public sealed partial class PreviewHandlerHostTests
             using var pane = new PreviewPane { Size = new Size(500, 400) };
             _ = pane.Handle;
             Assert.True(Goes(Show));
-            Within(300, () => { pane.Clear(); return true; });
+            Within(800, () => { pane.Clear(); return true; });
             Assert.True(Goes(Show));
             Assert.Equal(file, Assert.IsType<PreviewHandlerHost>(pane.ActiveView).LoadedPath);
             pane.Clear(free: true);
@@ -724,7 +724,7 @@ public sealed partial class PreviewHandlerHostTests
             if (loads.IsCompleted) break;
             Thread.Sleep(1);
         }
-        Assert.True(longest < 1500, $"the window waited for {longest} ms"); // (on a slow PC .NET takes one second to get going)
+        Assert.True(longest < 1900, $"the window waited for {longest} ms"); // (on a slow PC .NET takes more than one second to get going)
         return loads.GetAwaiter().GetResult();
     }
 

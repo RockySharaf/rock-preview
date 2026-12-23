@@ -60,7 +60,18 @@ internal sealed class OutsideHandler
         Going[this] = true;
         var thread = new Thread(Run) { IsBackground = true, Name = "A file in a previewer" };
         thread.SetApartmentState(ApartmentState.MTA);
-        thread.Start();
+        // Whoever starts a thread waits until that runs, which may take a while on a busy computer: not the window's.
+        ThreadPool.UnsafeQueueUserWorkItem(_ => Start(thread), null);
+    }
+
+    private void Start(Thread thread)
+    {
+        try { thread.Start(); }
+        catch (Exception e) // there is no memory for one more
+        {
+            Error = e.Message;
+            End();
+        }
     }
 
     public string Path { get; }
@@ -229,6 +240,11 @@ internal sealed class OutsideHandler
             PutAway();
         }
         else NoTurn = !Left;
+        End();
+    }
+
+    private void End()
+    {
         _away.Set();
         Going.TryRemove(this, out _);
         if (Tell()) _leaving.Token.WaitHandle.WaitOne(1000); // until the window has nothing more to do with the frame
