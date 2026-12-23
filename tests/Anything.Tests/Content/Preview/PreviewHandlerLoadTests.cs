@@ -482,8 +482,9 @@ public sealed partial class PreviewHandlerHostTests
                 Assert.Equal(0, Ties(its, ours));
                 if (clock.ElapsedMilliseconds < 200) return;
                 host.Width = 400;
-                SendMessageW(form.Handle, 0x127, 0x30001, 0);
+                SendMessageW(form.Handle, 0x127, 0x30001, 0); // whether keyboard cues show
                 SendMessageW(form.Handle, 0x127, 0x30002, 0);
+                SendMessageW(form.Handle, 0x51, 0, GetKeyboardLayout(0)); // another input language
             });
             Pump(() => Ties(its, ours) == 1 && Inside(host) == new Size(400, 200), 10_000);
             Assert.Equal((1, new Size(400, 200)), (Ties(its, ours), Inside(host)));
