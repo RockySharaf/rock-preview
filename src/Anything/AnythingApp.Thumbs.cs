@@ -124,7 +124,6 @@ internal sealed partial class AnythingApp
     {
         if (IsDemo || !Settings.ThumbnailStore) return null;
         string folder = Settings.ThumbnailStoreFolder;
-        long cap = ThumbStore.CapBytesFor(Settings.ThumbnailStoreMegabytes);
         // The default place is Rock Preview's own data folder, which is only made when the index is first saved: on a first
         // run the option may be turned on before that. A place the user chose is never built (the store opens it or says
         // it can't be used).
@@ -136,7 +135,8 @@ internal sealed partial class AnythingApp
                 try { Directory.CreateDirectory(own); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
             }
-            return ThumbStore.Open(folder, new ThumbStoreOptions { CapBytes = cap });
+            // The limit as it is by then: a store on a drive that was taken out is opened again much later.
+            return ThumbStore.Open(folder, new ThumbStoreOptions { CapBytes = ThumbStore.CapBytesFor(Settings.ThumbnailStoreMegabytes) });
         };
     }
 

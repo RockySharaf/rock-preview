@@ -28,13 +28,20 @@ public sealed unsafe class DriveUseTests : IDisposable
     }
 
     /// <summary>As Windows does: returns once the window has answered.</summary>
-    internal static void Send(DriveUse use, nint notify, int what)
+    internal static void Send(DriveUse use, nint notify, int what, string? guid = null)
     {
         var b = new DeviceWatcher.DEV_BROADCAST_HANDLE
         {
             dbch_size = (uint)sizeof(DeviceWatcher.DEV_BROADCAST_HANDLE), dbch_devicetype = 6, dbch_hdevnotify = notify, dbch_nameoffset = -1,
+            dbch_eventguid = guid == null ? default : new(guid),
         };
         SendMessageW(use.Registration.Devices.Window, 0x0219, what, (nint)(&b));
+    }
+
+    void Says(string what)
+    {
+        SpinWait.SpinUntil(() => Said == what, 10_000);
+        Assert.Equal(what, Said);
     }
 
     /// <summary>A drive arrived: which one Windows says matters to nobody here.</summary>
@@ -58,10 +65,8 @@ public sealed unsafe class DriveUseTests : IDisposable
         Assert.Equal("closed", Said);
         Send(use, notify, QueryRemoveFailed);
         Assert.Equal("closed opened", Said);
-        // Watched again: the next eject works too.
-        nint again = Watched(use);
-        Assert.NotEqual(notify, again);
-        Send(use, again, QueryRemove);
+        // Watched again (Windows may give it the old number): the next eject works too.
+        Send(use, Watched(use), QueryRemove);
         Assert.Equal("closed opened closed", Said);
     }
 
@@ -116,16 +121,64 @@ public sealed unsafe class DriveUseTests : IDisposable
     }
 
     [Fact]
-    public void Once_disposed_it_says_nothing_more()
+    public void A_drive_that_can_be_read_again_is_taken_up_even_if_nobody_says_so()
     {
-        var use = new DriveUse(() => _dir, () => Say("closed"), () => Say("opened"));
+        const int Custom = 0x8006;
+        const string Lock = "50708874-c9af-11d1-8fef-00a0c9a06d32", Unlock = "9a8c3d68-d0cb-11d1-8fef-00a0c9a06d32",
+            Dismount = "d16a55e8-1059-11d2-8ffd-00a0c9a06d32", Mount = "b5804878-1a96-11d2-8ffd-00a0c9a06d32";
+        string? drive = _dir;
+        using var use = new DriveUse(() => drive, () => Say("closed"), () => Say("opened"), againMs: 200);
+        Send(use, Watched(use), Custom, Lock);
+        Assert.Equal("closed", Said);
+        Send(use, use.Registration.Notify, Custom, Unlock);
+        Says("closed opened");
+
+        // An encrypted stick that was locked, and is unlocked later: the watch hears nothing of that.
         nint notify = Watched(use);
-        var devices = use.Registration.Devices;
+        drive = Path.Combine(_dir, "not there");
+        Send(use, notify, Custom, Lock);
+        Send(use, notify, Custom, Dismount);
+        Thread.Sleep(700);
+        Assert.Equal("closed opened closed", Said);
+        drive = _dir;
+        Says("closed opened closed opened");
+
+        // Mounted again, and watched again.
+        notify = Watched(use);
+        Send(use, notify, Custom, Dismount);
+        Send(use, notify, Custom, Mount);
+        Says("closed opened closed opened closed opened");
+        Send(use, Watched(use), QueryRemove);
+        Assert.Equal("closed opened closed opened closed opened closed", Said);
+    }
+
+    [Fact]
+    public void A_drive_in_use_is_left_to_sleep()
+    {
+        int looks = 0;
+        using var use = new DriveUse(() => { Interlocked.Increment(ref looks); return _dir; }, () => Say("closed"), () => Say("opened"), againMs: 50);
+        Watched(use);
+        int before = Volatile.Read(ref looks);
+        Thread.Sleep(500);
+        Assert.Equal((before, ""), (Volatile.Read(ref looks), Said));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // while the files are let go of
+    public void Once_disposed_it_says_nothing_more(bool away)
+    {
+        var use = new DriveUse(() => _dir, () => Say("closed"), () => Say("opened"), againMs: 100);
+        nint notify = Watched(use);
+        if (away) Send(use, notify, QueryRemove);
+        string said = Said;
         use.Dispose();
+        Send(use, notify, away ? QueryRemoveFailed : QueryRemove);
+        Arrive(use);
+        Thread.Sleep(400);
         use.Dispose();
-        Assert.Equal("", Said);
-        Assert.NotEqual(0, notify);
-        Assert.NotNull(devices);
+        Assert.Equal(away ? "closed" : "", said);
+        Assert.Equal(said, Said);
     }
 
     [Fact]

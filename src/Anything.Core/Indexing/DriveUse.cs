@@ -14,6 +14,8 @@ public sealed class DriveUse : IDisposable
     readonly Func<string?> _root;
     readonly Action _letGo, _takeUp;
     readonly DeviceWatcher _devices = new();
+    readonly Timer _again;
+    readonly int _againMs;
     IDisposable? _watch;
     bool _away;
     volatile bool _disposed;
@@ -26,11 +28,13 @@ public sealed class DriveUse : IDisposable
     public DriveUse(string folder, Action letGo, Action takeUp) : this(() => ContentNative.VolumePathOf(folder), letGo, takeUp) { }
 
     /// <summary>Tests: a folder stands for the drive.</summary>
-    internal DriveUse(Func<string?> root, Action letGo, Action takeUp)
+    internal DriveUse(Func<string?> root, Action letGo, Action takeUp, int againMs = 30_000)
     {
         _root = root;
         _letGo = letGo;
         _takeUp = takeUp;
+        _againMs = againMs;
+        _again = new Timer(_ => _devices.Post(LookAgain));
         _devices.VolumesChanged += Look; // raised on the watcher's thread
         _devices.Post(Look);
     }
@@ -57,11 +61,32 @@ public sealed class DriveUse : IDisposable
     void Look()
     {
         if (_disposed || _watch != null) return;
-        if (_root() is not { } root || !Directory.Exists(root)) return; // the next drive to arrive may be it
-        Volatile.Write(ref _watch, _devices.WatchRemoval(root, release: LetGo, ejectFailed: Stays, gone: Gone));
-        if (_watch == null || !_away) return;
+        if (Root() is { } root) Volatile.Write(ref _watch, _devices.WatchRemoval(root, release: LetGo, ejectFailed: Stays, gone: Gone));
+        if (_watch == null) { Again(); return; } // the next drive to arrive may be it
+        if (!_away) return;
         _away = false;
         _takeUp();
+    }
+
+    /// <summary>The drive, when it can be read.</summary>
+    string? Root() => _root() is { } root && Directory.Exists(root) ? root : null;
+
+    /// <summary>
+    /// Looks again after half a minute, for as long as the files are let go of or the drive isn't watched: one that was
+    /// unlocked (BitLocker), or mounted again, doesn't always say so.
+    /// </summary>
+    void Again() => _again.Change(_againMs, Timeout.Infinite);
+
+    void LookAgain()
+    {
+        if (_disposed || _watch != null && !_away) return;
+        if (_watch is { } old)
+        {
+            if (Root() == null) { Again(); return; }
+            old.Dispose(); // nobody said how the eject or the lock ended
+            Volatile.Write(ref _watch, null);
+        }
+        Look();
     }
 
     void LetGo()
@@ -69,6 +94,7 @@ public sealed class DriveUse : IDisposable
         if (_disposed || _away) return;
         _away = true;
         _letGo();
+        Again();
     }
 
     /// <summary>The drive stays after all. Its watch ended with that notification.</summary>
@@ -88,6 +114,7 @@ public sealed class DriveUse : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _again.Dispose();
         _devices.Dispose();
     }
 }

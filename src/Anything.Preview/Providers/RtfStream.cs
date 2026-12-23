@@ -28,7 +28,7 @@ internal sealed class RtfStream(string rtf, int limitMs, int length = int.MaxVal
         if (Cut == null && _at > 5 && _at < rtf.Length)
         {
             OutOfTime = _clock.ElapsedMilliseconds >= limitMs;
-            if (OutOfTime || _at >= length) Cut = rtf[.._at] + new string('}', _open);
+            if (OutOfTime || _at >= length) Cut = rtf[..WholeCharacter()] + new string('}', _open);
         }
         string from = Cut ?? rtf;
         int end = _at;
@@ -48,6 +48,29 @@ internal sealed class RtfStream(string rtf, int limitMs, int length = int.MaxVal
         int n = Encoding.Latin1.GetBytes(from, _at, end - _at, buffer, offset);
         _at = end;
         return n;
+    }
+
+    /// <summary>
+    /// Where the rest can be left out. RichEdit refuses a document that ends between a letter's number and what stands for it
+    /// in older programs (\u1078?), or between the two bytes of a letter (\'82\'a0). Which of the two a byte is can't be told
+    /// here, so after one it goes on to the next word or brace, or past the next character that is never half a letter.
+    /// </summary>
+    private int WholeCharacter()
+    {
+        int last = _at, cut = _at;
+        while (last > 5 && rtf[last - 1] is '\r' or '\n') last--;
+        int end = rtf[last - 1] == ' ' ? last - 1 : last, digits = end;
+        while (digits > 2 && (char.IsAsciiDigit(rtf[digits - 1]) || rtf[digits - 1] == '-')) digits--;
+        bool number = digits < end && rtf[digits - 1] == 'u' && rtf[digits - 2] == '\\';
+        if (!number && rtf[last - 1] < 0x80 && !(rtf[last - 4] == '\\' && rtf[last - 3] == '\'')) return cut;
+        if (number && end == last && cut < rtf.Length && rtf[cut] == ' ') cut++; // belongs to the number
+        while (cut < rtf.Length && rtf[cut] is not ('{' or '}') && !(rtf[cut] == '\\' && cut + 1 < rtf.Length && char.IsAsciiLetter(rtf[cut + 1])))
+        {
+            char c = rtf[cut];
+            cut = After(rtf, cut);
+            if (c is >= ' ' and < '@') break;
+        }
+        return cut;
     }
 
     /// <summary>Where the brace, character, word or symbol at <paramref name="i"/> ends.</summary>

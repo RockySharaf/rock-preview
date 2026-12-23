@@ -68,8 +68,7 @@ internal static unsafe class CleanFolder
         bool any = false;
         do
         {
-            var name = new ReadOnlySpan<char>(found.Name, 260);
-            any = SetupLaunch.IsLibrary(name[..Math.Max(0, name.IndexOf('\0'))]);
+            any = SetupLaunch.IsLibrary(NameOf(&found));
         }
         while (!any && FindNextFileW(search, &found));
         FindClose(search);
@@ -89,7 +88,11 @@ internal static unsafe class CleanFolder
             parent = Text(&WindowsFolder).TrimEnd('\\') + "\\Temp\\";
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, out descriptor, 0)) return null;
         }
-        else parent = Text(&TempFolder);
+        else
+        {
+            parent = Text(&TempFolder);
+            RemoveOld(parent);
+        }
         try
         {
             var security = new SecurityAttributes { Size = sizeof(SecurityAttributes), Descriptor = descriptor };
@@ -103,6 +106,42 @@ internal static unsafe class CleanFolder
             return null;
         }
         finally { if (descriptor != 0) LocalFree(descriptor); }
+    }
+
+    /// <summary>
+    /// Deletes what a copy of a day ago or earlier left in the user's own temporary folder, as they logged off meanwhile, or
+    /// a virus scanner held it for longer. Never as administrator: a link there could lead anywhere.
+    /// </summary>
+    static void RemoveOld(string parent)
+    {
+        const uint Folder = 0x10, Link = 0x400;
+        long now;
+        GetSystemTimeAsFileTime(&now);
+        FindData found;
+        nint search = FindFirstFileW(parent + Prefix + "*", &found);
+        if (search == -1) return;
+        do
+        {
+            long changed = (long)found.Times[5] << 32 | found.Times[4];
+            if ((found.Attributes & (Folder | Link)) != Folder || now - changed < TimeSpan.TicksPerDay) continue;
+            string folder = parent + NameOf(&found) + "\\";
+            FindData copy;
+            nint files = FindFirstFileW(folder + "*.exe", &copy);
+            if (files != -1)
+            {
+                FindClose(files);
+                DeleteFileW(folder + NameOf(&copy));
+            }
+            RemoveDirectoryW(folder); // only when it is empty
+        }
+        while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+
+    static string NameOf(FindData* found)
+    {
+        var name = new ReadOnlySpan<char>(found->Name, 260);
+        return name[..Math.Max(0, name.IndexOf('\0'))].ToString();
     }
 
     static bool IsElevated()
@@ -153,6 +192,7 @@ internal static unsafe class CleanFolder
     [DllImport("kernel32.dll")] static extern uint GetTempPathW(uint size, char* text);
     [DllImport("kernel32.dll")] static extern uint GetSystemWindowsDirectoryW(char* text, uint size);
     [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+    [DllImport("kernel32.dll")] static extern void GetSystemTimeAsFileTime(long* time);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetEnvironmentVariableW(string name, char* value, uint size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool SetEnvironmentVariableW(string name, string? value);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern nint FindFirstFileW(string pattern, FindData* found);

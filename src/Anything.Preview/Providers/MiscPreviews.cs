@@ -190,11 +190,11 @@ internal static class FontPreview
         if (bmp == null)
         {
             // CFF-flavoured OpenType: GDI+ can't load all of it; WPF can (needs an STA thread).
-            string p = path;
+            string name = Path.GetFileNameWithoutExtension(path);
             // The thumbnail service's threads are STA already and keep off the preview pane's pool.
             var r = Thumbnails.ThumbnailService.IsServiceThread
-                ? RenderWpf(p, width)
-                : await StaPool.Shared.RunAsync(() => RenderWpf(p, width), ct, true, 15000).ConfigureAwait(false);
+                ? RenderWpf(data, name, width)
+                : await StaPool.Shared.RunAsync(() => RenderWpf(data, name, width), ct, true, 15000).ConfigureAwait(false);
             if (r?.Bitmap == null) return null;
             bmp = r.Bitmap;
             family = r.Family;
@@ -282,6 +282,7 @@ internal static class FontPreview
         family = null;
         styles = null;
         if (!IsSoundFont(data)) return null;
+        data = [.. data]; // WPF gets the font as it is
         HideLayoutTables(data);
         IntPtr mem = Marshal.AllocCoTaskMem(data.Length);
         try
@@ -344,17 +345,25 @@ internal static class FontPreview
 
     private sealed record WpfFontResult(Bitmap? Bitmap, string? Family);
 
-    private static WpfFontResult RenderWpf(string path, int width)
+    private static WpfFontResult RenderWpf(byte[] data, string name, int width)
     {
+        // WPF keeps a font file it has opened in use until the program ends: nobody could replace the font, or eject the drive.
+        // So it gets a copy, which can be deleted all the same.
+        string folder = Path.Combine(Path.GetTempPath(), "Rock Preview fonts");
+        string copy = Path.Combine(folder, Guid.NewGuid().ToString("N") +
+            (Bytes.StartsWithAscii(data, "ttcf") ? ".ttc" : Bytes.StartsWithAscii(data, "OTTO") ? ".otf" : ".ttf"));
         try
         {
+            foreach (var old in Directory.CreateDirectory(folder).GetFiles())
+                if (DateTime.UtcNow - old.LastWriteTimeUtc > TimeSpan.FromMinutes(5)) TryDelete(old.FullName); // the program was ended first
+            File.WriteAllBytes(copy, data);
             // Through the families in the file: opened by its address (new GlyphTypeface(uri)), WPF in .NET 10 takes the first
             // font file of a run and fails on every one after it, unless the font is installed.
-            var gt = System.Windows.Media.Fonts.GetTypefaces(path)
+            var gt = System.Windows.Media.Fonts.GetTypefaces(copy)
                 .Select(face => face.TryGetGlyphTypeface(out var found) ? found : null)
                 .FirstOrDefault(g => g is { StyleSimulations: System.Windows.Media.StyleSimulations.None });
             if (gt == null) return new WpfFontResult(null, null);
-            string fam = gt.FamilyNames.Values.FirstOrDefault() ?? Path.GetFileNameWithoutExtension(path);
+            string fam = gt.FamilyNames.Values.FirstOrDefault() ?? name;
             var bmp = Compose(width, fam, (g, text, px, y) =>
             {
                 // Render each line with WPF glyph runs into a bitmap, then blit.
@@ -373,6 +382,12 @@ internal static class FontPreview
         {
             return new WpfFontResult(null, null);
         }
+        finally { TryDelete(copy); }
+    }
+
+    private static void TryDelete(string file)
+    {
+        try { File.Delete(file); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     private static Bitmap? RenderGlyphLine(System.Windows.Media.GlyphTypeface gt, string text, float px, int maxWidth)

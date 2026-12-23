@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.RegularExpressions;
 using Anything.Core;
 using Xunit;
 
@@ -43,6 +44,24 @@ public sealed class SetupLaunchTests
         Assert.Contains("<EventSourceSupport>false</EventSourceSupport>", Source("Anything.csproj"));
         string code = Source("CleanFolder.cs");
         foreach (string net in new[] { "Environment.", "File.", "Directory.", "Path.Get", "Process.Start", "Marshal.", "SetLastError" }) Assert.DoesNotContain(net, code);
+    }
+
+    [Fact]
+    public void Old_copies_are_cleared_away_only_in_the_users_own_temporary_folder()
+    {
+        // With administrator rights, a link that lies there could lead anywhere.
+        string code = Source("CleanFolder.cs");
+        Assert.Single(Regex.Matches(code, @"RemoveOld\(parent\);"));
+        Assert.Matches(@"if \(IsElevated\(\)\)\s*\{[^}]*\}\s*else\s*\{\s*parent = Text\(&TempFolder\);\s*RemoveOld\(parent\);\s*\}", code);
+        Assert.Contains("(found.Attributes & (Folder | Link)) != Folder", code);
+    }
+
+    [Fact]
+    public void A_thumbnail_store_on_a_drive_that_comes_back_keeps_the_limit_chosen_meanwhile()
+    {
+        Assert.Matches(@"return \(\) =>[\s\S]*return ThumbStore\.Open\(folder, new ThumbStoreOptions \{ CapBytes = ThumbStore\.CapBytesFor\(Settings\.ThumbnailStoreMegabytes\) \}\);\s*\};", Source("AnythingApp.Thumbs.cs"));
+        // While it is away, thumbnails aren't put into Windows' own cache instead.
+        Assert.Matches(@"void LetGoOfStore\(\)\s*\{[^}]*UseStore\(ThumbStore\.Disabled\);", Source("ThumbHost.cs"));
     }
 
     static string Source(string file)

@@ -157,6 +157,30 @@ public sealed class PictureGuardTests : IDisposable
     }
 
     [Fact]
+    public async Task A_font_that_was_shown_can_be_replaced_and_leaves_no_copy_behind()
+    {
+        // WPF would keep its file in use until the program ends.
+        byte[] font = [.. Font(), .. new byte[4 * Random.Shared.Next(1, 100_000)]];
+        font[12 + 7] ^= 1;
+        string path = _dir.File("one.otf", font), copies = Path.Combine(Path.GetTempPath(), "Rock Preview fonts");
+        string old = Path.Combine(Directory.CreateDirectory(copies).FullName, Guid.NewGuid() + ".ttf"); // the program was ended then
+        File.WriteAllBytes(old, new byte[10]);
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddHours(-1));
+        using (var r = await FontPreview.RenderAsync(path, Box, CancellationToken.None)) Assert.Equal("Font (WPF)", r?.Provider);
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        Assert.DoesNotContain(new DirectoryInfo(copies).GetFiles(), f => f.FullName == old || f.Length == font.Length);
+    }
+
+    [Fact]
+    public async Task A_packed_font_with_only_a_wrong_checksum_shows()
+    {
+        byte[] font = Font();
+        font[12 + 7] ^= 1;
+        using var r = await FontPreview.RenderAsync(_dir.File("one.woff", Woff(font)), Box, CancellationToken.None);
+        Assert.Equal("Font (WPF): Qwert", $"{r?.Provider}: {r?.GetMeta("Family")}");
+    }
+
+    [Fact]
     public void GdiPlus_does_not_get_to_see_the_tables_it_lays_letters_out_by()
     {
         byte[] font = Font(), hidden = [.. font];

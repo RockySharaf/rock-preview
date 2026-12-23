@@ -142,12 +142,12 @@ internal static class ThumbHost
 
     /// <summary>
     /// The drive the store is on is about to be ejected: closes it, and returns once it is closed (10 s at most). Thumbnails
-    /// go on the normal way until <see cref="TakeUpStore"/>. Any thread but the UI's.
+    /// are made without one until <see cref="TakeUpStore"/>, and aren't put into Windows' own cache instead. Any thread but the UI's.
     /// </summary>
     public static void LetGoOfStore()
     {
         Task<bool>? closed = null;
-        lock (_choice) if (Volatile.Read(ref _started)) closed = ThumbnailService.Shared.UseStore(null);
+        lock (_choice) if (Volatile.Read(ref _started)) closed = ThumbnailService.Shared.UseStore(ThumbStore.Disabled);
         closed?.Wait();
     }
 

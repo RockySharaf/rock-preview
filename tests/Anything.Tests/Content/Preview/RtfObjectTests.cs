@@ -133,6 +133,73 @@ public sealed class RtfObjectTests
         }
     }
 
+    [Theory]
+    [InlineData(@"\u1078?")]
+    [InlineData(@"\u1078 ?")]
+    [InlineData(@"\u-10179?\u-8704?")]
+    [InlineData(@"\'82\'a0")]
+    [InlineData("\\'82\u00a0")]
+    [InlineData("\u0082\u00a0")]
+    [InlineData(@"\uc2\u26085\'93\'fa")]
+    public void RichEdit_takes_a_document_that_was_cut_in_the_middle_of_a_letter(string letter)
+    {
+        PreviewFixtures.OnWindowThread(() =>
+        {
+            using var box = new RichTextBox();
+            for (int shift = 0; shift < letter.Length + 6; shift++)
+            {
+                string rtf = @"{\rtf1\ansi\ansicpg932\deff0{\fonttbl{\f0\fcharset128 MS Gothic;}}\f0 " + new string('x', shift) + ' ' + Many(i => $"{letter}{letter}{i} ", 40_000) + "}";
+                using var stream = new RtfStream(rtf, 0);
+                box.LoadFile(stream, RichTextBoxStreamType.RichText); // throws when RichEdit refuses it
+                Assert.NotNull(stream.Cut);
+                Assert.InRange(stream.Cut!.Length, 1000, 30_000);
+                Assert.StartsWith(new string('x', shift) + ' ', box.Text);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("Съешь ещё этих мягких булок, номер ")]
+    [InlineData("שלום עולם, זה עמוד מספר ")]
+    [InlineData("Ελληνικά και 日本語 и 😀 ")]
+    public void The_beginning_of_a_long_document_is_formatted_in_every_script(string text)
+    {
+        PreviewFixtures.OnWindowThread(() =>
+        {
+            for (int shift = 0; shift < 9; shift++)
+            {
+                using var view = new DocumentView { MaxWaitMs = -1 }; // everything is too slow
+                view.SetDocument(new PreviewResult("a.docx", PreviewKind.Document, "test")
+                {
+                    Document = [new DocBlock(new string('x', shift)), .. Enumerable.Range(0, 4000).Select(i => new DocBlock($"{text}{i}"))],
+                });
+                Assert.True(view.CutShort);
+                Assert.StartsWith($"{new string('x', shift)}\n{text}0\n{text}1\n", view.Text);
+                Assert.DoesNotContain("\\", view.Text); // not its code
+            }
+        });
+    }
+
+    [Fact]
+    public void Another_search_does_not_make_the_shown_part_shorter()
+    {
+        PreviewFixtures.OnWindowThread(() =>
+        {
+            using var view = new DocumentView { MaxWaitMs = -1 };
+            view.SetDocument(new PreviewResult("a.docx", PreviewKind.Document, "test")
+            {
+                Document = [.. Enumerable.Range(0, 20_000).Select(i => new DocBlock($"words {i}"))],
+            });
+            Assert.True(view.CutShort);
+            int shown = view.TextLength;
+            view.MaxWaitMs = 60_000; // the fonts are there now
+            view.Highlight(s => s.IndexOf("words 5", StringComparison.Ordinal) is var at and >= 0 ? [(at, 7)] : []);
+            Assert.False(view.CutShort);
+            Assert.InRange(view.TextLength, 2 * shown, int.MaxValue);
+            Assert.EndsWith("words 19999", view.Text.TrimEnd());
+        });
+    }
+
     [Fact]
     public void A_document_that_keeps_RichEdit_busy_is_cut()
     {
@@ -155,15 +222,15 @@ public sealed class RtfObjectTests
     {
         // RichEdit takes about 9 ms for a thousand of these letters, and again at every change of width: a million of them
         // kept the window waiting for half a minute.
-        string word = string.Concat("שלום".Select(c => $@"\u{(int)c}?")) + " ";
-        string rtf = @"{\rtf1\ansi\rtlpar\rtlch first " + new StringBuilder().Insert(0, word, 200_000) + @"last\par}";
+        string word = string.Concat("שלום".Select(c => $@"\u{(int)c}?"));
+        string rtf = @"{\rtf1\ansi\rtlpar\rtlch first " + Many(i => $"{word}{i} ", 6_000_000) + @"last\par}";
         PreviewFixtures.OnWindowThread(() =>
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             using var view = Show(rtf);
             Assert.InRange(clock.ElapsedMilliseconds, 0, 15_000); // about 1.5 s on a fast PC
             Assert.True(view.CutShort);
-            Assert.StartsWith("first שלום שלום", view.Text);
+            Assert.StartsWith("first שלום0 שלום1 שלום2", view.Text);
             Assert.DoesNotContain("last", view.Text);
             Assert.InRange(view.TextLength, 5_000, 500_000);
         });
@@ -237,6 +304,14 @@ public sealed class RtfObjectTests
 
     static PreviewResult Render(string path, bool handlers) =>
         PreviewRenderer.RenderAsync(path, new Size(400, 300), new PreviewOptions { AllowHostedHandler = handlers }, CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>Pieces that differ, so that they fall differently everywhere a document can be cut.</summary>
+    static string Many(Func<int, string> piece, int length)
+    {
+        var b = new StringBuilder();
+        for (int i = 0; b.Length < length; i++) b.Append(piece(i));
+        return b.ToString();
+    }
 
     static DocumentView Show(string rtf)
     {

@@ -341,7 +341,6 @@ internal sealed class DocumentView : RichTextBox
             ResetForeColor();
             _onPage = false;
         }
-        CutShort = false;
         try
         {
             Load(r.Rtf ?? BuildRtf(_blocks!, find));
@@ -373,7 +372,7 @@ internal sealed class DocumentView : RichTextBox
     public bool CutShort { get; private set; }
 
     /// <summary>The longest a long document may keep the window waiting, as its beginning lets expect.</summary>
-    internal int MaxWaitMs { get; init; } = 2000;
+    internal int MaxWaitMs { get; set; } = 2000;
 
     /// <summary>
     /// Loads RTF; the text read before is forgotten. A long document goes in part by part, each four times the one before
@@ -384,12 +383,17 @@ internal sealed class DocumentView : RichTextBox
     private void Load(string rtf)
     {
         _ = Handle;
+        CutShort = false;
         for (int part = FirstPart, next; part < rtf.Length / 2; part = next)
         {
             next = (int)Math.Min(4L * part, rtf.Length);
-            bool slow = Slow(LoadPart(rtf, part));
-            if (slow && !CutShort) slow = Slow(LoadPart(rtf, part)); // the first document in a script waits for its fonts too
-            if (CutShort |= slow) return;
+            try
+            {
+                bool slow = Slow(LoadPart(rtf, part));
+                if (slow && !CutShort) slow = Slow(LoadPart(rtf, part)); // the first document in a script waits for its fonts too
+                if (CutShort |= slow) return;
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException) { } // for how the part ends: the next one may do
             bool Slow(long ms) => ms * next / part > MaxWaitMs;
         }
         LoadPart(rtf, rtf.Length);
@@ -544,7 +548,7 @@ internal sealed class DocumentView : RichTextBox
             {
                 try
                 {
-                    Load(_shownRtf);
+                    LoadPart(_shownRtf, _shownRtf.Length);
                     return;
                 }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
