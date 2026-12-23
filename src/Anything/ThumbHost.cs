@@ -196,6 +196,12 @@ internal static class ThumbHost
     /// <summary>Settings' Clear: the pictures every window holds in memory go too.</summary>
     public static void ClearMemory() => _memory.Clear();
 
+    /// <summary>F5: pictures that couldn't be made before (a file in use, a drive away) may be tried again.</summary>
+    public static void ForgetFailures()
+    {
+        if (_started) ThumbnailService.Shared.ClearMemory();
+    }
+
     /// <summary>At exit: the service stops and the store writes what it has queued (a few seconds at most).</summary>
     public static void Shutdown()
     {
@@ -210,5 +216,7 @@ internal sealed class ThumbShown(Bitmap? bitmap, ThumbQuality quality, int size)
     public readonly Bitmap? Bitmap = bitmap;
     public readonly ThumbQuality Quality = quality;
     public readonly int Size = size;
+    /// <summary>When it came, or was last asked for again to no avail (Environment.TickCount64): F5 asks again for what came before it.</summary>
+    public long Answered = Environment.TickCount64;
     public long Bytes => Bitmap is { } b ? (long)b.Width * b.Height * 4 : 64;
 }

@@ -5,6 +5,9 @@ using Anything.Preview.Thumbnails;
 
 namespace Anything;
 
+/// <summary>Where a grid is scrolled to: the item at the top, how far into its row (0 to 1), and whether that's the end.</summary>
+internal readonly record struct GridPlace(int Item, double Fraction, bool AtEnd);
+
 /// <summary>
 /// Owner-drawn virtual grid of thumbnails for the current results. It owns no selection: the main window's
 /// virtual ListView stays the single source of truth, so every list command (open, copy, delete, shell menu…)
@@ -286,8 +289,25 @@ internal sealed class ThumbnailGrid : Control
         UpdateScroll();
         int cols = Columns, h = Cell.Height;
         bool sameLayout = cols == _layoutColumns && h == _layoutCellHeight;
-        ScrollTo(atEnd ? MaxOffset : sameLayout ? _offset : (long)(item / cols) * h + (long)(fraction * h));
+        ScrollTo(atEnd ? MaxOffset : sameLayout ? _offset : (long)(item / cols) * h + (long)Math.Round(fraction * h));
         if (!atEnd) _topItem = item; // the same item next time too, not its row's first one
+    }
+
+    /// <summary>
+    /// Where the view is, for a tab to come back to: given again once the grid shows the same results, at whatever size
+    /// it has then.
+    /// </summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public GridPlace Place
+    {
+        get => new(_topItem, _topFraction, _atEnd);
+        set
+        {
+            _ensurePending = -1;
+            (_topItem, _topFraction, _atEnd) = (value.Item, value.Fraction, value.AtEnd);
+            _layoutColumns = 0; // by the item, not by the pixels the last results were scrolled
+            Relayout();
+        }
     }
 
     void UpdateScroll()
@@ -787,6 +807,7 @@ internal sealed class ThumbnailGrid : Control
     int _listNumber = 1;
     int _idleStart;
     bool _idleInFlight;
+    long _refreshedAt; // the last F5: what memory holds from before it is asked for again
     ScrollDirection _direction;
     long _lastActivity = Environment.TickCount64;
     bool _viewportQueued, _painting;
@@ -877,8 +898,8 @@ internal sealed class ThumbnailGrid : Control
             _cellKeys[item.Index] = key;
             _planKeys.Add(key);
             if (item.Priority == ThumbPriority.Visible) _visibleKeys.Add(key);
-            // Held for good already: not asked again (a stand-in still waits for its real picture).
-            if (_memory.Peek((key, _thumbSize), out var held) && held.Quality != ThumbQuality.Low) continue;
+            // Held for good already: not asked again (a stand-in still waits for its real picture), until F5.
+            if (_memory.Peek((key, _thumbSize), out var held) && held.Quality != ThumbQuality.Low && held.Answered >= _refreshedAt) continue;
             requests.Add(new ThumbRequest(path, stamp, _thumbSize, item.Priority, item.Index));
         }
         // Memory holds the plan with room to spare, and what is on screen is the last to go.
@@ -1015,6 +1036,13 @@ internal sealed class ThumbnailGrid : Control
                 a.Bitmap?.Dispose(); // the real one came first
                 continue;
             }
+            // Asked for again (F5) and none this time, the file being in use, say: it hasn't changed, so its picture stays.
+            if (a.Quality == ThumbQuality.None && _memory.Peek(slot, out var good) && good.Quality == ThumbQuality.Final)
+            {
+                a.Bitmap?.Dispose();
+                good.Answered = Environment.TickCount64;
+                continue;
+            }
             var shown = new ThumbShown(a.Bitmap, a.Quality, a.DisplaySize);
             _memory.Set(slot, shown, shown.Bytes);
             // The file's latest picture stands in for it at another size, or after it changed, until its own comes.
@@ -1138,6 +1166,17 @@ internal sealed class ThumbnailGrid : Control
         if (requests.Count == 0) return;
         Counters.IdleRequests += requests.Count;
         if (client.SubmitIdle(_listNumber, requests) > 0) _idleInFlight = true;
+    }
+
+    /// <summary>
+    /// F5: each picture is asked for again as its cell comes near the screen, also one that couldn't be made before. The
+    /// one held shows until the new one comes.
+    /// </summary>
+    public void RefreshThumbs()
+    {
+        ThumbHost.ForgetFailures();
+        _refreshedAt = Environment.TickCount64;
+        QueueViewport();
     }
 
     /// <summary>Forgets every picture held (Settings' Clear) and asks again for what the view shows.</summary>

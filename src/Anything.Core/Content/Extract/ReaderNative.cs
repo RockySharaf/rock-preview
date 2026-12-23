@@ -44,6 +44,16 @@ internal static partial class ReaderNative
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
 
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryUnbiasedInterruptTime(out ulong hundredNanoseconds);
+
+    /// <summary>
+    /// Milliseconds since Windows started without the time the PC slept or hibernated: what a read's time limit is measured
+    /// with. TickCount64 and Stopwatch go on during sleep, so a read under way when the lid closed would look hours long.
+    /// </summary>
+    public static long AwakeMs() => QueryUnbiasedInterruptTime(out ulong time) ? (long)(time / 10_000) : Environment.TickCount64;
+
     /// <summary>
     /// Reads at an absolute offset on a synchronous handle (the read runs on the calling thread, so a watchdog's
     /// CancelSynchronousIo frees it with 995); 0 at the end of the file; the Win32 error on failure.

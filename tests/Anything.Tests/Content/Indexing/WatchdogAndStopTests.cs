@@ -142,6 +142,55 @@ public class WatchdogTests
         finally { source.Release.Set(); }
     }
 
+    /// <summary>
+    /// A hanging read under the test's own clocks: <paramref name="clock"/> goes on while the PC sleeps, <paramref name="awake"/>
+    /// stands still. Advances one of them, waits until the watchdog has looked twice, and says whether the read was given up.
+    /// </summary>
+    static bool GivenUp(bool asleep, params long[] steps)
+    {
+        long clock = 1_000_000, awake = 1_000_000;
+        int looks = 0;
+        var source = new HangingSource();
+        using var s = new ReadScheduler(source, CrashMarker.InMemory(), new ReadSchedulerOptions
+        {
+            WatchdogPeriodMs = 15,
+            ClockMs = () => Interlocked.Read(ref clock),
+            AwakeMs = () => { Interlocked.Increment(ref looks); return Interlocked.Read(ref awake); },
+            ProbeRoot = (_, _) => 0,
+        });
+        try
+        {
+            var job = Job(@"C:\one.txt");
+            Assert.True(s.Start(new ReadJob
+            {
+                FileId = job.FileId, Generation = job.Generation, Key = job.Key, Volume = job.Volume, RelativePath = job.RelativePath,
+                RootName = job.RootName, RootPath = job.RootPath, Share = job.Share, Network = job.Network,
+                Request = job.Request with { Limits = new ExtractLimits(MaxMilliseconds: 60_000) },
+            }));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref source.Reads) == 1, 30_000));
+            foreach (long step in steps)
+            {
+                int before = Volatile.Read(ref looks);
+                Interlocked.Add(ref clock, step);
+                if (!asleep) Interlocked.Add(ref awake, step);
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref looks) >= before + 3, 30_000), "the watchdog stopped looking");
+            }
+            return s.AbandonedThreads > 0 || s.Results.TryDequeue(out _);
+        }
+        finally { source.Release.Set(); }
+    }
+
+    [Fact]
+    public void The_time_the_PC_slept_never_counts_as_reading()
+    {
+        const long Hours = 8L * 3600 * 1000;
+        Assert.False(GivenUp(asleep: true, Hours, Hours));   // asleep: the awake clock stands still
+        Assert.False(GivenUp(asleep: false, Hours, Hours));  // modern standby: that clock may go on, but the app stood still
+        // Time that passes tick by tick is reading: past twice the limit and 30 s the thread is given up.
+        Assert.True(GivenUp(asleep: false, [.. Enumerable.Repeat(5_000L, 32)]));
+        Assert.False(GivenUp(asleep: false, [.. Enumerable.Repeat(5_000L, 10)]));
+    }
+
     [Fact]
     public void A_late_result_from_an_abandoned_thread_is_dropped()
     {

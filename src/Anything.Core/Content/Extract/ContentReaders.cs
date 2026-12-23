@@ -19,7 +19,8 @@ internal interface IContentReader
     /// <summary>Handles this extension (lower case, no dot).</summary>
     bool Handles(ReadOnlySpan<char> extension);
     /// <summary>
-    /// Reads into the sink; returns Ok, Truncated (part of the file was skipped as damaged or over a per-unit cap, and the
+    /// Reads a file with this extension (lower case, no dot, however the file's name spells it) into the sink; returns Ok,
+    /// Truncated (part of the file was skipped as damaged or over a per-unit cap, and the
     /// rest kept), NoText, PasswordProtected, Unsupported, Damaged or TooBig (a structure refused before reading, such as a
     /// zip with too many entries). NoText throws away body text already written (fields and picture details stay); the
     /// problem statuses keep nothing. Ok and Truncated become NoText when the body has no words (fields and picture details
@@ -86,11 +87,13 @@ internal static class ContentReaders
     internal static ExtractedDoc Run(IContentReader reader, IByteSource source, ReadOnlySpan<char> extension, ContentKind kind, ExtractBudget budget)
     {
         var sink = new ExtractSink(budget.Limits);
+        // Readers compare it as the table spells it; the file's own name may be in capitals (INDEX.HTM).
+        string lower = extension.ToString().ToLowerInvariant();
         DocStatus status;
         try
         {
             budget.Check();
-            status = reader.Read(source, extension, sink, budget);
+            status = reader.Read(source, lower, sink, budget);
             if (status is DocStatus.Ok or DocStatus.Truncated)
                 status = !sink.HasWords ? DocStatus.NoText : sink.Full ? DocStatus.Truncated : status;
         }
@@ -129,35 +132,51 @@ internal static class ContentReaders
 /// </summary>
 internal static class ExtractorChanges
 {
-    /// <summary>What a reader's version bump reads again; a bump with no entry reads again NoText, Damaged and Unsupported.</summary>
-    static readonly (Type Reader, byte Version, DocStatus[] Statuses)[] Bumps =
+    static readonly DocStatus[] WasRead = [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText];
+
+    /// <summary>
+    /// What a reader's version bump reads again; a bump with no entry reads again NoText, Damaged and Unsupported. A bump
+    /// for capitals only reads again files whose extension isn't all lower case, and no others.
+    /// </summary>
+    static readonly (Type Reader, byte Version, DocStatus[] Statuses, bool CapitalsOnly)[] Bumps =
     [
         // Mail v2: the subject is stored as Subject (it was Title), so every message read with its fields is read again.
-        (typeof(EmlReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported]),
-        (typeof(MsgReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported]),
+        (typeof(EmlReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported], false),
+        (typeof(MsgReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported], false),
         // Old Office v2: the first reader of .doc, .xls and .ppt; whatever another reader stored for them before (plain
         // text, for a user's extra text extension) is read again.
-        (typeof(LegacyOfficeReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported]),
+        (typeof(LegacyOfficeReader), 2, [DocStatus.Ok, DocStatus.Truncated, DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported], false),
+        // Text v2, InDesign and EPS v2: a page named .HTM was stored as its raw source, an .EPS without its title.
+        (typeof(PlainTextReader), 2, WasRead, true),
+        (typeof(XmpScanReader), 2, WasRead, true),
     ];
 
     static readonly DocStatus[] DefaultStatuses = [DocStatus.NoText, DocStatus.Damaged, DocStatus.Unsupported];
 
     /// <summary>Whether a stored document of this extension and kind should be read again by the reader that handles it now.</summary>
     public static bool ShouldReread(ReadOnlySpan<char> extension, ContentKind kind, byte storedVersion, DocStatus storedStatus)
-        => ShouldReread(ContentReaders.ReaderFor(extension, kind), storedVersion, storedStatus);
+        => ShouldReread(ContentReaders.ReaderFor(extension, kind), storedVersion, storedStatus, extension);
 
-    /// <summary>The rule for a given reader (null = no reader handles the file: never).</summary>
-    internal static bool ShouldReread(IContentReader? reader, byte storedVersion, DocStatus storedStatus)
+    /// <summary>The rule for a given reader (null = no reader handles the file: never) and the extension as the file's name spells it.</summary>
+    internal static bool ShouldReread(IContentReader? reader, byte storedVersion, DocStatus storedStatus, ReadOnlySpan<char> extension = default)
     {
         if (reader == null) return false;
         var type = reader.GetType();
         for (int v = storedVersion + 1; v <= reader.Version; v++)
         {
             var statuses = DefaultStatuses;
+            bool capitalsOnly = false;
             foreach (var b in Bumps)
-                if (b.Reader == type && b.Version == v) { statuses = b.Statuses; break; }
+                if (b.Reader == type && b.Version == v) { (statuses, capitalsOnly) = (b.Statuses, b.CapitalsOnly); break; }
+            if (capitalsOnly && !HasCapitals(extension)) continue;
             if (Array.IndexOf(statuses, storedStatus) >= 0) return true;
         }
+        return false;
+    }
+
+    static bool HasCapitals(ReadOnlySpan<char> extension)
+    {
+        foreach (char c in extension) if (c != char.ToLowerInvariant(c)) return true;
         return false;
     }
 }

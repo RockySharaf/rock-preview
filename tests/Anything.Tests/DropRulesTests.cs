@@ -2,9 +2,59 @@ using Anything.Core;
 
 namespace Anything.Tests;
 
-/// <summary>Dropping files on a folder in the address bar: refused only when it would put every file where it already is.</summary>
+/// <summary>
+/// Dropping files on a folder in the address bar: refused only when it would put every file where it already is. And what
+/// a drop may do: copy, unless a key or the right button asks.
+/// </summary>
 public sealed class DropRulesTests
 {
+    const int Copy = 1, Move = 2, Link = 4, Any = Copy | Move | Link;
+    const int LeftButton = 0x1, RightButton = 0x2, Shift = 0x4, Control = 0x8, Alt = 0x20;
+
+    [Fact]
+    public void APlainDragCopies()
+    {
+        Assert.Equal(Copy, DropRules.AllowedEffects(LeftButton, Any));
+        Assert.Equal(Move, DropRules.AllowedEffects(LeftButton, Move)); // a source that can't be copied from keeps what it offers
+    }
+
+    [Theory]
+    [InlineData(LeftButton | Shift)]
+    [InlineData(LeftButton | Control)]
+    [InlineData(LeftButton | Alt)]
+    [InlineData(RightButton)]
+    public void AKeyOrTheRightButtonLeavesEveryEffect(int keys) => Assert.Equal(Any, DropRules.AllowedEffects(keys, Any));
+
+    [Fact]
+    public void ARightButtonDragStillAsksOnceTheButtonIsUp() // its menu offered nothing but "Copy here"
+    {
+        Assert.Equal(Any, DropRules.AllowedEffects(DropRules.KeysAtDrop(0, RightButton), Any));
+        Assert.Equal(Copy, DropRules.AllowedEffects(DropRules.KeysAtDrop(0, LeftButton), Any));
+    }
+
+    [Fact]
+    public void TheKeysHeldAtTheDropCountNotTheOnesBeforeIt()
+    {
+        Assert.Equal(Copy, DropRules.AllowedEffects(DropRules.KeysAtDrop(0, LeftButton | Shift), Any)); // Shift let go first
+        Assert.Equal(Any, DropRules.AllowedEffects(DropRules.KeysAtDrop(Shift, LeftButton), Any));
+    }
+
+    [Theory]
+    [InlineData(LeftButton, Copy)]
+    [InlineData(0, Copy)] // at the drop, when the button is up already
+    [InlineData(LeftButton, Copy | int.MinValue)] // Windows' folder view adds that it can scroll
+    public void APlainDragThatWindowsViewsWouldCopyIsLookedAt(int keys, int answer) => Assert.True(DropRules.CopiesUnasked(keys, answer));
+
+    [Theory]
+    [InlineData(LeftButton | Control, Copy)] // a copy in the same folder, asked for
+    [InlineData(RightButton, Copy)]          // its menu asks
+    [InlineData(LeftButton | Shift, Move)]
+    [InlineData(LeftButton | Alt, Link)]
+    [InlineData(LeftButton, Link)]           // a folder pinned between two others
+    [InlineData(LeftButton, Move)]           // the view the files are dragged from, over itself: it leaves them there
+    [InlineData(LeftButton, 0)]
+    public void WhatWasAskedForOrIsNoCopyIsLeftToWindows(int keys, int answer) => Assert.False(DropRules.CopiesUnasked(keys, answer));
+
     [Fact]
     public void FilesDroppedOnTheirOwnFolderAreRefused()
         => Assert.True(DropRules.OnlyIntoItsOwnFolder([@"C:\Work\a.txt", @"C:\Work\b.txt"], @"C:\Work"));

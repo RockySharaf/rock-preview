@@ -96,6 +96,12 @@ internal static class TgaDecoder
         int alphaBits = desc & 0x0F;
         bool topDown = (desc & 0x20) != 0, rightToLeft = (desc & 0x10) != 0;
         int pxBytes = (bpp + 7) / 8;
+        // The buffers are made from the size in the header, so a few bytes could claim 64 million pixels. A file cut short
+        // still shows the part it has: the header may ask for 16 times what the file holds (a run of one pixel's bytes
+        // gives up to 128 pixels), and for a small picture in any case.
+        long left = Math.Max(0, d.Length - pos);
+        long most = rle ? (left / (1 + pxBytes) + 1) * 128 : left / pxBytes * 16;
+        if ((long)w * h > Math.Max(most, 1 << 20)) return null;
         var pixels = new uint[w * h];
         int n = w * h, i0 = 0;
         try
@@ -285,7 +291,8 @@ internal static class PsdDecoder
         uint resLen = ReadU32BE(br);
         long resEnd = fs.Position + resLen;
         byte[]? thumbJpeg = null;
-        while (fs.Position + 12 <= resEnd)
+        // Real files have a few dozen resources; a damaged one could claim hundreds of millions of tiny ones.
+        for (int n = 0; n < 4096 && fs.Position + 12 <= resEnd; n++)
         {
             byte[] sig = br.ReadBytes(4);
             if (!Bytes.StartsWithAscii(sig, "8BIM") && !Bytes.StartsWithAscii(sig, "MeSa")) break;
@@ -323,14 +330,15 @@ internal static class PsdDecoder
         int ow = (w + step - 1) / step, oh = (h + step - 1) / step;
 
         int rowBytes = depth == 1 ? (w + 7) / 8 : w * depth / 8;
-        long dataStart;
+        long dataStart, dataEnd;
         long[]? rowOffsets = null;
         int[]? rowLens = null;
         if (compression == 1)
         {
             // The table holds every row of every channel, and the arrays below take 12 bytes a row more: a damaged or
             // hostile header must not make that gigabytes (the thumbnail resource is used instead).
-            if (ThumbRules.PsdRowTableBytes(inf.IsPsb, channels, h) > ThumbRules.PsdMaxRowTableBytes) return null;
+            long tableBytes = ThumbRules.PsdRowTableBytes(inf.IsPsb, channels, h);
+            if (tableBytes > ThumbRules.PsdMaxRowTableBytes || tableBytes > fs.Length - fs.Position) return null;
             int rows = channels * h;
             rowLens = new int[rows];
             byte[] counts = br.ReadBytes(rows * (inf.IsPsb ? 4 : 2));
@@ -340,11 +348,18 @@ internal static class PsdDecoder
             rowOffsets = new long[rows];
             long off = dataStart;
             for (int i = 0; i < rows; i++) { rowOffsets[i] = off; off += rowLens[i]; }
+            int last = needChannels * h - 1;
+            dataEnd = rowOffsets[last] + rowLens[last];
         }
         else
         {
             dataStart = fs.Position;
+            dataEnd = dataStart + (long)needChannels * h * rowBytes;
         }
+        // The colours lie one whole plane after the other: a file that ends before the last one would give a black or
+        // wrongly coloured picture. Nor can packed rows be smaller than two bytes for every 128: a small file that claims
+        // them would have hundreds of megabytes made for nothing. The thumbnail saved in the file is shown instead.
+        if (dataEnd > fs.Length || (dataEnd - dataStart) * 64 < (long)needChannels * h * rowBytes) return null;
 
         var planes = new byte[needChannels][];
         for (int c = 0; c < needChannels; c++) planes[c] = new byte[ow * oh];

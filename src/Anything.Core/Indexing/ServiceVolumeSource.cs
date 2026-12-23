@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32;
 
 namespace Anything.Core.Indexing;
 
@@ -61,6 +62,17 @@ internal sealed unsafe class ServiceVolumeSource : IVolumeSource
         }
         catch (UnauthorizedAccessException) { return VolumePipe.Refused; }
         catch (Exception) { return VolumePipe.Missing; }
+    }
+
+    /// <summary>Whether the service is installed and starts with Windows, so its pipe is worth waiting for when it isn't there.</summary>
+    public static bool IsExpected()
+    {
+        try
+        {
+            using var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\RockPreviewService");
+            return service?.GetValue("Start") is 2; // SERVICE_AUTO_START
+        }
+        catch (Exception) { return false; }
     }
 
     public string Kind => "service";
@@ -184,7 +196,7 @@ internal sealed unsafe class ServiceVolumeSource : IVolumeSource
             }
             // Stopped: the service closed the volume and hung up (or was cut off).
             catch (Exception) when (ct.IsCancellationRequested || _disposed) { Close(); throw new OperationCanceledException(ct); }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or EndOfStreamException) { Close(); throw; }
+            catch (Exception) { Close(); throw; } // whatever is left of the reply would be taken for the next one
             finally
             {
                 cancel.Dispose(); // waits for a StopRead under way

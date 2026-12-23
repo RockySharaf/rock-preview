@@ -5,6 +5,10 @@ using System.Security.Principal;
 using System.Text;
 using Anything.Interop;
 
+// Every Windows library called here is Windows' own, so it is looked for in System32 only, never beside the program: this
+// code also runs as administrator (Rock Preview started so, its setup, its service).
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace Anything;
 
 static class Program
@@ -65,9 +69,10 @@ static class Program
             // UAC cancelled: continue unelevated.
         }
 
-        using var mutex = new Mutex(false, MutexName + suffix);
         // A restarted copy waits for the previous one to save and stop its indexer (can take a while mid-scan).
-        bool owned = TryAcquire(mutex, cmd.Restarted ? 60000 : 0);
+        using var instance = Anything.Core.InstanceLock.Take(MutexName + suffix, TimeSpan.FromSeconds(cmd.Restarted ? 60 : 0));
+        // A copy that had to start without the lock (below) may still run now that it's free: its window tells.
+        bool owned = instance.Owned && (cmd.Restarted || FindInstance(suffix, 0) == IntPtr.Zero);
         if (!owned)
         {
             // An elevated Store copy with nothing to do while Rock Preview runs: the index helper's start, should Windows
@@ -76,7 +81,9 @@ static class Program
             if (StorePackage.IsInstalled && args.Length == 0 && IsElevated()) return 0;
             IntPtr hwnd = FindInstance(suffix, 3000);
             if (hwnd != IntPtr.Zero) Forward(hwnd, cmd.ToArgs());
-            return 0;
+            // With no window to hand it to, a lock that is another account's (a copy run as administrator with someone
+            // else's password) doesn't keep this account's copy from starting.
+            if (hwnd != IntPtr.Zero || !instance.NotOurs) return 0;
         }
         try
         {
@@ -92,6 +99,8 @@ static class Program
             AppSettings.MigrateFromAnything(cmd.Demo); // the app used to be called "Anything"
             // Theme must be chosen before any window exists; the full settings load happens in AnythingApp.Create.
             Application.SetColorMode(AppSettings.ColorModeFor(AppSettings.Load(AppSettings.DefaultPath(cmd.Demo)).Theme));
+            // "Follow Windows" is what Windows shows now, for the whole run: left to follow it, half the app would turn dark later.
+            Application.SetColorMode(Application.IsDarkModeEnabled ? SystemColorMode.Dark : SystemColorMode.Classic);
             SetShellColorMode();
             ToolStripManager.Renderer = new ExplorerRenderer(); // command bar, status bar and every menu look like File Explorer's
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -107,7 +116,7 @@ static class Program
         }
         finally
         {
-            try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
+            instance.Dispose(); // now, not when the process ends: a restarted copy waits for it
         }
         EndWithoutUnloading();
         return 0;
@@ -158,12 +167,6 @@ static class Program
         finally { Volatile.Write(ref s_reporting, 0); }
     }
 
-    static bool TryAcquire(Mutex m, int timeoutMs)
-    {
-        try { return m.WaitOne(timeoutMs); }
-        catch (AbandonedMutexException) { return true; }
-    }
-
     public static bool IsElevated()
     {
         try
@@ -201,7 +204,7 @@ static class Program
         try
         {
             var user = i >= 0 && i + 1 < args.Length ? new System.Security.Principal.SecurityIdentifier(args[i + 1]) : WindowsIdentity.GetCurrent().User!;
-            IndexService.Install(Environment.ProcessPath!, user);
+            IndexService.Install(user);
             return 0;
         }
         catch (Exception ex)

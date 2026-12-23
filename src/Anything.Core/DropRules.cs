@@ -3,6 +3,30 @@ namespace Anything.Core;
 /// <summary>Rules for dropping files on a folder that need no window, so they can be tested.</summary>
 public static class DropRules
 {
+    /// <summary>Which mouse button and keys a drag is made with (winuser.h's MK_ values, as OLE passes them).</summary>
+    public const int RightButton = 0x2, Shift = 0x4, Control = 0x8, Alt = 0x20;
+    /// <summary>What a drop may do (ole2.h's DROPEFFECT_ values): copy, or any of the three. A view adds bits of its own (scrolling).</summary>
+    public const int CopyEffect = 1, AnyEffect = 7;
+
+    /// <summary>The effects a drop may have: copying only, unless a key (or the right button) asks for something else.</summary>
+    public static int AllowedEffects(int keys, int effects) => Plain(keys) && (effects & CopyEffect) != 0 ? CopyEffect : effects;
+
+    /// <summary>
+    /// Whether a view of Windows' own that answers <paramref name="effect"/> would copy only because nothing else was
+    /// offered: dropped without a key, files would be copied into the folder they are already in, where File Explorer
+    /// (which moves within a drive) does nothing. With Ctrl held it copies them there too, and a right-button drag asks.
+    /// </summary>
+    public static bool CopiesUnasked(int keys, int effect) => Plain(keys) && (effect & AnyEffect) == CopyEffect;
+
+    static bool Plain(int keys) => (keys & (Shift | Control | Alt | RightButton)) == 0;
+
+    /// <summary>
+    /// What a drop counts as held. The mouse button is already up when OLE reports the drop, so a right-button drag looks
+    /// like a plain one by then, and its menu would offer nothing but copying: the button is taken from the drag's last
+    /// move (<paramref name="lastKeys"/>). The keys are as they are at the drop.
+    /// </summary>
+    public static int KeysAtDrop(int keys, int lastKeys) => keys | (lastKeys & RightButton);
+
     /// <summary>
     /// Whether a drop of <paramref name="dragged"/> on <paramref name="folder"/> is refused (the folder isn't
     /// highlighted and the pointer shows "no"): it would only copy the files next to themselves

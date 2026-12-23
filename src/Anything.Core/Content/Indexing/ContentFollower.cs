@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Anything.Core.Content.Extract;
 using Anything.Core.Content.Store;
+using Anything.Core.Indexing;
 
 namespace Anything.Core.Content.Indexing;
 
@@ -109,7 +110,8 @@ internal sealed class ContentFollower : IDisposable
     readonly Dictionary<ulong, PendingDelete> _pendingDeletes = [];
     readonly Dictionary<int, ulong> _rekeys = [];
     readonly Dictionary<ulong, MarkerEntry> _crashed = [];
-    readonly Dictionary<string, List<int>> _parked = new(StringComparer.OrdinalIgnoreCase);
+    // Files that can't be read until their drive or share is back, by the slot of their root.
+    readonly Dictionary<int, IdSet> _parked = [];
     readonly List<ReadJob> _inFlight = [];
     HashSet<ulong> _opened = [];
     long _openedAt = long.MinValue;
@@ -120,8 +122,7 @@ internal sealed class ContentFollower : IDisposable
     readonly List<PendingAdd> _adds = [];
     readonly Dictionary<ulong, PendingAdd> _batchKeys = [];
     readonly Dictionary<int, PendingAdd> _batchById = [];
-    readonly List<DocRef> _batchDeletes = [];
-    readonly HashSet<DocRef> _batchDeleteSet = [];
+    readonly HashSet<DocRef> _batchDeletes = [];
     long _batchRaw, _batchStartMs;
     // Words that must leave search now (a scope removal's deletes, a file marked "don't index contents"): the batch is
     // committed at the next step, whatever the cadence.
@@ -164,13 +165,15 @@ internal sealed class ContentFollower : IDisposable
     long _rekeyNotBefore, _pausedUntil, _lastHistogram, _histogramCommit = -1;
     int _mergeCheckedCommits = -1;
     readonly HashSet<ushort> _orphanPasses = [];
-    readonly Dictionary<int, bool> _gateReady = [];
+    // Each root name with the root it stood for when the gate was last asked, and whether that one was Ready and complete.
+    readonly Dictionary<string, (int Slot, bool Ready)> _gateReady = new(StringComparer.OrdinalIgnoreCase);
     // Volumes whose orphans a reconcile kept because their root wasn't Ready and complete (or no root held them): an
     // orphan-only pass decides them when one of their roots becomes ready.
     readonly HashSet<ushort> _orphansKept = [];
     PowerState _powerState = PowerState.Unlimited;
     long _powerAt;
     int _inScope;
+    IReadOnlyList<DriveEntry> _letters = []; // as PollLetters last saw them
     readonly Queue<long> _readTimes = new();
     long _readingSince = long.MinValue;
     string? _error;
@@ -208,7 +211,7 @@ internal sealed class ContentFollower : IDisposable
         _power = options.IgnorePower ? NoPowerPolicy.Instance : power;
         _options = options;
         _host = host;
-        _inline = options.InlineReads || options.ManualLoop;
+        _inline = options.InlineReads || options.ManualLoop && !options.ThreadedReads;
         _contentFolder = options.Folder ?? "";
         if (options.Clock is { } clock)
         {
@@ -259,6 +262,9 @@ internal sealed class ContentFollower : IDisposable
 
     /// <summary>Files waiting to be read or re-keyed (tests).</summary>
     internal int Waiting => _queue.Count + _settle.Count + _inFlight.Count + _rekeys.Count + _parked.Values.Sum(p => p.Count);
+
+    /// <summary>Files being read, or read and not looked at yet (tests).</summary>
+    internal int InFlight => _inFlight.Count;
 
     /// <summary>Documents waiting for their grace to run out (tests).</summary>
     internal int PendingDeletes => _pendingDeletes.Count;
@@ -461,6 +467,7 @@ internal sealed class ContentFollower : IDisposable
         PollPower(now);
         // A root some lookup met for the first time (its folders count as out until it is resolved).
         if (_walker.UnknownRoots.Count > 0) ResolveRoots();
+        PollLetters();
         if (_reconcilePending || _reconcileAt <= now)
         {
             if (FullReconcile(now, volumeFilter: -1)) more = true;
@@ -482,8 +489,8 @@ internal sealed class ContentFollower : IDisposable
         if (!_reconcilePending) more |= OrphanPasses(now);
         more |= ProcessResults(now);
         ExpirePendingDeletes(now);
-        PromoteSettled(now);
         PromoteRetries(now);
+        PromoteSettled(now);
         more |= ProcessRekeys(now);
         more |= Dispatch(now);
         more |= ProcessResults(now);
@@ -491,7 +498,7 @@ internal sealed class ContentFollower : IDisposable
         MaybeMerge(now);
         MaybeScrub(now);
         // Nothing being read: a commit since the last count is counted now, so "Up to date" says what the index holds.
-        RecountIfDue(now, force: _queue.Count + _inFlight.Count + _parked.Values.Sum(p => p.Count) == 0);
+        RecountIfDue(now, force: Readable(now) + _inFlight.Count == 0);
         PublishStatus();
         return more;
     }
@@ -572,6 +579,7 @@ internal sealed class ContentFollower : IDisposable
         UserActive = () => !_options.IgnorePower && PowerRules.UserActive(_powerState),
         Wake = Wake,
         ClockMs = _clockMs,
+        AwakeMs = _options.Clock != null ? _clockMs : ReaderNative.AwakeMs, // a test's clock is both
         ProbeRoot = _options.ProbeRoot ?? Anything.Core.Indexing.FolderScanner.ProbeRoot,
     })
     { NetworkBytesPerSecond = Math.Max(64, _settings.NetworkKilobytesPerSecond) * 1024L };
@@ -621,7 +629,7 @@ internal sealed class ContentFollower : IDisposable
             int file = index.Add("warm.txt", folder, FileAttributes.Archive, 1, 1, 0);
             index.Add("warm.dll", folder, FileAttributes.Archive, 1, 1, 0);
             var roots = new RootTable();
-            roots.Add(["W:"], _ => ("path:W:", "", @"W:\"), (_, _) => 0, _scope);
+            roots.Add([new(root, "W:")], _ => ("path:W:", "", @"W:\"), (_, _) => 0, _scope);
             var walker = new FolderWalker();
             walker.Reset(index, _scope, roots);
             for (int id = 0; id < index.Count; id++) walker.TryKeyOf(id, out _, out _, out _);
@@ -689,17 +697,40 @@ internal sealed class ContentFollower : IDisposable
     {
         var old = _settings;
         Volatile.Write(ref _settings, settings);
-        var scope = BuildScope(settings);
-        bool scopeChanged = scope.Fingerprint != _scope.Fingerprint;
-        Volatile.Write(ref _scope, scope);
-        _roots.Rescope(scope);
-        _walker.Reset(_index, scope, _roots);
+        RebuildScope();
         if (_reader != null) _reader.NetworkBytesPerSecond = Math.Max(64, settings.NetworkKilobytesPerSecond) * 1024L;
         if (_store is { IsReadOnly: false } && old.Mode != settings.Mode) _store.RecordMode(settings.Mode);
         // Index-only, seconds. A scope change checks stored documents' paths (deletes at once, offline volumes too); other
         // changes (encrypted files allowed, a larger size limit) let the reconcile queue what they now allow.
-        _scopeChanged |= scopeChanged;
         _reconcilePending = true;
+    }
+
+    /// <summary>
+    /// The scope for the settings and the drive letters as they are now; true when it isn't the one it was (the next
+    /// reconcile then checks stored documents' paths too).
+    /// </summary>
+    bool RebuildScope()
+    {
+        var scope = BuildScope(_settings);
+        bool changed = scope.Fingerprint != _scope.Fingerprint;
+        Volatile.Write(ref _scope, scope);
+        _roots.Rescope(scope);
+        _walker.Reset(_index, scope, _roots);
+        _scopeChanged |= changed;
+        return changed;
+    }
+
+    /// <summary>
+    /// A SUBST or mapped letter that came, went or shows another folder now: the folders on the lists written with it are
+    /// other folders then, so the scope is made again.
+    /// </summary>
+    void PollLetters()
+    {
+        if (OwnVolumesOnly) return;
+        var letters = _options.Letters?.Invoke() ?? VolumeKeys.Letters(shares: false);
+        if (letters.SequenceEqual(_letters)) return;
+        _letters = letters;
+        if (RebuildScope()) _reconcilePending = true;
     }
 
     /// <summary>
@@ -812,7 +843,7 @@ internal sealed class ContentFollower : IDisposable
         if (!store.IsReadOnly) store.RecordMode(_settings.Mode);
         else _error = ReadOnlyReason(store);
         _roots.Revolume(VolumeIndex);
-        _walker.Reset(_index, _scope, _roots);
+        RebuildScope(); // the new store has to know what the letters show, too
         _map = EmptyMap(_gen);
         _histogram = [];
         _scopeChanged = true;
@@ -931,6 +962,7 @@ internal sealed class ContentFollower : IDisposable
         _queue.Remap(remap);
         _settle.Remap(remap);
         _retries.Remap(remap);
+        _roots.Remap(remap);
         RemapKeys(_rekeys, remap);
         _batchById.Clear();
         foreach (var add in _adds)
@@ -941,9 +973,7 @@ internal sealed class ContentFollower : IDisposable
                 job.FileId = Translate(remap, job.FileId);
                 job.Generation = generation;
             }
-        foreach (var list in _parked.Values)
-            for (int i = list.Count - 1; i >= 0; i--)
-                if ((list[i] = Translate(remap, list[i])) < 0) list.RemoveAt(i);
+        foreach (var ids in _parked.Values) ids.Remap(remap);
         foreach (var key in _pendingDeletes.Keys.ToArray())
             _pendingDeletes[key] = _pendingDeletes[key] with { DeadId = Translate(remap, _pendingDeletes[key].DeadId) };
         _gen = generation;
@@ -962,6 +992,7 @@ internal sealed class ContentFollower : IDisposable
         foreach (var add in _adds) add.FileId = -1;
         _batchById.Clear();
         _gateReady.Clear();
+        _roots.ForgetEntries();
         _map = EmptyMap(generation);
         _gen = generation;
         _walker.Reset(_index, _scope, _roots);
@@ -1058,33 +1089,78 @@ internal sealed class ContentFollower : IDisposable
     {
         var denied = new List<string>();
         if (_contentFolder.Length > 0) denied.Add(_contentFolder);
-        var snapshot = _roots.Snapshot;
-        IReadOnlyList<VolumeEntry> volumes = [];
-        try { if (_view != null) volumes = _view.Volumes; }
-        catch (Exception e) when (e is not OutOfMemoryException) { }
-        return ContentScope.Build(settings, _options.AllRootsInScope, denied, folder =>
-        {
-            if (snapshot.Resolve(folder) is { } r) return r;
-            var (key, prefix, display) = _resolveVolume(folder);
-            // A drive that is unplugged now (or a mapped letter that is disconnected) resolves only to a fallback key, while
-            // its documents were stored under the key it had when it was there: the store's volume table remembers that by
-            // the drive's display root. Without it, the folder would leave the scope and its documents be deleted.
-            if (key.StartsWith("path:", StringComparison.OrdinalIgnoreCase) && StoredKeyOf(volumes, display) is { } stored) return (stored, prefix);
-            return (key, prefix);
-        });
+        return ContentScope.Build(settings, _options.AllRootsInScope, denied, folder => PlaceOf(folder),
+            OwnVolumesOnly ? null : new FolderNames(LettersNow(), _roots.Snapshot.Names, _options.LinkTarget).Of);
     }
 
+    /// <summary>A test with volumes of its own that gives no drive letters: folders have only the name they are written with.</summary>
+    bool OwnVolumesOnly => _options is { VolumeResolver: not null, Letters: null };
+
+    /// <summary>
+    /// The drive letters there are, and those that aren't there now but showed a folder or a share before: such a letter
+    /// is often made by a script at sign-in, after the app has started, and the words read through it would be deleted
+    /// until then. The store's volume table remembers what each one showed, as it does the volume of a drive that is away.
+    /// </summary>
+    List<DriveEntry> LettersNow()
+    {
+        List<DriveEntry> letters = [.. _options.Letters?.Invoke() ?? VolumeKeys.Letters(shares: true)];
+        var before = Volumes().Where(v => v.Key.StartsWith(VolumeKeys.Letter, StringComparison.Ordinal))
+            .ToDictionary(v => v.Key[VolumeKeys.Letter.Length..], v => v.DisplayRoot);
+        foreach (var d in letters)
+        {
+            string letter = d.Root[..2], shows = d.SubstTarget ?? d.NetworkPath ?? "";
+            before.Remove(letter, out var showed);
+            if (shows != (showed ?? "")) VolumeIndex(VolumeKeys.Letter + letter, shows); // "": a drive of its own has the letter now
+        }
+        foreach (var (letter, showed) in before)
+            if (showed.Length > 0) letters.Add(new DriveEntry(letter + "\\", DriveKind.Unknown, "", "", IsReady: false, null, showed));
+        return letters;
+    }
+
+    /// <summary>The volume key a folder has now and its path below the volume: through the root that holds it, else as Windows says.</summary>
+    (string Key, string Prefix) PlaceOf(string folder)
+    {
+        if (_roots.Snapshot.Resolve(folder) is { } r) return r;
+        var (key, prefix, _) = VolumeOf(folder);
+        return (key, prefix);
+    }
+
+    /// <summary>
+    /// The volume key of a path. A drive that is unplugged now (or a mapped letter that is disconnected) resolves only to a
+    /// fallback key, while its documents were stored under the key it had when it was there: the store's volume table
+    /// remembers that by the drive's display root. Without it, the folder would leave the scope and its documents be deleted.
+    /// </summary>
+    (string Key, string RelativePrefix, string DisplayRoot) VolumeOf(string path)
+    {
+        var (key, prefix, display) = _resolveVolume(path);
+        return key.StartsWith("path:", StringComparison.OrdinalIgnoreCase) && StoredKeyOf(display) is { } stored ? (stored, prefix, display) : (key, prefix, display);
+    }
+
+    /// <summary>
+    /// The volume key of a root entry: what Windows says while its drive is there (a drive Windows can't name isn't the one
+    /// that had its letter before); a root kept while its drive is away has the key its documents are stored under.
+    /// </summary>
+    (string Key, string RelativePrefix, string DisplayRoot) VolumeOfRoot(string name)
+        => _gate.StateOf(name) is { Status: RootStatus.Ready or RootStatus.Scanning } ? _resolveVolume(name) : VolumeOf(name);
+
     /// <summary>The key a volume shown at this root ("E:\") was stored under (not a fallback key; the one seen last); null when none.</summary>
-    static string? StoredKeyOf(IReadOnlyList<VolumeEntry> volumes, string display)
+    string? StoredKeyOf(string display)
     {
         VolumeEntry? best = null;
         string root = display.TrimEnd('\\');
-        foreach (var v in volumes)
-            if (!v.Key.StartsWith("path:", StringComparison.OrdinalIgnoreCase)
+        foreach (var v in Volumes())
+            if (!v.Key.StartsWith("path:", StringComparison.OrdinalIgnoreCase) && !v.Key.StartsWith(VolumeKeys.Letter, StringComparison.Ordinal)
                 && string.Equals(v.DisplayRoot.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)
                 && (best == null || v.LastSeenUtc > best.LastSeenUtc))
                 best = v;
         return best?.Key;
+    }
+
+    /// <summary>The store's volume table as last saved; empty while there is no store.</summary>
+    IReadOnlyList<VolumeEntry> Volumes()
+    {
+        try { return _view?.Volumes ?? []; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return []; }
     }
 
     ushort VolumeIndex(string key, string display)
@@ -1094,30 +1170,35 @@ internal sealed class ContentFollower : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { return 0; }
     }
 
-    /// <summary>
-    /// Resolves root names the walker met (Win32, outside the lock); a new root can change include states, so the scope is
-    /// rebuilt. The walker is reset either way: it remembered those roots' folders as out until now.
-    /// </summary>
+    /// <summary>Resolves the root entries the walker met; false when it met none.</summary>
     bool ResolveRoots()
     {
         if (_walker.UnknownRoots.Count == 0) return false;
-        var names = _walker.UnknownRoots.ToArray();
-        _walker.UnknownRoots.Clear();
-        if (!_roots.Add(names, _resolveVolume, VolumeIndex, _scope))
+        ResolveRoots(_walker.UnknownRoots);
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves root entries (Win32, outside the lock). A new root, or another drive on a letter (then true), can change
+    /// include states, so the scope is rebuilt. The walker is reset either way: it remembered those roots' folders as out
+    /// until now.
+    /// </summary>
+    bool ResolveRoots(IEnumerable<KeyValuePair<int, string>> entries)
+    {
+        bool changed = _roots.Add(entries, VolumeOfRoot, VolumeIndex, _scope);
+        if (changed)
         {
-            _walker.Reset(_index, _scope, _roots);
-            return true;
-        }
-        var scope = BuildScope(_settings);
-        if (scope.Fingerprint != _scope.Fingerprint)
-        {
-            Volatile.Write(ref _scope, scope);
-            _roots.Rescope(scope);
+            var scope = BuildScope(_settings);
+            if (scope.Fingerprint != _scope.Fingerprint)
+            {
+                Volatile.Write(ref _scope, scope);
+                _roots.Rescope(scope);
+            }
         }
         _walker.Reset(_index, _scope, _roots);
-        // Most-opened paths become keys through the roots: worked out again now that more roots are known.
-        RefreshOpened(_clockMs());
-        return true;
+        // Most-opened paths become keys through the roots: worked out again now that they changed.
+        if (changed) RefreshOpened(_clockMs());
+        return changed;
     }
 
     // ───────────────────────────── full reconcile ─────────────────────────────
@@ -1225,7 +1306,8 @@ internal sealed class ContentFollower : IDisposable
                 {
                     if (!_index.IsAlive(id)) continue;
                     int parent = _index.Parent(id);
-                    if (parent == FileIndex.NoParent) { rootIds.Add(id); continue; }
+                    // (A root without a file is resolved too: its volume may have documents left to decide.)
+                    if (parent == FileIndex.NoParent) { rootIds.Add(id); _walker.TryResolve(id, out _); continue; }
                     if ((uint)parent < (uint)count && _index.Parent(parent) == FileIndex.NoParent) rootsWithEntries.Add(parent);
                     if (_index.IsDirectory(id)) continue;
                     // One volume's pass: other volumes' files are passed over by their folder (memoised), keys never made.
@@ -1257,7 +1339,7 @@ internal sealed class ContentFollower : IDisposable
             if (_index.Generation != gen) return ReconcileOutcome.Restart;
             foreach (int r in rootIds)
             {
-                int slot = _roots.SlotOf(_index.Name(r));
+                int slot = _roots.SlotOf(r, _index.Name(r));
                 if (slot < 0) continue;
                 var info = _roots[slot];
                 bool entries = rootsWithEntries.Contains(r);
@@ -1314,12 +1396,13 @@ internal sealed class ContentFollower : IDisposable
         var deletes = new Dictionary<ushort, List<(ulong Key, DocRef Doc)>>();
         var forced = new List<(ulong Key, DocRef Doc)>();
         var kept = new HashSet<ushort>();
+        var places = new Dictionary<ushort, (string Key, string Prefix)>();
         foreach (var doc in sink.Orphans)
         {
             if (rekeys.Taken.Contains(doc)) continue;
             var row = view.Segments[doc.Segment].Row(doc.Doc);
             if (_pendingDeletes.ContainsKey(row.Key)) continue; // its grace runs out on its own
-            switch (OrphanDecision(view, doc, row, holders))
+            switch (OrphanDecision(view, doc, row, holders, places))
             {
                 case OrphanFate.DeleteNow: forced.Add((row.Key, doc)); break;
                 case OrphanFate.MayDelete:
@@ -1343,6 +1426,7 @@ internal sealed class ContentFollower : IDisposable
             _seq = seq;
             _pathVersion = pathVersion;
             _queue = queue;
+            _parked.Clear();
             _inScope = n;
             _histogram = sink.Histogram;
             _pictureRows = sink.Pictures;
@@ -1372,23 +1456,26 @@ internal sealed class ContentFollower : IDisposable
 
     enum OrphanFate { Keep, MayDelete, DeleteNow }
 
-    OrphanFate OrphanDecision(IStoreView view, DocRef doc, in DocRow row, Dictionary<ushort, List<(RootInfo Root, bool Ready)>> holders)
+    OrphanFate OrphanDecision(IStoreView view, DocRef doc, in DocRow row, Dictionary<ushort, List<(RootInfo Root, bool Ready)>> holders,
+        Dictionary<ushort, (string Key, string Prefix)> places)
     {
         VolumeEntry? volume = null;
         foreach (var v in view.Volumes) if (v.Index == row.Volume) { volume = v; break; }
+        bool held = holders.TryGetValue(row.Volume, out var list) && list.Count > 0;
         if (_scopeChanged && volume != null)
         {
             string? path = view.Segments[doc.Segment].ReadPath(doc.Doc);
-            if (path != null && !_scope.InScope(volume.Key, path, volume.DisplayRoot, out _)) return OrphanFate.DeleteNow;
+            if (path != null && !_scope.InScope(volume.Key, path, volume.DisplayRoot, out _) && (held || !InScopeWhereItWas(volume, path, places)))
+                return OrphanFate.DeleteNow;
         }
-        if (!holders.TryGetValue(row.Volume, out var list) || list.Count == 0)
+        if (!held)
         {
             // No root holds the volume (an unplugged stick, an unmapped share): kept, until unseen for 90 days.
             if (volume != null && volume.LastSeenUtc > DateTime.MinValue && _utcNow() - volume.LastSeenUtc > TimeSpan.FromMilliseconds(PurgeAfterMs))
                 return OrphanFate.DeleteNow;
             return OrphanFate.Keep;
         }
-        if (!list.Exists(h => h.Ready)) return OrphanFate.Keep;
+        if (!list!.Exists(h => h.Ready)) return OrphanFate.Keep;
         // A whole-volume root that is complete lists everything on the volume.
         if (list.Exists(h => h.Ready && h.Root.Prefix.Length == 0)) return OrphanFate.MayDelete;
         // Otherwise the document's own root (the longest prefix holding it) decides.
@@ -1399,6 +1486,16 @@ internal sealed class ContentFollower : IDisposable
             if (h.Root.Prefix.Length == 0 || ContentSettings.IsInside(rel, h.Root.Prefix))
                 if (best == null || h.Root.Prefix.Length > best.Value.Root.Prefix.Length) best = h;
         return best is { Ready: true } ? OrphanFate.MayDelete : OrphanFate.Keep;
+    }
+
+    /// <summary>
+    /// Whether a document of a drive that isn't here is in scope by the path it had ("E:\Report.pdf"): the user chose the
+    /// folder by its letter, and another drive may have that one now.
+    /// </summary>
+    bool InScopeWhereItWas(VolumeEntry volume, string path, Dictionary<ushort, (string Key, string Prefix)> places)
+    {
+        if (!places.TryGetValue(volume.Index, out var place)) places[volume.Index] = place = PlaceOf(volume.DisplayRoot);
+        return _scope.InScope(place.Key, place.Prefix.Length == 0 ? path : place.Prefix + "\\" + path, volume.DisplayRoot, out _);
     }
 
     void SeenVolume(ushort volume)
@@ -1608,7 +1705,11 @@ internal sealed class ContentFollower : IDisposable
             }
             int id = cursor.Id(candidate);
             builder.Set(segmentIds[doc.Segment], doc.Doc, id);
-            if (reading.Contains(row.Key)) return;
+            // The batch still waits (its commit failed) with a delete of this document: the file is back, or the record is a
+            // problem's, dropped to read its file again.
+            bool reread = f._batchDeletes.Contains(doc) && IsProblem(row.Status);
+            if (!reread) f.CallOffDelete(doc, row.Key, newer: null);
+            if (reading.Contains(row.Key) && f.BeingRead(row.Key, id, size, modified, now)) return;
             // Its newer words wait in the batch: under another key (renamed back before the commit) a re-key moves them
             // here; under this key they are read again only when the file changed since.
             if (f._batchById.TryGetValue(id, out var waiting) && waiting.Row.Key != row.Key) { f._rekeys[id] = waiting.Row.Key; return; }
@@ -1623,7 +1724,8 @@ internal sealed class ContentFollower : IDisposable
                 if (crash.Size == size && crash.Modified == modified) { Crashes.Add((row.Key, crash, id)); return; }
                 f.ForgetCrash(row.Key);
             }
-            if (f._retries.Waiting(row.Key, now)) return;
+            if (f._retries.Waiting(row.Key, id, now)) return;
+            if (reread) { Add(id, slot, WorkQueue.Newest, row.Key, Math.Max(modified, recent)); return; }
             var segment = f._view!.Segments[doc.Segment];
             var reason = ReadPolicy.Decide(row, size, modified, attrs, name, f._settings, segment.CreatedUtc, _nowFileTime, fullReconcile: true);
             if (reason.Drop is { } drop) f.DropText(row, segment.ReadPath(doc.Doc), drop, size, modified, name, id);
@@ -1635,7 +1737,7 @@ internal sealed class ContentFollower : IDisposable
             if (!cursor.Info(candidate, out long size, out long modified, out long recent, out _, out _, out int slot)) return;
             ulong key = cursor.Key(candidate);
             int id = cursor.Id(candidate);
-            if (reading.Contains(key)) return;
+            if (reading.Contains(key) && f.BeingRead(key, id, size, modified, now)) return;
             // A pending re-key brings its words; words waiting in the batch under its old key are moved by one.
             if (f._rekeys.ContainsKey(id)) return;
             if (f._batchById.TryGetValue(id, out var waiting) && waiting.Row.Key != key) { f._rekeys[id] = waiting.Row.Key; return; }
@@ -1651,7 +1753,7 @@ internal sealed class ContentFollower : IDisposable
             }
             _unmatched[candidate >> 6] |= 1UL << candidate;
             UnmatchedCount++;
-            if (f._retries.Waiting(key, now)) return;
+            if (f._retries.Waiting(key, id, now)) return;
             Add(id, slot, WorkQueue.Newest, key, Math.Max(modified, recent));
         }
 
@@ -1686,7 +1788,7 @@ internal sealed class ContentFollower : IDisposable
         void Add(int id, int slot, int level, ulong key, long recency)
         {
             // A file settling is queued when it has been left alone; one whose words wait in the batch is read already.
-            if (f._settle.Contains(id) || f._batchById.ContainsKey(id)) return;
+            if (f._settle.Contains(id) || f._batchById.ContainsKey(id) || filtered && f.IsParked(id)) return;
             if (f._opened.Contains(key)) level = WorkQueue.Opened;
             var root = f._roots[slot];
             Queue.Enqueue(id, WorkQueue.Priority(level, recency), root.Network ? root.Share : null);
@@ -1706,13 +1808,13 @@ internal sealed class ContentFollower : IDisposable
     {
         // A root that has just become Ready and complete: its volume's orphans are decided now, when a reconcile kept some
         // because the root wasn't (or no root held the volume). The pass itself checks the root's entries in its own walk.
-        for (int slot = 0; slot < _roots.Count; slot++)
+        foreach (int slot in _roots.Slots)
         {
             var info = _roots[slot];
             bool ready = RootReady(info);
-            bool known = _gateReady.TryGetValue(slot, out bool was);
-            _gateReady[slot] = ready;
-            if (ready && (!known || !was) && _orphansKept.Contains(info.Volume)) _orphanPasses.Add(info.Volume);
+            bool was = _gateReady.TryGetValue(info.Name, out var last) && last == (slot, true);
+            _gateReady[info.Name] = (slot, ready);
+            if (ready && !was && _orphansKept.Contains(info.Volume)) _orphanPasses.Add(info.Volume);
         }
         bool any = false;
         foreach (var volume in _orphanPasses.ToArray())
@@ -1808,10 +1910,9 @@ internal sealed class ContentFollower : IDisposable
                 // A candidate counted in scope and not bound yet (settling, queued, being read or read and waiting for
                 // the commit) leaves the count with its file; a bound one leaves it when its delete is applied.
                 bool counted = !bound.ContainsKey(s.Id)
-                    && (_settle.Contains(s.Id) || _queue.Contains(s.Id) || _batchById.ContainsKey(s.Id) || _inFlight.Exists(j => j.FileId == s.Id));
+                    && (WaitsToBeRead(s.Id) || _batchById.ContainsKey(s.Id) || _inFlight.Exists(j => j.FileId == s.Id));
                 if (counted && s.RootAlive) _inScope = Math.Max(0, _inScope - 1);
-                _settle.Remove(s.Id);
-                _queue.Remove(s.Id);
+                StopWaiting(s.Id);
                 _rekeys.Remove(s.Id);
                 // Its words waiting in the batch go with the file (a real delete), or stay unbound with its root (an
                 // unplugged drive, a rescan's old copy) for its key to bind again.
@@ -1824,7 +1925,7 @@ internal sealed class ContentFollower : IDisposable
                 if (bound.TryGetValue(s.Id, out var b) && ordinal.TryGetValue(b.Segment, out int ord) && builder.FileId(b.Segment, b.Doc) == s.Id)
                 {
                     var row = view.Segments[ord].Row(b.Doc);
-                    if (s.RootAlive) _pendingDeletes[row.Key] = new PendingDelete(s.Id, now + DeleteGraceMs);
+                    if (s.RootAlive) DeleteLater(new DocRef(ord, b.Doc), row.Key, waiting, s.Id, now);
                     else
                     {
                         // Its root was dropped (an unplugged drive, a rescan's old copy): kept, unbound, until a root of its
@@ -1842,13 +1943,13 @@ internal sealed class ContentFollower : IDisposable
                 var row = view.Segments[bo].Row(bd.Doc);
                 if (!s.InScope)
                 {
-                    _pendingDeletes[row.Key] = new PendingDelete(s.Id, now + DeleteGraceMs);
+                    DeleteLater(new DocRef(bo, bd.Doc), row.Key, mine, s.Id, now);
                     if (mine != null) RemoveAdd(mine);
                     continue;
                 }
-                // Back in scope within the grace (a.txt → a.txt.bak → a.txt, a folder moved out and back): the delete
-                // waiting for it is called off.
-                CancelPendingDelete(row.Key, s.Id);
+                // Back in scope (a.txt → a.txt.bak → a.txt, a folder moved out and back): the delete waiting for it is
+                // called off.
+                CallOffDelete(new DocRef(bo, bd.Doc), row.Key, mine);
                 // Renamed (the stored words, or newer ones waiting in the batch, are under another key): re-keyed; the
                 // re-key finds the waiting version by id, and the stored one by its key.
                 if (row.Key != s.Key || mine != null && mine.Row.Key != s.Key) RecordRekey(s, row.Key, mine?.Row ?? row, now);
@@ -1859,10 +1960,9 @@ internal sealed class ContentFollower : IDisposable
             if (!s.InScope)
             {
                 // Words read for it and never committed leave with it, and so does its place in the count and the queue.
-                bool counted = mine != null || _settle.Contains(s.Id) || _queue.Contains(s.Id);
+                bool counted = mine != null || WaitsToBeRead(s.Id);
                 if (counted) _inScope = Math.Max(0, _inScope - 1);
-                _settle.Remove(s.Id);
-                _queue.Remove(s.Id);
+                StopWaiting(s.Id);
                 if (mine != null) RemoveAdd(mine);
                 continue;
             }
@@ -1895,7 +1995,7 @@ internal sealed class ContentFollower : IDisposable
                 var row = view.Segments[found.Segment].Row(found.Doc);
                 builder.Set(segId, found.Doc, s.Id);
                 mapChanged = true;
-                _pendingDeletes.Remove(s.Key);
+                CallOffDelete(found, s.Key, newer: null);
                 Consider(s, row, view.Segments[found.Segment], found.Doc, now);
             }
             else NewFile(s, now);
@@ -1968,18 +2068,44 @@ internal sealed class ContentFollower : IDisposable
 
     void NewFile(in Snap s, long now)
     {
-        if (!_batchKeys.ContainsKey(s.Key) && !_settle.Contains(s.Id) && !_queue.Contains(s.Id))
+        int id = s.Id;
+        if (!_batchKeys.ContainsKey(s.Key) && !WaitsToBeRead(id))
         {
-            _settle.Touch(s.Id, now, SettleKind.New);
-            _inScope++;
+            _settle.Touch(id, now, SettleKind.New);
+            if (!_inFlight.Exists(j => j.FileId == id)) _inScope++; // (counted already when it is being read)
         }
-        else if (_settle.Contains(s.Id)) _settle.Touch(s.Id, now, SettleKind.New);
+        else if (_settle.Contains(id)) _settle.Touch(id, now, SettleKind.New);
     }
 
-    /// <summary>A delete waiting for its grace is called off: the file it was for is back (in scope, same name).</summary>
-    void CancelPendingDelete(ulong key, int id)
+    /// <summary>Whether a file waits for its turn: settling, queued, or parked until its drive is back.</summary>
+    bool WaitsToBeRead(int id) => _settle.Contains(id) || _queue.Contains(id) || IsParked(id);
+
+    void StopWaiting(int id)
     {
-        if (_pendingDeletes.TryGetValue(key, out var pd) && pd.DeadId == id) _pendingDeletes.Remove(key);
+        _settle.Remove(id);
+        _queue.Remove(id);
+        foreach (var ids in _parked.Values) ids.Remove(id);
+    }
+
+    /// <summary>A document whose file is gone or left the scope is deleted in 10 s, unless the file is back by then.</summary>
+    void DeleteLater(DocRef doc, ulong key, PendingAdd? newer, int fileId, long now)
+    {
+        // One whose 10 s are over waits for the commit already, and its file has left the count. (Stored words that newer
+        // ones in the batch replace wait there too, but their file is counted still.)
+        if (newer == null && _batchDeletes.Contains(doc)) return;
+        _pendingDeletes[key] = new PendingDelete(fileId, now + DeleteGraceMs);
+    }
+
+    /// <summary>
+    /// The delete of a document whose file is back is called off, while its grace runs or once it waits in the batch for the
+    /// commit (up to 5 minutes away in a long pass: a file restored from the Recycle Bin meanwhile would lose its words).
+    /// Not when the batch holds <paramref name="newer"/> words of the file: the stored ones go either way.
+    /// </summary>
+    void CallOffDelete(DocRef doc, ulong key, PendingAdd? newer)
+    {
+        bool waiting = _pendingDeletes.Remove(key);
+        if (newer != null || !_batchDeletes.Remove(doc)) return;
+        if (!waiting) _inScope++; // it left the count when its grace ran out
     }
 
     /// <summary>
@@ -1999,11 +2125,11 @@ internal sealed class ContentFollower : IDisposable
     void ConsiderWaiting(in Snap s, PendingAdd waiting, long now)
     {
         ulong key = s.Key;
-        if (_crashed.ContainsKey(key) || _inFlight.Exists(j => j.Key == key)) return;
+        if (_crashed.ContainsKey(key)) return;
         long fresh = _utcNow().ToFileTimeUtc();
         var reason = ReadPolicy.Decide(waiting.Row, s.Size, s.Modified, s.Attributes, s.Name, _settings, fresh, fresh, fullReconcile: false);
         if (reason.Drop is { } drop) { DropText(waiting.Row, waiting.Path, drop, s.Size, s.Modified, s.Name, s.Id); return; }
-        if (!reason.Read) return;
+        if (!reason.Read || BeingRead(key, s.Id, s.Size, s.Modified, now)) return;
         _settle.Touch(s.Id, now, SettleKind.Changed | (reason.StatFirst ? SettleKind.StatFirst : 0), _limiter.NotBefore(key));
     }
 
@@ -2061,9 +2187,10 @@ internal sealed class ContentFollower : IDisposable
                 NoteHold(sw, "rescan");
             }
         }
-        int slot = liveRoot >= 0 ? _roots.SlotOf(rootName) : -1;
-        if (slot < 0) return false; // nothing alive, or a root met for the first time: the full reconcile resolves it
-        ushort volume = _roots[slot].Volume;
+        if (rootName.Length == 0) return false; // nothing alive
+        // The new copy has a new root entry. A root met for the first time, or another drive on the letter: the full reconcile.
+        if (_roots.SlotOf(liveRoot, rootName) < 0 && ResolveRoots([new(liveRoot, rootName)])) return false;
+        ushort volume = _roots[_roots.SlotOf(liveRoot, rootName)].Volume;
         dead.Sort();
         var bound = BoundTo(dead);
         var view = _view!;
@@ -2072,8 +2199,7 @@ internal sealed class ContentFollower : IDisposable
         bool mapChanged = false;
         foreach (int id in dead)
         {
-            _settle.Remove(id);
-            _queue.Remove(id);
+            StopWaiting(id);
             _rekeys.Remove(id);
             bool rootAlive = deadRootAlive.Contains(id);
             if (_batchById.Remove(id, out var waiting))
@@ -2083,7 +2209,7 @@ internal sealed class ContentFollower : IDisposable
             }
             if (!bound.TryGetValue(id, out var b) || !ordinal.TryGetValue(b.Segment, out int ord) || builder.FileId(b.Segment, b.Doc) != id) continue;
             var row = view.Segments[ord].Row(b.Doc);
-            if (rootAlive) _pendingDeletes[row.Key] = new PendingDelete(id, now + DeleteGraceMs);
+            if (rootAlive) DeleteLater(new DocRef(ord, b.Doc), row.Key, waiting, id, now);
             else
             {
                 builder.Set(b.Segment, b.Doc, -1);
@@ -2124,11 +2250,23 @@ internal sealed class ContentFollower : IDisposable
     void Consider(in Snap s, in DocRow row, IContentSegment segment, int doc, long now)
     {
         ulong key = s.Key;
-        if (_crashed.ContainsKey(key) || _inFlight.Exists(j => j.Key == key)) return;
+        if (_crashed.ContainsKey(key)) return;
         var reason = ReadPolicy.Decide(row, s.Size, s.Modified, s.Attributes, s.Name, _settings, segment.CreatedUtc, _utcNow().ToFileTimeUtc(), fullReconcile: false);
         if (reason.Drop is { } drop) { DropText(row, segment.ReadPath(doc), drop, s.Size, s.Modified, s.Name, s.Id); return; }
-        if (!reason.Read) return;
+        if (!reason.Read || BeingRead(key, s.Id, s.Size, s.Modified, now)) return;
         _settle.Touch(s.Id, now, SettleKind.Changed | (reason.StatFirst ? SettleKind.StatFirst : 0), _limiter.NotBefore(s.Key));
+    }
+
+    /// <summary>
+    /// Whether a read of this file is under way. It brings the file as it was when the read began: one saved again since
+    /// (another size or date, or a new file under the name) is read again once it settles.
+    /// </summary>
+    bool BeingRead(ulong key, int id, long size, long modified, long now)
+    {
+        if (_inFlight.Find(j => j.Key == key) is not { } job) return false;
+        if (job.Generation == _gen && (job.FileId != id || job.Request.ExpectedSize != size || job.Request.ExpectedModifiedUtc != modified))
+            _settle.Touch(id, now, SettleKind.Changed, _limiter.NotBefore(key));
+        return true;
     }
 
     /// <summary>
@@ -2301,13 +2439,15 @@ internal sealed class ContentFollower : IDisposable
                 var row = view.Segments[ord].Row(b.Doc);
                 if (!inScope)
                 {
-                    _pendingDeletes[row.Key] = new PendingDelete(id, now + DeleteGraceMs);
+                    DeleteLater(new DocRef(ord, b.Doc), row.Key, mine, id, now);
                     if (mine != null) RemoveAdd(mine);
                     continue;
                 }
-                // Back in scope within the grace (moved out of My folders and back): its delete is called off.
-                CancelPendingDelete(row.Key, id);
+                // Back in scope (moved out of My folders and back): its delete is called off.
+                CallOffDelete(new DocRef(ord, b.Doc), row.Key, mine);
                 if (row.Key != key || mine != null && mine.Row.Key != key) RecordRekey(id, key, size, modified, row.Key, mine?.Row ?? row, now);
+                // Saved while it was elsewhere: nothing looked at it there.
+                else if (mine == null && (row.Size != size || row.Modified != modified || modified == 0)) _settle.Touch(id, now, SettleKind.Changed | SettleKind.StatFirst);
                 continue;
             }
             if (!inScope)
@@ -2320,7 +2460,7 @@ internal sealed class ContentFollower : IDisposable
                 if (mine.Row.Key != key) RecordRekey(id, key, size, modified, mine.Row.Key, mine.Row, now);
                 continue;
             }
-            if (_batchKeys.ContainsKey(key) || _queue.Contains(id) || _settle.Contains(id)) continue;
+            if (_batchKeys.ContainsKey(key) || WaitsToBeRead(id)) continue;
             if (view.Find(key) is { } found)
             {
                 uint segId = view.Segments[found.Segment].Id;
@@ -2334,7 +2474,7 @@ internal sealed class ContentFollower : IDisposable
                 }
                 builder.Set(segId, found.Doc, id);
                 mapChanged = true;
-                _pendingDeletes.Remove(key);
+                CallOffDelete(found, key, newer: null);
                 var row = view.Segments[found.Segment].Row(found.Doc);
                 if (row.Size != size || row.Modified != modified || modified == 0) _settle.Touch(id, now, SettleKind.Changed | SettleKind.StatFirst);
             }
@@ -2398,7 +2538,7 @@ internal sealed class ContentFollower : IDisposable
         foreach (var s in snaps)
         {
             if (!s.Alive || s.IsDirectory || !s.InScope) continue;
-            if (_retries.Waiting(s.Key, now) || _crashed.ContainsKey(s.Key)) continue;
+            if (_retries.Waiting(s.Key, s.Id, now) || _crashed.ContainsKey(s.Key)) continue;
             // Words waiting in the batch with the file's stamp are current; a copy a re-key made (or a read) of an older
             // version is read again, stat first.
             if (_batchKeys.TryGetValue(s.Key, out var waiting) && SameStamp(waiting.Row, s.Size, s.Modified)) continue;
@@ -2454,11 +2594,13 @@ internal sealed class ContentFollower : IDisposable
         foreach (var (_, fileId) in _retries.TakeDue(now))
             if (fileId >= 0) _settle.Touch(fileId, now - SettleTable.SettleMs, SettleKind.Changed);
         if (_parked.Count == 0 || _reader == null) return;
-        foreach (var share in _parked.Keys.ToArray())
+        foreach (int slot in _parked.Keys.ToArray())
         {
-            if (_reader.IsBackedOff(share, now) || !ShareOnline(share)) continue;
-            foreach (int id in _parked[share]) _settle.Touch(id, now - SettleTable.SettleMs, SettleKind.Changed);
-            _parked.Remove(share);
+            // (Those of a root that goes by another name now are looked up again at once: they belong to that one.)
+            if (_roots.HasEntry(slot) && (_reader.IsBackedOff(_roots[slot].Share, now) || !RootOnline(slot))) continue;
+            // A portion each time: every one is looked up again before it is queued.
+            foreach (int id in _parked[slot].Take(SmallSlice)) _settle.Touch(id, now - SettleTable.SettleMs, SettleKind.Changed);
+            if (_parked[slot].Count == 0) _parked.Remove(slot);
         }
     }
 
@@ -2778,7 +2920,7 @@ internal sealed class ContentFollower : IDisposable
         if (src is not { } source)
         {
             // Nothing stored or waiting for it: it is read.
-            if (!_settle.Contains(t.Id) && !_queue.Contains(t.Id)) _settle.Touch(t.Id, now, SettleKind.New);
+            if (!WaitsToBeRead(t.Id)) _settle.Touch(t.Id, now, SettleKind.New);
             return;
         }
         if (srcRow.Key == t.Key) { CheckStamp(t, srcRow, now); return; } // its old name came back
@@ -2892,13 +3034,63 @@ internal sealed class ContentFollower : IDisposable
         return any;
     }
 
-    /// <summary>A share is readable when no root holding it is Offline (reads are gated per root, never on the global state).</summary>
+    /// <summary>Whether files below a root can be opened now: not while its drive or share is away, nor while Windows ejects it.</summary>
+    bool RootOnline(int slot) => _gate.StateOf(_roots[slot].Name) is not { Status: RootStatus.Offline };
+
+    /// <summary>A share is readable when a root holding it is (reads are gated per root, never on the global state).</summary>
     bool ShareOnline(string share)
     {
-        foreach (var r in _roots.All)
-            if (string.Equals(r.Share, share, StringComparison.OrdinalIgnoreCase) && _gate.StateOf(r.Name) is { Status: RootStatus.Offline })
-                return false;
-        return true;
+        foreach (int slot in _roots.Slots)
+            if (string.Equals(_roots[slot].Share, share, StringComparison.OrdinalIgnoreCase) && RootOnline(slot)) return true;
+        return false;
+    }
+
+    /// <summary>Whether a share's files can be read now, or as soon as their lane is free and its speed limit allows.</summary>
+    bool ShareReadable(string share, long now) => !_reader!.IsStopped(share) && !_reader.IsBackedOff(share, now) && ShareOnline(share);
+
+    /// <summary>
+    /// Queued files whose turn will come. The others (their share is away or was left alone after files there hung, or their
+    /// lane stopped) may wait for days: nothing holds a commit back for them, and reading isn't going on because of them.
+    /// </summary>
+    int Readable(long now)
+    {
+        if (_reader == null) return _queue.Count;
+        return (_reader.LocalStopped == null ? _queue.LocalCount : 0)
+            + (_reader.NetworkStopped == null ? _queue.NetworkCountOn(s => ShareReadable(s, now)) : 0);
+    }
+
+    /// <summary>Why files wait although nothing pauses reading; null when none do.</summary>
+    string? HeldReason(long now)
+    {
+        if (_reader == null) return null;
+        if (_reader.NetworkStopped is { } stopped && _queue.NetworkCount > 0) return stopped;
+        var away = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hung = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (slot, ids) in _parked)
+            if (ids.Count > 0) away.Add(Shown(_roots[slot].Name));
+        foreach (var share in _queue.Shares)
+            if (!ShareReadable(share, now)) (_reader.IsStopped(share) ? hung : away).Add(ShownShare(share));
+        return HeldReason(away, hung);
+    }
+
+    /// <summary>The names come in brackets: the status bar has no room for them and says what stands before (ContentPresentation).</summary>
+    internal static string? HeldReason(IReadOnlyCollection<string> away, IReadOnlyCollection<string> hung)
+    {
+        static string List(IReadOnlyCollection<string> names) => string.Join(", ", names.Take(3)) + (names.Count > 3 ? "…" : "");
+        if (away.Count > 0) return $"{(away.Count == 1 ? "a drive" : away.Count + " drives")} can't be reached ({List(away)})";
+        return hung.Count > 0
+            ? $"files on {(hung.Count == 1 ? "a network drive" : hung.Count + " network drives")} hung ({List(hung)}); nothing more is read there until the app starts again" : null;
+    }
+
+    /// <summary>A root's name as Settings shows it ("E:\", "\\server\share").</summary>
+    static string Shown(string rootName) => rootName.EndsWith(':') ? rootName + "\\" : rootName;
+
+    /// <summary>A share by the first root that holds it, else by its key.</summary>
+    string ShownShare(string share)
+    {
+        foreach (int slot in _roots.Slots)
+            if (string.Equals(_roots[slot].Share, share, StringComparison.OrdinalIgnoreCase) && _roots.HasEntry(slot)) return Shown(_roots[slot].Name);
+        return share[(share.IndexOf(':') + 1)..];
     }
 
     /// <summary>Prepares and starts one queued file; false when dispatching must stop for now (the generation moved, the lane is busy).</summary>
@@ -2910,8 +3102,16 @@ internal sealed class ContentFollower : IDisposable
         if (!_reader!.Start(job)) { _queue.Enqueue(id, priority, share); return false; }
         _inFlight.Add(job);
         if (_inline) ProcessResults(now);
+        // Windows may have asked for the drive back between the look at its root and the start.
+        else if (!RootOnline(job.Slot)) _reader.LetGo(job.RootName, waitMs: 0);
         return true;
     }
+
+    /// <summary>
+    /// A root's drive is being ejected (any thread): the file being read there is closed, within 2 seconds, or Windows would
+    /// say the drive is in use. The gate says the root is away by now, so no other file is opened there.
+    /// </summary>
+    public void LetGo(string rootName) => Volatile.Read(ref _reader)?.LetGo(rootName, waitMs: 2000);
 
     /// <summary>A queued id made into a job under the read lock: alive, in scope, its key, paths and stamp now.</summary>
     (ReadJob? Job, bool Requeue) PrepareJob(int id, long priority, long now)
@@ -2941,9 +3141,9 @@ internal sealed class ContentFollower : IDisposable
         }
         var root = _roots[folder.Slot];
         if (_reader!.IsStopped(root.Share)) return (null, false);
-        if (_gate.StateOf(root.Name) is { Status: RootStatus.Offline } || _reader.IsBackedOff(root.Share, now))
+        if (!RootOnline(folder.Slot) || _reader.IsBackedOff(root.Share, now))
         {
-            Park(root.Share, id);
+            Park(folder.Slot, id);
             return (null, false);
         }
         if (_crashed.TryGetValue(key, out var crash))
@@ -2951,7 +3151,7 @@ internal sealed class ContentFollower : IDisposable
             if (crash.Size == size && crash.Modified == modified) { RecordCrash(key, crash, id); return (null, false); }
             ForgetCrash(key);
         }
-        if (_retries.Waiting(key, now) || _inFlight.Exists(j => j.Key == key)) return (null, false);
+        if (_retries.Waiting(key, id, now) || BeingRead(key, id, size, modified, now)) return (null, false);
         // Words waiting in the batch for this key are the newest version: read again only when the stamp moved since
         // (stat first, as for a stored one); the result replaces them in place.
         _batchKeys.TryGetValue(key, out var waiting);
@@ -2975,6 +3175,7 @@ internal sealed class ContentFollower : IDisposable
             RelativePath = rel,
             RootName = root.Name,
             RootPath = root.Name,
+            Slot = folder.Slot,
             Share = root.Share,
             Network = root.Network,
             Request = request,
@@ -2991,10 +3192,17 @@ internal sealed class ContentFollower : IDisposable
         }, false);
     }
 
-    void Park(string share, int id)
+    void Park(int slot, int id)
     {
-        if (!_parked.TryGetValue(share, out var list)) _parked[share] = list = [];
-        if (list.Count < 1_000_000) list.Add(id);
+        if (!_parked.TryGetValue(slot, out var ids)) _parked[slot] = ids = new IdSet();
+        ids.Add(id);
+    }
+
+    bool IsParked(int id)
+    {
+        foreach (var ids in _parked.Values)
+            if (ids.Contains(id)) return true;
+        return false;
     }
 
     bool ProcessResults(long now)
@@ -3005,6 +3213,9 @@ internal sealed class ContentFollower : IDisposable
         {
             _inFlight.Remove(o.Job);
             var job = o.Job;
+            // A Clear came while it was read. A reconcile since then passed the file over, as being read: another one looks at
+            // it with what the read brought.
+            if (job.Generation != _gen) _reconcilePending = true;
             // What the source didn't wait for through the request's throttle hook (it charged that as it read).
             if (job.Network && o.Read.Doc is { } charged) _reader.Charge(job.Share, charged.BytesRead - Interlocked.Read(ref job.ThrottledBytes), now);
             switch (o.Kind)
@@ -3022,7 +3233,7 @@ internal sealed class ContentFollower : IDisposable
                     break;
                 case ReadResultKind.Offline:
                     _reader.BackOff(job.Share, now);
-                    if (job.Generation == _gen) Park(job.Share, job.FileId);
+                    if (job.Generation == _gen && job.FileId >= 0) Park(job.Slot, job.FileId);
                     break;
                 case ReadResultKind.TimedOut:
                 case ReadResultKind.Read:
@@ -3033,7 +3244,7 @@ internal sealed class ContentFollower : IDisposable
         if (verify.Count == 0) return true;
         // Results are checked against the id, generation and key before they are added; a mismatch is dropped and the
         // follower looks at the file again. A generation that moved since the drain waits for the next one.
-        var keysNow = new Dictionary<ReadJob, ulong?>();
+        var filesNow = new Dictionary<ReadJob, (ulong? Key, FileAttributes Attributes)>();
         var sw = Stopwatch.StartNew();
         LockRead();
         try
@@ -3044,7 +3255,8 @@ internal sealed class ContentFollower : IDisposable
                 return true;
             }
             foreach (var o in verify)
-                keysNow[o.Job] = o.Job.Generation == _gen && _walker.TryKeyOf(o.Job.FileId, out ulong key, out _, out _) ? key : null;
+                filesNow[o.Job] = o.Job.Generation == _gen && _walker.TryKeyOf(o.Job.FileId, out ulong key, out _, out _)
+                    ? (key, _index.Attributes(o.Job.FileId)) : (null, 0);
         }
         finally
         {
@@ -3059,21 +3271,23 @@ internal sealed class ContentFollower : IDisposable
                 : o.Read;
             Reads++;
             NoteRead(now);
-            // Only a read caused by a change counts towards "at most once every 10 minutes" (the first read doesn't).
-            if (job.HadRow && (job.StoredSize != job.Request.ExpectedSize || job.StoredModified != job.Request.ExpectedModifiedUtc))
-                _limiter.Read(job.Key, now);
-            if (job.Generation != _gen)
+            var file = filesNow[job];
+            bool sameGeneration = job.Generation == _gen;
+            if (sameGeneration && file.Key != job.Key)
             {
-                // A Clear came while it was read: keep the words unbound; the reconcile binds them by key.
-                Record(job, read, fileId: -1);
-                continue;
-            }
-            if (keysNow[job] != job.Key)
-            {
+                // Renamed, or replaced by a save, while it was read: what was read isn't kept.
+                _limiter.Dropped(job.Key, now);
                 _settle.Touch(job.FileId, now, SettleKind.Changed);
                 continue;
             }
-            Record(job, read, job.FileId);
+            // Marked "don't index contents" (or encrypted) while it was read: its words aren't kept either.
+            if (read.Doc.Status is DocStatus.Ok or DocStatus.Truncated or DocStatus.NoText && ReadPolicy.LeftOut(file.Attributes, _settings) is { } left)
+                read = read with { Doc = ExtractedDoc.Failed(job.Request.Kind, left, read.Doc.ExtractorVersion) };
+            // Only a read caused by a change counts towards "at most once every 10 minutes" (the first read doesn't).
+            if (job.HadRow && (job.StoredSize != job.Request.ExpectedSize || job.StoredModified != job.Request.ExpectedModifiedUtc))
+                _limiter.Read(job.Key, now);
+            // After a Clear the words are kept unbound; the reconcile binds them by key.
+            Record(job, read, sameGeneration ? job.FileId : -1);
         }
         return true;
     }
@@ -3082,7 +3296,6 @@ internal sealed class ContentFollower : IDisposable
     {
         if (_readingSince == long.MinValue) _readingSince = now;
         _readTimes.Enqueue(now);
-        while (_readTimes.Count > 0 && _readTimes.Peek() < now - 600_000) _readTimes.Dequeue();
     }
 
     /// <summary>Adds what was read to the batch; nothing when the same left-out record would be written again.</summary>
@@ -3228,9 +3441,8 @@ internal sealed class ContentFollower : IDisposable
     void Delete(DocRef doc, ulong key)
     {
         if (_store == null || _store.IsReadOnly) return;
-        if (_batchDeleteSet.Contains(doc)) return;
+        if (_batchDeletes.Contains(doc)) return;
         NoteBatchStart();
-        _batchDeleteSet.Add(doc);
         _batchDeletes.Add(doc);
         _pendingDeletes.Remove(key);
     }
@@ -3241,7 +3453,6 @@ internal sealed class ContentFollower : IDisposable
         _batchKeys.Clear();
         _batchById.Clear();
         _batchDeletes.Clear();
-        _batchDeleteSet.Clear();
         _batchRaw = 0;
         _commitSoon = false;
     }
@@ -3253,8 +3464,7 @@ internal sealed class ContentFollower : IDisposable
     /// </summary>
     void MaybeCommit(long now)
     {
-        // Files that can't be read now (reading is paused) don't hold a commit back.
-        int waiting = _inFlight.Count + _rekeys.Count + (ReadPause(now) == null ? _queue.Count + _settle.Count : 0);
+        int waiting = CommitWaitsFor(now, ReadPause(now));
         if (waiting > 0) _queueEmptySince = long.MinValue;
         else if (_queueEmptySince == long.MinValue) _queueEmptySince = now;
         if (!HasBatch) { _commitSoon = false; return; }
@@ -3426,7 +3636,7 @@ internal sealed class ContentFollower : IDisposable
             if (now >= _damageRetryAt) DropDamaged(now);
             return;
         }
-        if (_scrubbed || _queue.Count > 0 || _inFlight.Count > 0 || now - _lastScrub < ScrubEveryMs) return;
+        if (_scrubbed || Readable(now) > 0 || _inFlight.Count > 0 || now - _lastScrub < ScrubEveryMs) return;
         if (!_options.IgnorePower && PowerRules.UserActive(_powerState)) return;
         _lastScrub = now;
         try { _scrubbed = _store.Scrub(_cts.Token); }
@@ -3513,8 +3723,11 @@ internal sealed class ContentFollower : IDisposable
         long now = _clockMs();
         // Files still settling (changed less than 5 s ago) are watched, not read yet: alone they don't make the index
         // "reading" (a PC whose files keep changing, the demo's trickle, would otherwise never show it up to date).
-        int working = _queue.Count + _inFlight.Count + _parked.Values.Sum(p => p.Count);
-        int waiting = working + _settle.Count;
+        int readable = Readable(now);
+        int working = readable + _inFlight.Count;
+        // Files whose drive or share is away, or whose reading stopped, wait too, but nothing works on them.
+        int held = _queue.Count - readable + _parked.Values.Sum(p => p.Count);
+        int waiting = working + held + _settle.Count;
         int total = Math.Max(_inScope, waiting);
         int done = Math.Max(0, total - waiting);
         var h = Volatile.Read(ref _histogram);
@@ -3532,21 +3745,23 @@ internal sealed class ContentFollower : IDisposable
         else if (_reader?.LocalStopped is { } local && (_queue.LocalCount > 0 || _queue.NetworkCount == 0)) { phase = ContentPhase.Stopped; reason = local; }
         else if (_reader?.NetworkStopped is { } network && _queue.LocalCount == 0 && _queue.NetworkCount > 0) { phase = ContentPhase.Stopped; reason = network; }
         else if (CatchingUp) phase = ContentPhase.Preparing;
-        else if (working > 0 && pause != null) { phase = ContentPhase.Paused; reason = pause; }
+        else if (working + held > 0 && pause != null) { phase = ContentPhase.Paused; reason = pause; }
         // A pass whose last documents are read but not committed yet (MaybeCommit's 2 s after the queue empties): they
         // aren't searchable, so it is still reading. Files settling hold that commit back (up to 5 min in a busy folder),
         // and then the index stays up to date, as for the settling files themselves.
-        else if (working > 0 || CommitsSoon(pause)) phase = ContentPhase.Reading;
+        else if (working > 0 || CommitsSoon(now, pause)) { phase = ContentPhase.Reading; reason = held > 0 ? HeldReason(now) : null; }
+        else if (held > 0 && HeldReason(now) is { } why) { phase = ContentPhase.Paused; reason = why; }
         else phase = ContentPhase.UpToDate;
         if (phase == ContentPhase.UpToDate) done = total;
         if (phase is not (ContentPhase.Reading or ContentPhase.Paused)) _readingSince = long.MinValue;
         TimeSpan? remaining = null;
         // A 10-minute moving average, shown only once 2 minutes of reading are behind it.
+        while (_readTimes.Count > 0 && _readTimes.Peek() < now - 600_000) _readTimes.Dequeue();
         if (phase == ContentPhase.Reading && _readingSince != long.MinValue && now - _readingSince >= 120_000 && _readTimes.Count > 1)
         {
             double window = Math.Max(1, now - _readTimes.Peek());
             double perMs = _readTimes.Count / window;
-            if (perMs > 0) remaining = TimeSpan.FromMilliseconds(waiting / perMs);
+            if (perMs > 0) remaining = TimeSpan.FromMilliseconds((waiting - held) / perMs);
         }
         if (phase == ContentPhase.UpToDate && _lastPhase != ContentPhase.UpToDate && Reads - _readsAtUpToDate >= 2000 && !_inline)
         {
@@ -3567,15 +3782,21 @@ internal sealed class ContentFollower : IDisposable
         if (old != status) _host.StatusMaybeChanged();
     }
 
+    /// <summary>
+    /// Work whose words a commit waits for (up to 5 minutes). Files that can't be read now don't hold it back: while reading is
+    /// paused, on a share that is away, or read minutes ago and waiting for their next turn (RepeatLimiter).
+    /// </summary>
+    int CommitWaitsFor(long now, string? pause)
+        => _inFlight.Count + _rekeys.Count + (pause == null ? Readable(now) + _settle.CountSoon(now) : 0);
+
     /// <summary>Documents read wait for a commit that nothing holds back any more (MaybeCommit's idle rule): at most 2 s away.</summary>
-    bool CommitsSoon(string? pause)
-        => _adds.Count > 0 && _inFlight.Count + _rekeys.Count + (pause == null ? _queue.Count + _settle.Count : 0) == 0;
+    bool CommitsSoon(long now, string? pause) => _adds.Count > 0 && CommitWaitsFor(now, pause) == 0;
 
     ContentPhase _lastPhase = ContentPhase.Preparing;
     int _readsAtUpToDate;
 
     /// <summary>A first pass (or a rebuild) with many files still to read.</summary>
-    bool LongPass => _queue.Count + _settle.Count > 1000;
+    bool LongPass => Readable(_clockMs()) + _settle.Count > 1000;
 
     internal static bool IsProblem(DocStatus s) => s is DocStatus.PasswordProtected or DocStatus.TooBig or DocStatus.Damaged or DocStatus.Unsupported
         or DocStatus.AccessDenied or DocStatus.TimedOut or DocStatus.Crashed;
@@ -3642,6 +3863,11 @@ internal static class ReadPolicy
     const FileAttributes NotContentIndexed = (FileAttributes)0x2000, Encrypted = (FileAttributes)0x4000;
     const long DayTicks = 24L * 3600 * 10_000_000;
 
+    /// <summary>Why a file's words may not be kept: Windows marks it "don't index contents", or encrypts it while encrypted files aren't read.</summary>
+    public static DocStatus? LeftOut(FileAttributes attributes, ContentSettings settings)
+        => (attributes & NotContentIndexed) != 0 ? DocStatus.OptedOut
+            : (attributes & Encrypted) != 0 && !settings.ReadEncrypted ? DocStatus.EfsEncrypted : null;
+
     /// <summary>Decides for one stored row and its file's stamp, attributes and name in the name index.</summary>
     public static Reason Decide(in DocRow row, long size, long modified, FileAttributes attributes, string name, ContentSettings settings,
         long segmentCreatedUtc, long nowFileTimeUtc, bool fullReconcile)
@@ -3649,11 +3875,8 @@ internal static class ReadPolicy
         // Privacy: a file Windows marks "don't index contents" (or encrypts, while encrypted files aren't read) after it was
         // read loses its words at once, whatever pauses reading (setting either attribute changes neither size nor date,
         // and the file would not be opened for it anyway).
-        if (row.Status is DocStatus.Ok or DocStatus.Truncated or DocStatus.NoText)
-        {
-            if ((attributes & NotContentIndexed) != 0) return new Reason(false, 0, false, DocStatus.OptedOut);
-            if ((attributes & Encrypted) != 0 && !settings.ReadEncrypted) return new Reason(false, 0, false, DocStatus.EfsEncrypted);
-        }
+        if (row.Status is DocStatus.Ok or DocStatus.Truncated or DocStatus.NoText && LeftOut(attributes, settings) is { } drop)
+            return new Reason(false, 0, false, drop);
         if (modified == 0) return new Reason(true, WorkQueue.Newest, StatFirst: true);
         if (size != row.Size || modified != row.Modified) return new Reason(true, WorkQueue.Newest, StatFirst: true);
         // Encrypted files' words are kept only while Settings allows it (privacy): still encrypted, they were dropped above;
@@ -3677,8 +3900,9 @@ internal static class ReadPolicy
             case DocStatus.Crashed:
                 return Reason.None;
         }
-        var reader = ReaderFor(ContentTypes.ExtensionOf(name), row.Kind);
-        if (reader != null && reader.Version != row.ExtractorVersion && ExtractorChanges.ShouldReread(reader, row.ExtractorVersion, row.Status))
+        var extension = ContentTypes.ExtensionOf(name);
+        var reader = ReaderFor(extension, row.Kind);
+        if (reader != null && reader.Version != row.ExtractorVersion && ExtractorChanges.ShouldReread(reader, row.ExtractorVersion, row.Status, extension))
             return new Reason(true, WorkQueue.Upgrade, false);
         return Reason.None;
     }

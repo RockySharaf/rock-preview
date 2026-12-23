@@ -69,7 +69,7 @@ internal sealed partial class MainForm
         public bool Holds(string path, FolderTab current) => Paths.IsEverything ? Tab == current : Paths.Touches(path);
     }
 
-    void DeleteSelected(bool permanent) => DeletePaths(SelectedPaths(100_000), permanent);
+    void DeleteSelected(bool permanent) => DeletePaths(SelectedPathsFor("Delete", SelectionLimits.Files), permanent);
 
     /// <summary>
     /// Deletes results (or a navigation pane folder) on a thread of its own (BackgroundDelete), so the window goes on

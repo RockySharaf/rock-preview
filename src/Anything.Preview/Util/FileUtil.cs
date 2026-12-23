@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Anything.Preview.Util;
 
@@ -57,6 +58,15 @@ internal static class FileUtil
         return ReadUpTo(fs, (int)fs.Length);
     }
 
+    /// <summary>Reads the whole file and keeps nothing: a cloud file is on this PC afterwards.</summary>
+    public static void ReadThrough(string path, CancellationToken ct)
+    {
+        using var fs = OpenShared(path, 0, sequential: true);
+        var buf = new byte[1 << 20];
+        do ct.ThrowIfCancellationRequested();
+        while (fs.Read(buf, 0, buf.Length) > 0);
+    }
+
     public static string FormatSize(long bytes)
     {
         if (bytes < 1024) return bytes.ToString(CultureInfo.InvariantCulture) + " bytes";
@@ -77,6 +87,9 @@ internal static class FileUtil
         do { v /= 1024; u++; } while (v >= 1024 && u < units.Length - 1);
         return v.ToString(v < 10 ? "0.#" : "0", CultureInfo.InvariantCulture) + " " + units[u];
     }
+
+    /// <summary>A name or title as one line shows it: a file can hold one of megabytes, and Windows measures all of it to draw the start.</summary>
+    public static string Shorten(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 
     public static string FormatDuration(TimeSpan t) =>
         t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";

@@ -20,9 +20,11 @@ internal sealed class ChildKeyComparer : IEqualityComparer<ChildKey>
 /// A root that can't be reached (a network share offline, a drive unplugged) keeps its indexed entries and is
 /// marked <see cref="RootStatus.Offline"/> until a later scan succeeds. Changes show while a scan runs too: a rescan
 /// applies them to the copy being replaced and makes them right again on the new copy once it is swapped in, and a
-/// first scan applies them as soon as the folders they are in have been read (<see cref="ScanSession"/>).
+/// first scan applies them as soon as the folders they are in have been read (<see cref="ScanSession"/>). On a drive with
+/// a change journal only the first scan reads everything: after that Windows tells which folders changed, and only those
+/// are read again (<see cref="FollowJournal"/>).
 /// </summary>
-internal sealed class FolderIndexer : RootIndexer
+internal sealed partial class FolderIndexer : RootIndexer
 {
     enum EventKind : byte { Created, Deleted, Changed, Renamed }
     readonly record struct FsEvent(EventKind Kind, string Path, string? OldPath);
@@ -88,6 +90,14 @@ internal sealed class FolderIndexer : RootIndexer
     Replay? _replay;
     /// <summary>A network root's changes of the last 15 seconds, for the next rescan's session (under Sync).</summary>
     readonly Queue<(long At, FsEvent Event)> _recent = new();
+    /// <summary>
+    /// Changes that couldn't be read, as their file or folder wasn't at its path any more by then, and when that was: a
+    /// folder above renamed meanwhile (a package unpacked into pkg.tmp, then renamed) has its own change coming, which
+    /// reads them under the new name (under Sync).
+    /// </summary>
+    readonly Dictionary<string, long> _missed = new(StringComparer.OrdinalIgnoreCase);
+    const long MissedMs = 30_000;
+    const int MaxMissed = 10_000;
 
     public FolderIndexer(IIndexerHost host, string rootPath, bool explicitRoot = false) : base(host, rootPath, explicitRoot) { }
 
@@ -152,22 +162,57 @@ internal sealed class FolderIndexer : RootIndexer
     /// Only once a scan finished: a first scan adds entries as it goes, and one cut short is saved with no scan time (as
     /// is the copy of a mapped drive since mapped to another share, which is scanned again).
     /// </summary>
-    public override bool Complete => RootId >= 0 && LastScanUtc > 0;
+    public override bool Complete => RootId >= 0 && (LastScanUtc > 0 || _loadedWhole);
 
     /// <summary>
-    /// The database keeps when the last full scan finished, and for a mapped drive which share it was (the journal
-    /// fields are otherwise unused for folders): Z: mapped to another share since must not come back with the old files.
+    /// The database keeps how far the drive's change journal was followed. Without a journal, when the last full scan
+    /// finished, and for a mapped drive which share it was: Z: mapped to another share since must not come back with the old
+    /// files. (A version from before journals takes a journal's id for another share, and reads the drive again.)
     /// </summary>
-    public override (ulong JournalId, long NextUsn) JournalPosition => (ShareStamp, LastScanUtc);
+    public override (ulong JournalId, long NextUsn) JournalPosition =>
+        _journalId != 0 && !_readAnotherWay ? (_journalId, _journalUsn) : (ShareStamp, LastScanUtc);
 
-    ulong ShareStamp
+    ulong ShareStamp => StampOf(Plan?.Share);
+
+    static ulong StampOf(string? share)
     {
-        get
+        if (share is not { Length: > 0 }) return 0;
+        ulong h = 14695981039346656037; // FNV-1a: stable across runs, unlike string.GetHashCode
+        foreach (char c in share.ToUpperInvariant()) h = (h ^ c) * 1099511628211;
+        return h == 0 ? 1 : h;
+    }
+
+    /// <summary>A mapped network drive, by its letter or by its share: not a folder in one.</summary>
+    internal bool WholeShare => IsNetwork && Plan != null && IsWholeShare(Plan);
+
+    static bool IsWholeShare(PlannedRoot p) => p.Share is { Length: > 0 } share && IsWholeShare(p.Name, share);
+
+    static bool IsWholeShare(string name, string share) =>
+        name.Length == 2 && name[1] == ':' || string.Equals(name, share.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether a saved root is the same share as this one, both of them whole, whatever each is called.</summary>
+    internal bool IsSameShare(LoadedRoot saved) => WholeShare && saved.JournalId == ShareStamp && IsWholeShare(NormalizeRootName(saved.Path), Plan!.Share!);
+
+    /// <summary>Whether a planned root is the same share as this one, both of them whole, whatever each is called.</summary>
+    internal bool IsSameShare(PlannedRoot planned) => WholeShare && planned.Network && IsWholeShare(planned) && StampOf(planned.Share) == ShareStamp;
+
+    /// <summary>
+    /// Goes on with the entries of <paramref name="from"/>, stopped: the same share under another name (a mapped drive whose
+    /// letter came while the app ran as administrator).
+    /// </summary>
+    internal void TakeOver(FolderIndexer from)
+    {
+        lock (from.Sync)
         {
-            if (Plan?.Share is not { Length: > 0 } share) return 0;
-            ulong h = 14695981039346656037; // FNV-1a: stable across runs, unlike string.GetHashCode
-            foreach (char c in share.ToUpperInvariant()) h = (h ^ c) * 1099511628211;
-            return h == 0 ? 1 : h;
+            lock (Sync)
+            {
+                if (from.RootId < 0) return;
+                Index.Rename(from.RootId, RootName, FileIndex.NoParent);
+                (RootId, _children, LastScanUtc) = (from.RootId, from._children, from.LastScanUtc);
+                (RulesStamp, HasDateAccessed) = (from.RulesStamp, from.HasDateAccessed);
+                from.RootId = -1;
+                from._children = new Dictionary<ChildKey, int>(ChildKeyComparer.Instance);
+            }
         }
     }
 
@@ -202,8 +247,9 @@ internal sealed class FolderIndexer : RootIndexer
             RootId = loaded.RootId;
             HasDateAccessed = loaded.HasDateAccessed;
             LastScanUtc = loaded.JournalId == ShareStamp ? loaded.NextUsn : 0; // another share now: scan it, don't resume
+            AttachPosition(loaded);
         }
-        return false; // no journal for folders: always rescan (entries stay searchable meanwhile)
+        return false; // never current as it is: caught up from the journal, or read again (all searchable meanwhile)
     }
 
     /// <summary>Whether a loaded root was fully scanned less than <paramref name="age"/> ago.</summary>
@@ -242,24 +288,38 @@ internal sealed class FolderIndexer : RootIndexer
 
     public override void Scan(CancellationToken ct)
     {
-        _catchingUp = RootId >= 0; // before _scanning: CatchingUp reads them the other way round
+        _catchingUp = RootId >= 0; // before _scanning: CatchingUp and FollowingJournal read them the other way round
+        _followingJournal = CanFollowJournal;
         _scanning = true;
         Status = RootStatus.Scanning;
         try
         {
             Interlocked.Exchange(ref _progress.Value, 0);
             Host.ReportProgress(this, 0);
+            if (_followingJournal && CatchUp(ct))
+            {
+                Host.ReportProgress(this, ProgressCount);
+                return;
+            }
+            Interlocked.Exchange(ref _progress.Value, 0);
             // The index this scan writes into: a scan the manager stopped waiting for must not write into the next one.
             long generation;
             lock (Sync) generation = Index.Generation;
+            var filter = Filter; // to the end of it: changed meanwhile, the root is read once more
+            var unread = new ConcurrentQueue<string>();
+            (ulong Id, long Usn) start = default;
             if (RootId < 0)
             {
                 // Changes seen from here on are kept until the folders they are in have been read. Opened before the
                 // watcher, so the first event it sees already counts.
                 OpenSession(progressive: true);
                 // Buffer changes that happen while we scan, once the root has answered.
-                if (FolderScanner.ProbeRoot(RootName, ct) == 0) EnsureWatcher();
-                ScanProgressively(ct, generation);
+                if (FolderScanner.ProbeRoot(RootName, ct) == 0)
+                {
+                    EnsureWatcher();
+                    start = JournalNow();
+                }
+                ScanProgressively(filter, unread, ct, generation, start);
                 Host.ReportProgress(this, ProgressCount);
                 return;
             }
@@ -272,7 +332,8 @@ internal sealed class FolderIndexer : RootIndexer
                 // right on the new copy once it is in. Opened before the listing starts and before a watcher is made.
                 OpenSession(progressive: false);
                 EnsureWatcher();
-                tree = FolderScanner.Scan(RootName, Filter, ct, _progress, failOnBrokenConnection: FailOnBrokenConnection);
+                start = JournalNow();
+                tree = FolderScanner.Scan(RootName, filter, ct, _progress, failOnBrokenConnection: FailOnBrokenConnection, unread: unread);
             }
             catch (RootUnavailableException ex) when (ex.Offline || KeepsEntries(ex.Error))
             {
@@ -283,25 +344,35 @@ internal sealed class FolderIndexer : RootIndexer
             catch (RootUnavailableException)
             {
                 tree = new ScannedDirectory(RootName); // the folder is gone or unreadable: nothing in it now
+                start = default;
             }
             ct.ThrowIfCancellationRequested();
             BeforeSwapForTest?.Invoke();
             Native.TryGetMetadata(RootPath, out _, out _, out long mod, out long created, out long accessed);
+            bool traceable = JournalReaches(start);
             bool again = false, kept = false;
             // One Changed for the swap and the changes made right on the new copy, raised once Sync is let go of.
             using (Index.BatchChanges())
             {
                 lock (Sync)
                 {
-                    if (!Replayable())
+                    bool replayable = Replayable();
+                    if (!replayable) _session = null;
+                    if (!replayable && !traceable)
                     {
                         // Too many changes while it was read to make right on the new copy, which was read before many of
-                        // them: swapping it in would lose files made meanwhile and bring back deleted ones until another
-                        // full scan. The copy in use has every one of them already, so it stays, and the root is read again.
-                        _session = null;
+                        // them, and no journal has them all (it keeps only so much): swapping it in would lose files made
+                        // meanwhile and bring back deleted ones until another full scan. The copy in use has every one of
+                        // them already, so it stays, and the root is read again.
                         kept = true;
                     }
-                    else SwapIn(tree, ct, generation, mod, created, accessed, out again);
+                    else
+                    {
+                        SwapIn(tree, ct, generation, mod, created, accessed, out again);
+                        SetPosition(start);
+                        ReadWhole(unread);
+                        again |= !replayable; // the journal has every one of them, and only those folders are read again
+                    }
                 }
             }
             if (kept)
@@ -311,7 +382,7 @@ internal sealed class FolderIndexer : RootIndexer
             }
             ScanFinished();
             Host.ReportProgress(this, ProgressCount);
-            if (again) Host.RequestRescan(this, "many changes while it was read");
+            if (again && !(start.Id != 0 && FollowJournal(filter, ct) == Followed.Done)) Host.RequestRescan(this, "many changes while it was read");
         }
         finally
         {
@@ -404,7 +475,7 @@ internal sealed class FolderIndexer : RootIndexer
         {
             if (!vanished || Below(counted, path)) continue;
             int id = Resolve(path);
-            if (id < 0 || id == RootId || !Index.IsDirectory(id) || (Index.Attributes(id) & FileAttributes.ReparsePoint) != 0) continue;
+            if (id < 0 || id == RootId || !Index.IsDirectory(id) || IsLink(id)) continue;
             counted.Add(path);
             if (counted.Count > MaxRefreshedFolders) return false;
         }
@@ -516,7 +587,7 @@ internal sealed class FolderIndexer : RootIndexer
     /// First scan of a root with nothing loaded: add each folder's entries as soon as it is read so results appear
     /// while the scan runs (there is no previous copy to keep searchable, so no swap is needed).
     /// </summary>
-    void ScanProgressively(CancellationToken ct, long generation)
+    void ScanProgressively(ExclusionFilter filter, ConcurrentQueue<string> unread, CancellationToken ct, long generation, (ulong Id, long Usn) start)
     {
         Native.TryGetMetadata(RootPath, out _, out _, out long rootMod, out long rootCreated, out long rootAccessed);
         var map = new Dictionary<ChildKey, int>(ChildKeyComparer.Instance);
@@ -531,7 +602,7 @@ internal sealed class FolderIndexer : RootIndexer
         }
         try
         {
-            FolderScanner.Scan(RootName, Filter, ct, _progress, dir =>
+            FolderScanner.Scan(RootName, filter, ct, _progress, dir =>
             {
                 BeforeFolderCommitForTest?.Invoke(dir.FullPath);
                 lock (Sync)
@@ -557,7 +628,7 @@ internal sealed class FolderIndexer : RootIndexer
                     // Its entries are in, empty or not: changes in it apply at once from here.
                     _session?.MarkListed(dir.IndexId);
                 }
-            }, rootId, FailOnBrokenConnection);
+            }, rootId, FailOnBrokenConnection, unread);
         }
         catch (RootUnavailableException ex) when (ex.Offline || KeepsEntries(ex.Error))
         {
@@ -576,16 +647,18 @@ internal sealed class FolderIndexer : RootIndexer
             GoOffline(ex);
             return;
         }
-        catch (RootUnavailableException) { /* gone or unreadable: just the root */ }
+        catch (RootUnavailableException) { start = default; /* gone or unreadable: just the root */ }
         ct.ThrowIfCancellationRequested();
         bool again;
         lock (Sync)
         {
             // Changes kept for folders not read yet when they came are made right now, before the scan counts as done.
             again = !CloseSession(ct, generation);
+            SetPosition(start);
+            ReadWhole(unread);
             ScanFinished();
         }
-        if (again) Host.RequestRescan(this, "many changes while it was read");
+        if (again && !(start.Id != 0 && FollowJournal(filter, ct) == Followed.Done)) Host.RequestRescan(this, "many changes while it was read");
     }
 
     public override void Remap(int[] remap)
@@ -630,6 +703,9 @@ internal sealed class FolderIndexer : RootIndexer
 
     /// <summary>Watcher events waiting to be applied (for tests).</summary>
     internal int QueuedEvents => _events.Count;
+
+    /// <summary>Forgets them: what is found then, the journal told (for tests).</summary>
+    internal void ForgetEvents() => _events.Clear();
 
     /// <summary>Whether a watcher is running (for tests).</summary>
     internal bool Watching
@@ -894,6 +970,9 @@ internal sealed class FolderIndexer : RootIndexer
     /// <summary>Applies all queued watcher events (also called by tests through the manager).</summary>
     internal void ProcessPending() => ProcessPending(CancellationToken.None);
 
+    /// <summary>Test hook: a rename, told as the watcher does.</summary>
+    internal void RenamedForTest(string from, string to) => Enqueue(new FsEvent(EventKind.Renamed, to, from));
+
     /// <summary>
     /// Applies the queued events. Stops between events once monitoring stops (<paramref name="ct"/>) or the index was
     /// cleared or renumbered: a batch left running must not resolve paths through ids that mean something else now.
@@ -930,8 +1009,15 @@ internal sealed class FolderIndexer : RootIndexer
             try
             {
                 var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int round = 0;
                 while (!ct.IsCancellationRequested && Index.Generation == generation && _events.TryDequeue(out var e))
                 {
+                    // One read does for every change of a file already waiting here, but not for one that came after it.
+                    if (--round < 0)
+                    {
+                        round = _events.Count;
+                        changed.Clear();
+                    }
                     try
                     {
                         if (IsNetwork) Remember(e);
@@ -969,7 +1055,7 @@ internal sealed class FolderIndexer : RootIndexer
     bool Apply(FsEvent e, HashSet<string> changed) => e.Kind switch
     {
         EventKind.Created => AddOrUpdate(e.Path),
-        EventKind.Deleted => RemovePath(e.Path),
+        EventKind.Deleted => _missed.Remove(e.Path) | RemovePath(e.Path),
         EventKind.Changed => changed.Add(e.Path) && AddOrUpdate(e.Path),
         EventKind.Renamed => RenamePath(e.OldPath!, e.Path),
         _ => false,
@@ -1057,14 +1143,23 @@ internal sealed class FolderIndexer : RootIndexer
         if (name.Length == 0) return false;
         int parentId = Resolve(parentPath);
         if (parentId < 0) return false; // parent unknown or excluded
-        if (!Native.TryGetMetadata(path, out var attrs, out long size, out long mod, out long created, out long accessed)) return false;
+        if (!Native.TryGetMetadata(path, out var attrs, out long size, out long mod, out long created, out long accessed, out int error))
+        {
+            if (error is Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND) Missed(path);
+            return false;
+        }
         // That read can stall (a share reconnecting, a disk spinning up) past the stop: then the ids looked up above may
         // belong to another index by now.
         _batch.ThrowIfCancellationRequested();
         if (Index.Generation != _batchGeneration) throw new OperationCanceledException();
         bool isDir = (attrs & FileAttributes.Directory) != 0;
+        bool follow = isDir && !FolderScanner.IsLinkAt(path, attrs);
+        if (follow) attrs &= ~FileAttributes.ReparsePoint; // a cloud service's folder: as the scan has it
         var key = new ChildKey(parentId, name);
         int existing = _children.TryGetValue(key, out int e) && Index.IsAlive(e) ? e : -1;
+        // Told under its short name (PROGRA~1): the entry goes by its real one, and isn't there twice.
+        if (existing < 0 && LooksShort(name) && FolderScanner.NameOnDisk(path) is { Length: > 0 } real && !real.Equals(name, StringComparison.OrdinalIgnoreCase))
+            return AddOrUpdate(parentPath + "\\" + real);
         if (Filter.Excludes(name, attrs, isDir ? path : null))
         {
             if (existing < 0) return false;
@@ -1074,7 +1169,8 @@ internal sealed class FolderIndexer : RootIndexer
         }
         if (existing >= 0)
         {
-            if (Index.IsDirectory(existing) != isDir)
+            // A folder where a file was, or an ordinary folder where a link was (or the other way round): another thing.
+            if (Index.IsDirectory(existing) != isDir || isDir && IsLink(existing) == follow)
             {
                 Index.Remove(existing);
                 _children.Remove(key);
@@ -1087,11 +1183,11 @@ internal sealed class FolderIndexer : RootIndexer
             }
         }
         int added = -1;
-        if (isDir && (attrs & FileAttributes.ReparsePoint) == 0)
+        if (follow)
         {
             // A folder that appears (created or moved in) may already have content.
             ScannedDirectory tree;
-            try { tree = FolderScanner.Scan(path, Filter, _batch); }
+            try { tree = IsNetwork ? FolderScanner.Scan(path, Filter, _batch) : FolderScanner.ScanNew(path, FolderScanner.IsInCloud(attrs), Filter, _batch); }
             catch (RootUnavailableException) { tree = new ScannedDirectory(path); }
             var map = _children;
             int first = -1, last = -1;
@@ -1114,6 +1210,49 @@ internal sealed class FolderIndexer : RootIndexer
         return true;
     }
 
+    /// <summary>Whether an entry is a link to a folder elsewhere, which has nothing below it here.</summary>
+    bool IsLink(int id) => (Index.Attributes(id) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == (FileAttributes.Directory | FileAttributes.ReparsePoint);
+
+    /// <summary>Whether a name can be the short one Windows makes for old programs ("PROGRA~1", "LONGNA~2.TXT").</summary>
+    static bool LooksShort(string name)
+    {
+        int tilde = name.IndexOf('~');
+        return tilde > 0 && name.Length <= 12 && tilde + 1 < name.Length && char.IsAsciiDigit(name[tilde + 1]);
+    }
+
+    /// <summary>A change whose file or folder isn't at its path any more (the caller holds Sync): kept for a while.</summary>
+    void Missed(string path)
+    {
+        long now = Ticks();
+        if (_missed.Count >= MaxMissed)
+        {
+            foreach (var (old, at) in _missed) if (now - at > MissedMs) _missed.Remove(old);
+            if (_missed.Count >= MaxMissed) return;
+        }
+        _missed[path] = now;
+    }
+
+    /// <summary>
+    /// After an entry took its new name: a change seen just before, under the old one, couldn't be read any more. Its own
+    /// details are read now, and so is what was missed below a folder.
+    /// </summary>
+    void ReadUnderNewName(string oldPath, string newPath)
+    {
+        AddOrUpdate(newPath);
+        if (_missed.Count == 0) return;
+        string below = oldPath.TrimEnd('\\') + "\\";
+        var again = new List<string>();
+        long now = Ticks();
+        foreach (var (path, at) in _missed)
+            if (path.StartsWith(below, StringComparison.OrdinalIgnoreCase))
+            {
+                _missed.Remove(path);
+                if (now - at <= MissedMs) again.Add(path[below.Length..]);
+            }
+        again.Sort((a, b) => a.AsSpan().Count('\\').CompareTo(b.AsSpan().Count('\\'))); // a new folder before what is in it
+        foreach (string rest in again) AddOrUpdate(newPath.TrimEnd('\\') + "\\" + rest);
+    }
+
     /// <summary>
     /// Makes the entry for <paramref name="path"/> what the disk says now: there with its current details, or gone. A folder
     /// that went away during the scan and is back is read again whole (what the scan read of it may be the old one). Any
@@ -1132,7 +1271,7 @@ internal sealed class FolderIndexer : RootIndexer
         }
         _batch.ThrowIfCancellationRequested();
         if (Index.Generation != _batchGeneration) throw new OperationCanceledException();
-        bool refresh = vanished && (attrs & FileAttributes.Directory) != 0 && (attrs & FileAttributes.ReparsePoint) == 0
+        bool refresh = vanished && (attrs & FileAttributes.Directory) != 0 && !FolderScanner.IsLinkAt(path, attrs)
                        && (_replay?.MayRefresh() ?? true); // past the replay's limit: only its own details (a rescan follows)
         if (refresh)
         {
@@ -1176,11 +1315,25 @@ internal sealed class FolderIndexer : RootIndexer
             return true;
         }
         var newKey = new ChildKey(newParent, newName);
-        if (_children.TryGetValue(newKey, out int clash) && clash != id && Index.IsAlive(clash)) Index.Remove(clash);
+        if (_children.TryGetValue(newKey, out int clash) && clash != id && Index.IsAlive(clash))
+        {
+            if (Index.IsDirectory(id) && Index.IsDirectory(clash))
+            {
+                // Windows renames no folder onto another. The folder found there has been read already, ahead of this news of
+                // it, and another one can have the old name by now: only the disk tells what is in which.
+                _children.Remove(oldKey);
+                Index.Remove(id);
+                Reconcile(newPath, vanished: true);
+                AddOrUpdate(oldPath);
+                return true;
+            }
+            Index.Remove(clash);
+        }
         _children.Remove(oldKey);
         Index.Rename(id, newName, newParent);
         _children[newKey] = id;
         Index.SetRecentChange(id, Now);
+        ReadUnderNewName(oldPath, newPath);
         return true;
     }
 

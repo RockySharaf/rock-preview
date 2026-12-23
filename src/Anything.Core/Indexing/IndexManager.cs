@@ -1,13 +1,14 @@
 using System.Security.Principal;
+using Anything.Core.Content.Indexing;
 
 namespace Anything.Core.Indexing;
 
 /// <summary>
 /// Owns the <see cref="FileIndex"/>: loads the database, indexes every drive the plan names (<see cref="IndexPlan"/>:
-/// NTFS from the MFT + USN journal, anything else by scanning with FindFirstFileEx + FileSystemWatcher), applies
-/// exclusions, and saves the database. While running it follows the drives: USB drives and mapped network drives
-/// that come and go are added and dropped, network roots are rescanned on a schedule and kept while offline, and
-/// drives being ejected are let go of first.
+/// NTFS from the MFT + USN journal, anything else by scanning with FindFirstFileEx + FileSystemWatcher, catching up from
+/// the journal where the drive has one), applies exclusions, and saves the database. While running it follows the drives:
+/// USB drives and mapped network drives that come and go are added and dropped, network roots are rescanned on a schedule
+/// and kept while offline, and drives being ejected are let go of first.
 /// </summary>
 public sealed class IndexManager : IIndexManager, IIndexerHost
 {
@@ -20,6 +21,12 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     const int RetryFailedScanMs = 120_000;
     /// <summary>The longest a run waits before planning for <see cref="PlanAfter"/>'s answer: it plans without it then.</summary>
     const int PlanWaitMs = 180_000;
+    /// <summary>The longest a run waits for the pipe of an installed service that isn't there yet (Windows starting it).</summary>
+    const int ServiceWaitMs = 10_000;
+    /// <summary>The longest between two looks for the service (<see cref="ServiceLookEveryMs"/>).</summary>
+    const int MaxServiceLookMs = 10 * 60_000;
+    /// <summary>A save for the sake of a journal position alone comes at most this often.</summary>
+    const int PositionSaveMs = 30 * 60_000;
     /// <summary>
     /// How long stopping waits for a root's task. Probes and scans give up quickly when cancelled; one stuck in a slow
     /// network call is left behind, and whatever it reads later is thrown away (it checks the index generation).
@@ -33,6 +40,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     readonly object _saveGate = new();
     readonly List<RootIndexer> _roots = [];
     readonly Dictionary<RootIndexer, Task> _rescans = [];
+    /// <summary>Those of them that work quietly, for minutes perhaps: they keep nobody waiting, and nothing shows (under _rescans).</summary>
+    readonly HashSet<RootIndexer> _quiet = [];
     readonly Dictionary<RootIndexer, IDisposable> _removalWatches = [];
     readonly Dictionary<RootIndexer, long> _lastProbe = [];
     readonly Dictionary<RootIndexer, long> _lastWatchAttempt = [];
@@ -67,6 +76,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     int _changePending;
     int _driveTickBusy;
     bool? _serviceAvailable;
+    long _lastServiceLook;
+    long _lastCompactLook;
+    long _lastSaveTicks;
     bool _disposed;
     bool _started;
 
@@ -82,6 +94,16 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     public bool IsElevated { get; }
     public bool UsesService => _usesService;
     public bool ScansInsteadOfReading => _fallbackMode;
+
+    public bool ReadsDrivesAgain
+    {
+        get
+        {
+            if (!_fallbackMode) return false;
+            lock (_roots) return _roots.Exists(r => r is FolderIndexer { ReadAgainEachStart: true });
+        }
+    }
+
     public bool HasPlanned => _planned;
 
     /// <summary>
@@ -106,6 +128,20 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     internal Func<IReadOnlyList<DriveEntry>> DriveSource { get; set; } = () => Drives.List(probeNetwork: false);
     internal Func<uint> LetterSource { get; set; } = Drives.LetterMask;
     internal bool WatchDevices { get; set; } = true;
+    /// <summary>Test hooks: the change journal of a local folder's drive (null: none, everything is read at each start)...</summary>
+    internal Func<string, IFolderJournal?>? JournalSource { get; set; } = FolderJournal.TryOpen;
+    /// <summary>...what the service's pipe answers, and whether there is a service to wait for.</summary>
+    internal Func<VolumePipe> ServicePipe { get; set; } = () => ServiceVolumeSource.Probe();
+    internal Func<bool> ServiceExpected { get; set; } = ServiceVolumeSource.IsExpected;
+    /// <summary>How often the service is looked for while the drives are scanned for want of it; doubled each time it was found.</summary>
+    internal long ServiceLookEveryMs { get; set; } = 30_000;
+    /// <summary>How often the index is looked at for entries removed since, to clear them.</summary>
+    internal long CompactLookEveryMs { get; set; } = 10 * 60_000;
+    /// <summary>Test hook: how long the keyboard and the mouse haven't been touched. After <see cref="Away"/> nobody is taken to be there.</summary>
+    internal Func<TimeSpan> IdleTime { get; set; } = ContentNative.IdleTime;
+    static readonly TimeSpan Away = TimeSpan.FromMinutes(5);
+    /// <summary>Test hook: the clock scanned roots pace themselves by.</summary>
+    internal Func<long> RootTicks { get; set; } = () => Environment.TickCount64;
 
     ExclusionFilter IIndexerHost.Filter => _filter;
     bool IIndexerHost.RecentChangesFromJournal => _settings.RecentChangesFromJournal;
@@ -124,6 +160,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             var root = _scanningRoot;
             if (root != null && _state == IndexState.Scanning)
             {
+                if (root is FolderIndexer { FollowingJournal: true }) return CatchingUpText(root.RootPath);
                 bool scannedInstead = _fallbackMode && root.Kind == RootKind.Folder && root.RootPath.Length == 3 && root.DriveKind == DriveKind.Fixed;
                 // Catching up when the root had its entries as the scan began: a rescan, or a copy the helper read and saved
                 // (not "complete" for a folder scan, yet all searchable). Not during its first scan.
@@ -145,6 +182,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         : canTurnOnInstantIndexing ? $"Instant indexing is off: scanning folders ({rootPath}, {objects:N0} objects)"
         : catchingUp ? $"Catching up on changes: scanning folders ({rootPath}, {objects:N0} objects)"
         : $"Scanning folders for the first time ({rootPath}, {objects:N0} objects)";
+
+    /// <summary>The status bar while a root catches up from its drive's change journal: seconds, so no count.</summary>
+    static string CatchingUpText(string rootPath) => $"Catching up on changes ({rootPath})";
 
     static bool CheckElevated()
     {
@@ -322,7 +362,11 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         foreach (var r in roots) { UnwatchRemoval(r); try { r.Dispose(); } catch { } }
         lock (_lastProbe) _lastProbe.Clear();
         lock (_lastWatchAttempt) _lastWatchAttempt.Clear();
-        lock (_rescans) _rescans.Clear(); // tasks left behind finish on their own; they no longer count
+        lock (_rescans) // tasks left behind finish on their own; they no longer count
+        {
+            _rescans.Clear();
+            _quiet.Clear();
+        }
         _worker = null;
         _scanningRoot = null;
         _scans = new ScanCounter();
@@ -346,9 +390,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     void SettleState()
     {
         if (!_settled || Volatile.Read(ref _scans.Active) != 0) return;
-        lock (_rescans) if (_rescans.Count > 0) return; // a root task queued but not scanning yet
+        lock (_rescans) if (_rescans.Count > _quiet.Count) return; // a root task queued but not scanning yet
 
-        SetState(IndexState.Ready, _fallbackMode && CanTurnOnInstantIndexing ? "Indexing requires administrator: scanning folders" : "");
+        SetState(IndexState.Ready, _fallbackMode && CanTurnOnInstantIndexing ? "Instant indexing is off: scanning folders" : "");
     }
 
     void Run(bool loadDatabase, bool forceRescan, CancellationToken ct)
@@ -385,17 +429,21 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             _fallbackMode = false;
             _usesService = false;
             _serviceAvailable = null;
+            if (plan.Exists(x => x.Volume && x.Kind == DriveKind.Fixed)) AwaitService(ct);
             var pending = new List<RootIndexer>();
             var background = new List<RootIndexer>();
             foreach (var planned in plan)
             {
                 ct.ThrowIfCancellationRequested();
                 var root = CreateRoot(planned);
-                var match = loaded.FirstOrDefault(l => string.Equals(RootIndexer.NormalizeRootName(l.Path), root.RootName, StringComparison.OrdinalIgnoreCase));
+                var match = loaded.FirstOrDefault(l => string.Equals(RootIndexer.NormalizeRootName(l.Path), root.RootName, StringComparison.OrdinalIgnoreCase))
+                    ?? SavedUnderOtherName(loaded, plan, root);
                 bool current = false;
                 if (match != null)
                 {
                     loaded.Remove(match);
+                    if (!string.Equals(RootIndexer.NormalizeRootName(match.Path), root.RootName, StringComparison.OrdinalIgnoreCase))
+                        Index.Rename(match.RootId, root.RootName, FileIndex.NoParent);
                     try { current = root.AttachLoaded(match) && !forceRescan; } catch { current = false; }
                     // Built with other exclusions (changed while the app was closed, or a rescan for them interrupted):
                     // not current, whatever the journal says. 0: a database from before stamps.
@@ -445,6 +493,58 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         }
     }
 
+    /// <summary>
+    /// A mapped network drive's saved copy, when the drive goes by its other name now. Run as administrator, its letter can
+    /// be missing, and it is planned by its share ("\\server\share"); in a normal session it has the letter again. Taken
+    /// for another root, its files were thrown away, and with the server off nothing could give them back.
+    /// </summary>
+    static LoadedRoot? SavedUnderOtherName(List<LoadedRoot> loaded, List<PlannedRoot> plan, RootIndexer root)
+    {
+        if (root is not FolderIndexer { WholeShare: true } share) return null;
+        return loaded.FirstOrDefault(l => l.Kind == RootKind.Folder && share.IsSameShare(l)
+            && !plan.Exists(x => string.Equals(x.Name, RootIndexer.NormalizeRootName(l.Path), StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>
+    /// The service is installed, but its pipe isn't there: Windows is still starting it (Rock Preview starts with Windows
+    /// too), or starts it again after a failure. Some seconds' wait is worth it, as every drive would be read folder by
+    /// folder without it; what the database had is searchable meanwhile.
+    /// </summary>
+    void AwaitService(CancellationToken ct)
+    {
+        if (IsElevated) return;
+        var pipe = ServicePipe();
+        if (pipe == VolumePipe.Missing && ServiceExpected())
+        {
+            if (_state == IndexState.Loading) SetState(IndexState.Loading, "Waiting for the indexing service...");
+            long until = Environment.TickCount64 + ServiceWaitMs;
+            while (pipe == VolumePipe.Missing && Environment.TickCount64 < until)
+            {
+                if (ct.WaitHandle.WaitOne(500)) ct.ThrowIfCancellationRequested();
+                pipe = ServicePipe();
+            }
+        }
+        _serviceAvailable = pipe == VolumePipe.Answers;
+    }
+
+    /// <summary>
+    /// While drives are scanned because the service wasn't there when they were planned: looks for it, and once it answers
+    /// saves the index and starts over from that, with the service. True when it did.
+    /// </summary>
+    bool StartedOverWithService(long now)
+    {
+        if (!_fallbackMode || _serviceAvailable != false || IsElevated || now - _lastServiceLook < ServiceLookEveryMs) return false;
+        _lastServiceLook = now;
+        if (!ServiceExpected() || ServicePipe() != VolumePipe.Answers) return false;
+        ServiceLookEveryMs = Math.Min(ServiceLookEveryMs * 2, MaxServiceLookMs); // a service that keeps failing: less often each time
+        lock (_gate)
+        {
+            if (_disposed || !_settled) return false;
+            StartNoLock(_live, forceRescan: false);
+        }
+        return true;
+    }
+
     /// <summary>Makes the indexer for one planned root (NTFS through the service or as administrator, else scanning).</summary>
     RootIndexer CreateRoot(PlannedRoot p)
     {
@@ -464,13 +564,14 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         return new FolderIndexer(this, p.Name, p.Explicit)
         {
             DriveKind = p.Kind, IsNetwork = p.Network, Plan = p, WatchBuffer = p.Network ? 64 * 1024 : 1 << 20,
+            Journal = p.Network ? null : JournalSource, Ticks = RootTicks, NobodyThere = () => IdleTime() >= Away,
         };
     }
 
     /// <summary>An NTFS volume's records: directly as administrator, else through the Rock Preview service (checked once).</summary>
     IVolumeSource? OpenVolume(string drive)
     {
-        _serviceAvailable ??= !IsElevated && VolumeService.IsRunning();
+        _serviceAvailable ??= !IsElevated && ServicePipe() == VolumePipe.Answers;
         return IsElevated ? LocalVolumeSource.TryOpen(drive) : _serviceAvailable == true ? ServiceVolumeSource.TryConnect(drive, 3000) : null;
     }
 
@@ -540,9 +641,10 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
 
     /// <summary>
     /// Runs <paramref name="work"/> for one root on its own task, unless that root already has one; then a
-    /// <paramref name="rescan"/> is remembered and run when the current task ends.
+    /// <paramref name="rescan"/> is remembered and run when the current task ends. <paramref name="quiet"/>: nothing that
+    /// shows, so nobody is told when it is done.
     /// </summary>
-    bool RunRootTask(RootIndexer root, string? status, Action<CancellationToken> work, bool rescan = false)
+    bool RunRootTask(RootIndexer root, string? status, Action<CancellationToken> work, bool rescan = false, bool quiet = false)
     {
         // Not under _gate: the indexing worker gets here while Start or Rebuild may hold it, waiting for the worker.
         if (_disposed || root.Lifetime.IsCancellationRequested) return false;
@@ -570,36 +672,74 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 {
                     lock (_rescans)
                     {
-                        if (_rescans.TryGetValue(root, out var t) && t.Id == Task.CurrentId) _rescans.Remove(root);
+                        if (_rescans.TryGetValue(root, out var t) && t.Id == Task.CurrentId)
+                        {
+                            _rescans.Remove(root);
+                            _quiet.Remove(root);
+                        }
                     }
                     if (!ct.IsCancellationRequested && root.RescanPending && !root.Lifetime.IsCancellationRequested)
                         RunRootTask(root, $"Rescanning {root.RootPath}", c => ScanRoot(root, c), rescan: true);
-                    else if (!ct.IsCancellationRequested) AfterRootWork();
+                    else if (!ct.IsCancellationRequested) AfterRootWork(quiet);
                 }
             });
             _rescans[root] = task;
+            if (quiet) _quiet.Add(root);
         }
         return true;
     }
 
     /// <summary>When the last root task is done: Ready, then save what the scans found and reclaim memory.</summary>
-    void AfterRootWork()
+    void AfterRootWork(bool quiet)
     {
         if (!_settled || Volatile.Read(ref _scans.Active) != 0) return;
-        lock (_rescans) if (_rescans.Count > 0) return; // others still running (this one has left already)
-        SettleState();
+        lock (_rescans) if (_rescans.Count > _quiet.Count) return; // others still running (this one has left already)
+        if (!quiet || _state != IndexState.Ready) SettleState();
         try
         {
             CompactIfWorthwhile(releaseMemory: _releasePending);
-            if (_unsaved) TrySave();
+            if (_unsaved || PositionsDue()) TrySave();
         }
         catch (Exception ex) { LastError = ex; }
     }
 
     /// <summary>
+    /// A drive's journal has gone on so far that the saved copy will soon be too old to catch up on
+    /// (<see cref="FolderIndexer.SaveDue"/>). Every half hour at most: a save that fails (a full disk) isn't tried each minute.
+    /// </summary>
+    bool PositionsDue()
+    {
+        if (_lastSaveTicks != 0 && Environment.TickCount64 - _lastSaveTicks < PositionSaveMs) return false;
+        RootIndexer[] roots;
+        lock (_roots) roots = [.. _roots];
+        return Array.Exists(roots, r => r is FolderIndexer { SaveDue: true });
+    }
+
+    /// <summary>
+    /// Follows a scanned root's journal (<see cref="FolderIndexer.KeepUp"/>). Not a scan as far as anyone can see, but an
+    /// eject waits for it as for one, and no scan of the root starts meanwhile.
+    /// </summary>
+    static void KeepUp(FolderIndexer root, CancellationToken ct)
+    {
+        if (Interlocked.CompareExchange(ref root.ScanBusy, 1, 0) != 0) return;
+        root.ScanIdle.Reset();
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, root.Lifetime.Token);
+            root.KeepUp(linked.Token);
+        }
+        finally
+        {
+            Volatile.Write(ref root.ScanBusy, 0);
+            root.ScanIdle.Set();
+        }
+    }
+
+    /// <summary>
     /// A scanned root (network share, non-NTFS drive, added folder) at startup or when added. A network root scanned
-    /// recently resumes its loaded entries after checking the share answers; anything else is (re)scanned, keeping
-    /// what it had searchable meanwhile. Off the indexing thread, since an unreachable server can take long to answer.
+    /// recently resumes its loaded entries after checking the share answers; anything else is (re)scanned, or caught up
+    /// from its drive's journal, keeping what it had searchable meanwhile. Off the indexing thread, since an unreachable
+    /// server can take long to answer.
     /// </summary>
     void StartScannedRoot(RootIndexer root, bool startup)
     {
@@ -612,7 +752,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 MarkChanged();
                 return;
             }
-            SetState(IndexState.Scanning, $"Scanning {root.RootPath}");
+            SetState(IndexState.Scanning, root is FolderIndexer { CanFollowJournal: true } ? CatchingUpText(root.RootPath) : $"Scanning {root.RootPath}");
             ScanRoot(root, ct);
         });
     }
@@ -631,6 +771,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             if (Volatile.Read(ref _pendingApply) != null) ApplyPending();
             uint mask = LetterSource();
             long now = Environment.TickCount64;
+            if (StartedOverWithService(now)) return;
             bool changed = mask != _planMask || _replanRequested;
             if (changed || now - _lastFullPlanTicks >= FullDriveCheckMs || AnyReleased())
             {
@@ -640,6 +781,14 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 Reconcile(drivesChanged: changed);
             }
             ScheduleRootWork(now);
+            // Otherwise only done after a scan, which drives read through the service never have again: with every build and
+            // install the entries of deleted files piled up in memory (200 MB per 600,000) until the app was closed.
+            // Rows chosen in the results are let go of when it happens, so not while somebody works, unless it is a lot.
+            if (now - _lastCompactLook >= CompactLookEveryMs && (IdleTime() >= Away || Index.DeadCount > Index.Count / 3))
+            {
+                _lastCompactLook = now;
+                CompactIfWorthwhile(releaseMemory: false);
+            }
         }
         catch (Exception ex) { LastError = ex; }
         finally { Volatile.Write(ref _driveTickBusy, 0); }
@@ -708,10 +857,24 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             }
             if (drop.Count > 0 || add.Count > 0)
             {
+                // A mapped drive whose letter came (or went) keeps its files under its new name.
+                var renamed = new Dictionary<PlannedRoot, FolderIndexer>();
+                foreach (var p in add)
+                    if (drop.Find(r => r is FolderIndexer f && f.IsSameShare(p)) is FolderIndexer was)
+                    {
+                        drop.Remove(was);
+                        renamed[p] = was;
+                    }
                 foreach (var r in drop) DropRoot(r);
                 foreach (var p in add)
                 {
                     var root = CreateRoot(p);
+                    if (renamed.TryGetValue(p, out var before) && root is FolderIndexer after)
+                    {
+                        RenameRoot(before, after);
+                        StartScannedRoot(root, startup: true);
+                        continue;
+                    }
                     AddRoot(root);
                     if (root is FolderIndexer) StartScannedRoot(root, startup: false);
                     else RunRootTask(root, $"Scanning {root.RootPath} (new drive)", ct => ScanRoot(root, ct));
@@ -739,8 +902,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
 
     static bool SameShape(PlannedRoot a, PlannedRoot b) => a with { Ready = b.Ready } == b;
 
-    /// <summary>Stops a root and takes its entries out of the index (its drive went away or is no longer wanted).</summary>
-    void DropRoot(RootIndexer root)
+    /// <summary>Stops a root's scan, its watcher and its eject watch.</summary>
+    void StopRoot(RootIndexer root)
     {
         UnwatchRemoval(root);
         try { root.Lifetime.Cancel(); } catch (ObjectDisposedException) { }
@@ -748,6 +911,29 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         lock (_rescans) _rescans.TryGetValue(root, out running);
         try { running?.Wait(RootTaskWait); } catch { }
         try { root.StopMonitoring(); } catch { }
+    }
+
+    /// <summary>A root goes on under another name (the same share), with the entries it has.</summary>
+    void RenameRoot(FolderIndexer old, FolderIndexer now)
+    {
+        StopRoot(old);
+        lock (_saveGate)
+        {
+            now.TakeOver(old);
+            lock (_roots)
+            {
+                _roots.Remove(old);
+                _roots.Add(now);
+            }
+        }
+        WatchRemoval(now);
+        try { old.Dispose(); } catch { }
+    }
+
+    /// <summary>Stops a root and takes its entries out of the index (its drive went away or is no longer wanted).</summary>
+    void DropRoot(RootIndexer root)
+    {
+        StopRoot(root);
         // The root stays in the list until its entries are gone, so a compaction meanwhile renumbers its ids too.
         lock (_saveGate)
         {
@@ -763,8 +949,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     }
 
     /// <summary>
-    /// Per scanned root: a quiet check whether an offline one is back, a retry of a scan that failed, and for network
-    /// roots a scheduled rescan when due.
+    /// Per scanned root: a quiet check whether an offline one is back, a retry of a scan that failed, for network roots a
+    /// scheduled rescan when due, and for one on a drive with a change journal a look at that now and then.
     /// </summary>
     void ScheduleRootWork(long now)
     {
@@ -811,6 +997,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 if (since < TimeSpan.Zero || since >= TimeSpan.FromMinutes(_settings.NetworkRescanMinutes))
                     RunRootTask(root, $"Rescanning {root.RootPath} (checking for changes)", ct => ScanRoot(root, ct), rescan: true);
             }
+            else if (root is FolderIndexer { KeepUpDue: true } followed)
+                RunRootTask(root, null, ct => KeepUp(followed, ct), quiet: true);
         }
     }
 
@@ -821,21 +1009,38 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         // disks report as fixed.
         if (_devices == null || root.IsNetwork) return;
         var watch = _devices.WatchRemoval(root.RootPath,
-            release: () =>
-            {
-                root.ReleasedAtTicks = Environment.TickCount64;
-                try { root.Lifetime.Cancel(); } catch (ObjectDisposedException) { }
-                // A scan in progress closes its find handles once it sees the cancel; give it a moment to.
-                root.ScanIdle.Wait(5000);
-                root.Release();
-            },
+            release: () => LetGo(root),
             ejectFailed: () =>
             {
                 root.EjectFailed = true;
                 _replanRequested = true;
-            });
+            },
+            gone: () => DriveGone(root));
         if (watch == null) return;
         lock (_removalWatches) _removalWatches[root] = watch;
+    }
+
+    /// <summary>
+    /// A root's drive was pulled out, and is maybe back before anyone looks (an external disk does that as the PC wakes):
+    /// what is open on it is dead either way. Let go of, it is dropped when the drive is gone, and picked up where it was if
+    /// not.
+    /// </summary>
+    void DriveGone(RootIndexer root)
+    {
+        if (!root.Released) LetGo(root);
+        root.EjectFailed = true;
+        _replanRequested = true;
+    }
+
+    /// <summary>Closes everything open on a root's drive.</summary>
+    void LetGo(RootIndexer root)
+    {
+        root.ReleasedAtTicks = Environment.TickCount64;
+        try { root.Lifetime.Cancel(); } catch (ObjectDisposedException) { }
+        // A scan in progress closes its find handles once it sees the cancel; give it a moment to.
+        root.ScanIdle.Wait(5000);
+        root.Release();
+        Index.Content?.LetGo(root.RootName); // a file being read inside there is open too
     }
 
     /// <summary>
@@ -919,6 +1124,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         if (Volatile.Read(ref root.ScanBusy) != 0) { root.RescanPending = true; return; }
         RunRootTask(root, $"Rescanning {root.RootPath} ({reason})", ct => ScanRoot(root, ct), rescan: true);
     }
+
+    // On a thread of its own: letting go waits for the root's thread, which is the one that asks.
+    void IIndexerHost.DriveLost(RootIndexer root) => Task.Run(() => DriveGone(root));
 
     void OnTick()
     {
@@ -1012,12 +1220,15 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                         NextUsn = usn,
                         RulesStamp = r.RulesStamp,
                         HasDateAccessed = r.HasDateAccessed,
+                        WholeReadUtc = (r as FolderIndexer)?.WholeReadUtc ?? 0,
                         RootId = r.RootId,
                         IdToFrn = r.Kind == RootKind.Ntfs ? r.BuildIdToFrn(count) : null,
                     });
                 }
                 _unsaved = false;
+                _lastSaveTicks = Environment.TickCount64;
                 IndexDatabase.Save(_settings.DatabasePath, Index, infos);
+                foreach (var r in roots) (r as FolderIndexer)?.Saved();
             }
             finally
             {
@@ -1072,6 +1283,14 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     {
         _replanRequested = true;
         OnDriveTick();
+    }
+
+    /// <summary>Test hook: what the device watcher says when a root's drive has been pulled out.</summary>
+    internal void DriveGoneForTest(string rootName)
+    {
+        RootIndexer root;
+        lock (_roots) root = _roots.Single(r => string.Equals(r.RootName, rootName, StringComparison.OrdinalIgnoreCase));
+        DriveGone(root);
     }
 
     /// <summary>Test hook: waits until no root task is running.</summary>

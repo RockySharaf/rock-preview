@@ -16,7 +16,7 @@ internal static class ShellInfo
     };
 
     static readonly Dictionary<string, int> s_extIcons = new(StringComparer.OrdinalIgnoreCase);
-    static readonly Dictionary<string, string> s_typeNames = new(StringComparer.OrdinalIgnoreCase);
+    static readonly ConcurrentDictionary<string, string> s_typeNames = new(StringComparer.OrdinalIgnoreCase); // an export asks from its own thread
     static readonly ConcurrentDictionary<string, int> s_realIcons = new(StringComparer.OrdinalIgnoreCase);
     static readonly BlockingCollection<string> s_queue = new(new ConcurrentQueue<string>(), 4096);
     static readonly ConcurrentDictionary<string, byte> s_pending = new(StringComparer.OrdinalIgnoreCase);

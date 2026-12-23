@@ -373,7 +373,7 @@ internal sealed partial class MainForm
             string where = _zapLabel;
             bool everyday = _app.Settings.EverydayFilesOnly;
             if (_listing is { State: ListingState.Unavailable } gone) text = $"{where} can't be read: {gone.Problem}";
-            else if (_listing is { State: ListingState.Reading } || _tab.CheckingDisk) text = $"Looking for files in {where}...";
+            else if (_listing is { State: ListingState.Reading } || _tab.CheckingDisk || _tab.ReadingRecent) text = $"Looking for files in {where}...";
             // A typed search keeps what its last results said until the new ones come in, as the list keeps its rows:
             // wiping the text at each key would only make it blink.
             else if (_searchPending && _search.TextLength > 0) return;

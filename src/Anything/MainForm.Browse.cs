@@ -1,4 +1,5 @@
 using Anything.Core;
+using Anything.Core.Phone;
 using Anything.Core.Search;
 using Anything.Interop;
 using Anything.Explorer;
@@ -18,18 +19,18 @@ internal sealed partial class MainForm
     readonly ToolStripButton _navBack = new(), _navForward = new(), _navUp = new(), _navRefresh = new();
     readonly TextBox _address = new();         // the address bar's edit mode
     BreadcrumbBar _breadcrumb = null!;
-    readonly ToolStripDropDownButton _cmdNew = new("New"), _cmdSort = new("Sort"), _cmdView = new("View"),
-                                     _cmdSearchOptions = new("Search options");
-    readonly ToolStripSplitButton _cmdMore = new(); // a gear: Settings; its arrow, the rest (Explorer's "See more")
+    readonly ExplorerDropDownButton _cmdNew = new("New"), _cmdSort = new("Sort"), _cmdView = new("View"),
+                                    _cmdSearchOptions = new("Search options");
+    readonly ExplorerSplitButton _cmdMore = new(null, "More commands"); // a gear: Settings; its arrow, the rest (Explorer's "See more")
     readonly ExplorerSplitPart _cmdClearKind = new(); // Search options' other half while a kind is chosen: every kind again
     (int Filter, int Dpi) _searchOptionsLook = (-1, 0); // what Search options' icon was drawn for
     readonly ToolStripButton _cmdCut = new(), _cmdCopy = new(), _cmdPaste = new(), _cmdRename = new(), _cmdShare = new(),
-                             _cmdDelete = new(), _cmdCloseSearch = new("Close search"), _cmdPreview = new("Preview");
+                             _cmdDelete = new(), _cmdCloseSearch = new("Close search"), _cmdPreview = new("Preview"), _cmdRShare = new("RShare");
     readonly ToolStripButton _cmdExtract = new("Extract all"); // shown for an archive, as in Explorer: Windows' own Extract all
-    readonly ToolStripSplitButton _thumbsButton = new("Thumbnails");
+    readonly ExplorerSplitButton _thumbsButton = new("Thumbnails", "Thumbnail options");
     readonly ToolStripMenuItem _zapThumbItem = new(), _zapListItem = new(), _zapDeepItem = new("Include subfolders"),
                                _zapEverydayItem = new("Everyday files only"), _zapEverydayChooseItem = new("Choose everyday files...");
-    readonly ToolStripSplitButton _cmdEveryday = new("Everyday files"); // shown with Thumbnails' files: hides code and system files; its arrow picks the kinds
+    readonly ExplorerSplitButton _cmdEveryday = new("Everyday files", "Kinds of everyday files"); // shown with Thumbnails' files: hides code and system files; its arrow picks the kinds
     bool _keepEverydayMenu; // a kind was ticked: the menu stays open for the next
     readonly ToolStripSeparator _sepSearch = new();
     readonly SplitContainer _body = new();     // navigation pane | files + preview
@@ -41,7 +42,7 @@ internal sealed partial class MainForm
     // Per tab (see MainForm.Tabs.cs): _browsing (a location is open in the Explorer view), _zapActive and _zapThumbs
     // ("every file in" and how it shows), _zapRoots, _zapLabel, _selScope (folders that were selected when the search
     // started) and _useSelScope (the search looks only inside them).
-    int _lastThumbSize = 160;       // the thumbnail size the Thumbnails button goes back to
+    static int s_lastThumbSize = 160; // the thumbnail size the Thumbnails button goes back to, in every window
 
     /// <summary>Windows 11 "Home" (falls back to This PC where it doesn't exist).</summary>
     const string HomeLocation = "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
@@ -85,11 +86,15 @@ internal sealed partial class MainForm
         Cmd(_cmdEveryday, ExplorerIcons.AddressGallery, ExplorerTheme.GPhoto, "Everyday files", "", null);
         Cmd(_cmdMore, null, ExplorerTheme.GSettings, null, "Settings (Ctrl+,). More commands under the arrow", null);
         Cmd(_cmdPreview, ExplorerIcons.DetailsPane, ExplorerTheme.GPane, "Preview", "Show or hide the preview pane (Alt+P)", TogglePreview);
-        _cmdPreview.Alignment = ToolStripItemAlignment.Right;
+        Cmd(_cmdRShare, null, '\uE8EA', "RShare", "RShare: send files to your phone, or get files from it", OpenRShare);
+        _cmdPreview.Alignment = _cmdRShare.Alignment = ToolStripItemAlignment.Right;
+        _commands.AlwaysShown = _cmdRShare; // in a narrow window, half a screen wide, it was hidden in the "…" menu
         _cmdMore.AccessibleName = "Settings";
         _cmdMore.ButtonClick += (_, _) => _app.ShowSettings(this);
 
-        // "New": Explorer's own New menu (Folder, Shortcut, Text Document...) for the open folder.
+        // "New": Explorer's own New menu (Folder, Shortcut, Text Document...) for the open folder. It opens under the button,
+        // so the button stays on the bar.
+        _cmdNew.Overflow = ToolStripItemOverflow.Never;
         _cmdNew.DropDownItems.Add(new ToolStripMenuItem("(new)"));
         _cmdNew.DropDown.Opening += (_, e) => { e.Cancel = true; BeginInvoke(ShowNewMenu); };
 
@@ -136,7 +141,8 @@ internal sealed partial class MainForm
         _thumbsButton.DropDownItems.AddRange([_zapThumbItem, _zapListItem, new ToolStripSeparator(), _zapDeepItem, _zapEverydayItem, _zapEverydayChooseItem]);
         _thumbsButton.DropDownOpening += (_, _) =>
         {
-            string where = _zapActive ? _zapLabel : ZapTargets() is { Count: > 0 } roots ? ZapLabel(roots) : "this folder";
+            string where = _zapActive ? _zapLabel : ZapTargets() is not { Count: > 0 } roots ? "this folder"
+                : roots.Count > MaxScopeFolders ? "the selected folders" : ZapLabel(roots);
             where = where.Replace("&", "&&");
             _zapThumbItem.Text = $"Every file in {where} as thumbnails";
             _zapListItem.Text = $"Every file in {where} as a list";
@@ -151,7 +157,9 @@ internal sealed partial class MainForm
 
         _commands.Items.AddRange([_cmdNew, new ToolStripSeparator(), _cmdCut, _cmdCopy, _cmdPaste, _cmdRename, _cmdShare, _cmdDelete,
                                   new ToolStripSeparator(), _cmdSort, _cmdView, _cmdExtract, _sepSearch, _cmdSearchOptions, _cmdClearKind, _cmdCloseSearch,
-                                  new ToolStripSeparator(), _thumbsButton, _cmdEveryday, new ToolStripSeparator(), _cmdMore, _cmdPreview]);
+                                  new ToolStripSeparator(), _thumbsButton, _cmdEveryday, new ToolStripSeparator(), _cmdMore, _cmdPreview, _cmdRShare]);
+
+        _commands.KeyboardBack += ReturnFocus;
 
         // Navigation buttons left of the address bar.
         _nav.Dock = DockStyle.Left;
@@ -331,7 +339,7 @@ internal sealed partial class MainForm
             // Everything leaves "every file in", keeping what's typed, and its thumbnails if the files showed as them.
             bool thumbs = _zapThumbs && _search.TextLength > 0 && !(_app.Settings.ThumbnailSize > 0);
             ExitZap(rerun: false);
-            if (thumbs) SetViewMode(_lastThumbSize);
+            if (thumbs) SetViewMode(s_lastThumbSize);
         }
         SetScope(selection: false, openFolder: click == SearchScope.Click.ToFolder);
         _app.Tried(GettingStarted.Everything);
@@ -409,6 +417,7 @@ internal sealed partial class MainForm
     /// <summary>Explorer's own "New" menu (Folder, Shortcut, Text Document...) under the New button; a library's too.</summary>
     void ShowNewMenu()
     {
+        bool keyboard = _commands.GiveKeyboardBack(); // to the folder: what is made there is named in place
         if (!ExplorerShown || !CommandBarRules.CanMakeFolderIn(_explorer.CurrentPath, _explorer.CurrentParsingName)) return;
         string folder = _explorer.CurrentPath ?? _explorer.CurrentParsingName!;
         var b = _cmdNew.Bounds;
@@ -418,7 +427,7 @@ internal sealed partial class MainForm
         {
             // The bar can't see this menu open (it isn't a WinForms drop-down), so it is told.
             bool shown = false;
-            _commands.WhileMenuShows(() => shown = ShellContextMenu.ShowNewMenu(this, folder, view, pt));
+            _commands.WhileMenuShows(() => shown = ShellContextMenu.ShowNewMenu(this, folder, view, pt, keyboard));
             if (!shown) CmdNewFolder();
         }
         finally
@@ -504,7 +513,30 @@ internal sealed partial class MainForm
     void CmdShare()
     {
         if (ExplorerShown) _explorer.InvokeVerbOnSelection("Windows.ModernShare");
-        else ShellContextMenu.InvokeVerb(this, SelectedPaths(500), "Windows.ModernShare");
+        else ShellContextMenu.InvokeVerb(this, SelectedPathsFor("Share", SelectionLimits.Share), "Windows.ModernShare");
+    }
+
+    /// <summary>RShare's window with the QR code, with what is selected on the phone's list; chosen again, the new selection is added.</summary>
+    void OpenRShare()
+    {
+        const int max = PhoneServer.MaxOffers + 1; // one more than the list holds: it says then that there are too many, and takes none
+        OpenRShare(_browsing ? _explorer.CurrentPath : null, ExplorerShown ? _explorer.GetSelectedPaths(max) : SelectedPaths(max));
+    }
+
+    /// <summary>
+    /// RShare's window with files chosen elsewhere (File Explorer's Send to › RShare). What the phone sends is saved beside
+    /// them: that is the folder the user had open there.
+    /// </summary>
+    internal void OpenRShare(IReadOnlyList<string> files) => OpenRShare(files.Count > 0 ? Path.GetDirectoryName(files[0]) : null, files);
+
+    void OpenRShare(string? folder, IReadOnlyList<string> files)
+    {
+        if (Program.IsElevated()) // nothing may listen on the network with an administrator's rights
+        {
+            MessageBox.Show(this, PhoneServer.NotAsAdministrator, "RShare", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        PhoneTransferForm.Open(this, _commands.RectangleToScreen(_cmdRShare.Bounds), folder, files);
     }
 
     void CloseSearch()
@@ -635,24 +667,7 @@ internal sealed partial class MainForm
     /// </summary>
     void AcceptDropsOnAddress()
     {
-        // The rule's answer for the drag and segment it was last worked out for: worked out again only when the pointer
-        // reaches another segment, not on every move (a drag can carry thousands of files).
-        IReadOnlyList<string>? ruleDragged = null;
-        string? ruleFolder = null;
-        bool refused = false;
-        ShellDragDrop.AcceptDrops(_breadcrumb, (screen, readDragged) =>
-        {
-            if (_breadcrumb.FolderAt(screen) is not { } folder) return null;
-            var dragged = readDragged();
-            if (dragged.Count == 0 && _draggingOut is { } own) dragged = own; // the results' own drag, if its data said nothing
-            if (!ReferenceEquals(dragged, ruleDragged) || folder != ruleFolder)
-            {
-                (ruleDragged, ruleFolder) = (dragged, folder);
-                // A library (Documents) puts files in its save folder, which is often where they already are.
-                refused = dragged.Count > 0 && DropRules.Refused(dragged, ShellDragDrop.FileSystemFolder(folder) ?? folder);
-            }
-            return refused ? null : folder;
-        },
+        ShellDragDrop.AcceptDrops(_breadcrumb, (screen, readDragged) => UnlessRefused(_breadcrumb.FolderAt(screen), readDragged),
         dropSpot: spot =>
         {
             if (spot is { } screen) _breadcrumb.ShowDropHighlight(screen);
@@ -661,7 +676,7 @@ internal sealed partial class MainForm
         dragEnded: () =>
         {
             _breadcrumb.ClearDropHighlight();
-            (ruleDragged, ruleFolder) = (null, null); // the paths aren't kept after the drag
+            ForgetDropRule();
         });
     }
 
@@ -669,6 +684,7 @@ internal sealed partial class MainForm
     {
         if (HandleTitleBarMessage(ref m)) return;
         if (HandleAppCommand(ref m)) return;
+        if (MenuKey.Handle(ref m, _commands)) return;
         if (ShellContextMenu.HandleMenuMessage(ref m)) return; // Explorer's New menu fills its submenu on WM_INITMENUPOPUP
         if (HandleClipboardMessage(ref m)) return;
         base.WndProc(ref m);
@@ -755,7 +771,7 @@ internal sealed partial class MainForm
                 int sz = size;
                 // A size zoomed between them (Ctrl+wheel) counts as Large, as the menu bar's View shows it (SyncMenus).
                 bool on = thumb == sz || sz == 160 && thumb > 0 && thumb is not (256 or 96);
-                _cmdView.DropDownItems.Add(new ToolStripMenuItem(title, null, (_, _) => SetViewMode(sz)) { Checked = on, ShortcutKeyDisplayString = $"Ctrl+Shift+{digit}" });
+                _cmdView.DropDownItems.Add(new ToolStripMenuItem(title, null, (_, _) => ChooseViewMode(sz)) { Checked = on, ShortcutKeyDisplayString = $"Ctrl+Shift+{digit}" });
             }
         }
         _cmdView.DropDownItems.Add(new ToolStripSeparator());
@@ -823,6 +839,8 @@ internal sealed partial class MainForm
         if (explorer) { _list.Visible = false; _grid.Visible = false; }
         else if (_cutPathsStale) QueueClipboardRefresh(); // what is cut wasn't read while the folder view showed
         if (!explorer) _tab.ForwardSearch = null; // results showing are a newer page than the search Back closed
+        _miOpenPath.Enabled = !explorer; // about results, and the folder view hides those
+        UpdateExportCommands();
         UpdateNavButtons(explorer);
         UpdateSearchPlaceholder();
         UpdateCommandStates();
@@ -901,14 +919,18 @@ internal sealed partial class MainForm
 
     // ---- navigation ---------------------------------------------------------------------------
 
-    /// <summary>Opens a folder (or "shell:"/virtual location) in the Explorer view; optionally selects an item in it.</summary>
+    /// <summary>
+    /// Opens a folder (or "shell:"/virtual location) in the Explorer view; optionally selects an item in it. One on another
+    /// computer that doesn't answer at once opens when it does, and the status bar says so meanwhile (ExplorerHost.Waiting.cs).
+    /// </summary>
     public bool BrowseTo(string location, string? select = null, SearchPage? leavingPage = null)
     {
         if (string.IsNullOrWhiteSpace(location)) { GoHome(); return true; }
+        _addressLookups.Drop(); // a typed name still being looked for no longer opens
         if (!_explorer.IsHandleCreated) _ = _explorer.Handle; // create the shell view even while hidden
         if (!_explorer.Navigate(location, select, leavingPage))
         {
-            _statusRight.Text = $"Can't open \"{location.Trim()}\"";
+            _statusRight.Text = _explorer.WaitingNote ?? $"Can't open \"{location.Trim()}\"";
             return false;
         }
         return true;
@@ -926,7 +948,7 @@ internal sealed partial class MainForm
         // Back or Forward came to a folder with a search over it: the search shows again (below, once the folder is set up).
         var arrival = ArriveAtPage(tab);
         // Each folder gets a new view, with Windows' own drop target: copying is made its first choice too.
-        BeginInvoke(() => { if (tab.Explorer.IsHandleCreated) ShellDragDrop.CopyFirstInside(tab.Explorer.Handle); });
+        BeginInvoke(() => { if (tab.Explorer.IsHandleCreated) ShellDragDrop.CopyFirstInside(tab.Explorer.Handle, folderNamed: tab.Explorer.FolderNamed); });
         if (tab != _tab)
         {
             // A tab in the background moved on by itself (its folder was deleted, say): only its name and icon change.
@@ -935,15 +957,10 @@ internal sealed partial class MainForm
             return;
         }
         _addressLookups.Drop(); // another folder opened: a typed address still being looked for no longer opens
-        bool wasBrowsing = _browsing;
+        // Words already in the box stay, looked for in this folder (below): a new window's first folder opens under the
+        // search it was started with ("RockPreview.exe invoice"). A folder the user opens leaves the search first (OpenFolder).
         _browsing = true;
         if (_zapActive) ExitZap(rerun: false);
-        if (_search.TextLength > 0 && !wasBrowsing)
-        {
-            _suppress = true;
-            _search.Clear();
-            _suppress = false;
-        }
         _app.Settings.LastLocation = _explorer.CurrentParsingName ?? "";
         // As File Explorer does: a folder opened goes into Windows' recent items (Home, the taskbar's jump list).
         if (_explorer.CurrentPath is { Length: > 0 } opened && !_app.IsDemo)
@@ -981,8 +998,9 @@ internal sealed partial class MainForm
     /// </summary>
     bool OpenAddress(string text)
     {
-        string typed = text.Trim();
+        string typed = AddressCommand.Backslashes(text.Trim());
         _addressLookups.Drop(); // a display-name lookup still going answers too late now
+        _explorer.StopWaiting(); // so does a computer asked for a folder before
         if (typed.Length == 0) { GoHome(); return true; }
         // What the bar itself shows for the open folder means that folder, so Enter on it keeps the folder open; the
         // Desktop's is just "Desktop", which would otherwise open a folder of that name inside the Desktop. With results
@@ -999,14 +1017,40 @@ internal sealed partial class MainForm
         string expanded = Environment.ExpandEnvironmentVariables(typed.Trim('"'));
         // A folder or file in the open folder, by its name ("Reference", "notes.txt"), before one of the same name on
         // the desktop (the shell takes a bare name as the desktop's).
-        if (folder != null && !Path.IsPathRooted(expanded) && expanded.IndexOfAny(Path.GetInvalidPathChars()) < 0 && !expanded.Contains(':'))
+        string? inside = folder != null && !Path.IsPathRooted(expanded) && expanded.IndexOfAny(Path.GetInvalidPathChars()) < 0 && !expanded.Contains(':')
+            ? Path.Combine(folder, expanded) : null;
+        if (!NetworkPlaces.MayKeepWaiting(inside ?? expanded)) return OpenTyped(LookFor(inside, expanded), inside, typed, expanded, folder);
+        // On another computer: looked for off the window's thread, as it may not answer.
+        var tab = _tab;
+        return _explorer.WhenItAnswers(inside ?? expanded, () => ExplorerHost.Reaches(inside ?? expanded) ? new TypedName(LookFor(inside, expanded)) : null, (found, late) =>
         {
-            string inside = Path.Combine(folder, expanded);
-            if (Directory.Exists(inside)) return RememberTyped(inside, OpenFolder(inside)); // the full path: the name means this folder only here
-            if (File.Exists(inside)) return StartAddress(new AddressCommand.Run(inside, "", folder), typed, quiet: false);
-        }
-        if (ShellNative.CanParse(expanded) || ShellNative.CanParse(expanded + (expanded.Length == 2 && expanded[1] == ':' ? "\\" : "")))
-            return RememberTyped(typed, OpenFolder(typed));
+            if (!late) return OpenTyped(found.Names, inside, typed, expanded, folder);
+            if (IsDisposed) return false;
+            if (tab != _tab) // another tab shows now: it opens in the one it was typed in
+                return found.Names is Typed.Folder or Typed.Place && tab.Explorer.Navigate(found.Names == Typed.Folder ? inside! : typed);
+            bool opened = OpenTyped(found.Names, inside, typed, expanded, folder);
+            if (opened && !_search.ContainsFocus) FocusList(); // as Enter does, unless the user went on to search
+            return opened;
+        }) ?? false; // not yet: it opens when it answers, or the status bar says that it doesn't
+    }
+
+    /// <summary>What a typed address names: a folder or a file inside the open folder, a place Windows knows, or none of these.</summary>
+    enum Typed { Nothing, Folder, File, Place }
+    sealed record TypedName(Typed Names);
+
+    /// <summary>Looks for what was typed on the disk: <paramref name="inside"/> the open folder, else as a place of its own.</summary>
+    static Typed LookFor(string? inside, string expanded)
+        => inside != null && Directory.Exists(inside) ? Typed.Folder
+            : inside != null && File.Exists(inside) ? Typed.File
+            : ShellNative.CanParse(expanded) || ShellNative.CanParse(expanded + (expanded.Length == 2 && expanded[1] == ':' ? "\\" : "")) ? Typed.Place
+            : Typed.Nothing;
+
+    /// <summary>Opens or runs what was typed, now that it is known what it names.</summary>
+    bool OpenTyped(Typed what, string? inside, string typed, string expanded, string? folder)
+    {
+        if (what == Typed.Folder) return RememberTyped(inside!, OpenFolder(inside!)); // the full path: the name means this folder only here
+        if (what == Typed.File) return StartAddress(new AddressCommand.Run(inside!, "", folder), typed, quiet: false);
+        if (what == Typed.Place) return RememberTyped(typed, OpenFolder(typed));
         // A program Windows finds by its name ("cmd", "notepad notes.txt", "code .") starts at once, as before.
         var run = AddressCommand.Parse(typed, folder);
         if (run is { } program && IsKnownProgram(program.File)) return StartAddress(program, typed, quiet: false);
@@ -1048,13 +1092,14 @@ internal sealed partial class MainForm
     }
 
     /// <summary>A program Windows finds by its name: in its own folders or PATH (with PATHEXT's extensions), or registered
-    /// under App Paths (as many installed programs are).</summary>
+    /// under App Paths (as many installed programs are). PATH's folders on other computers are left to Windows, which
+    /// looks there when it starts the program: one that doesn't answer would keep the window waiting for every name typed.</summary>
     static bool IsKnownProgram(string file)
     {
         if (file.Length == 0 || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
         string? path = Environment.GetEnvironmentVariable("PATH");
         var folders = new List<string> { Environment.SystemDirectory, Environment.GetFolderPath(Environment.SpecialFolder.Windows) };
-        if (path != null) folders.AddRange(path.Split(';').Select(Environment.ExpandEnvironmentVariables));
+        if (path != null) folders.AddRange(path.Split(';').Select(Environment.ExpandEnvironmentVariables).Where(f => !NetworkPlaces.MayKeepWaiting(f)));
         if (AddressCommand.FindsProgram(file, folders, Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")) return true;
         string key = @"Software\Microsoft\Windows\CurrentVersion\App Paths\" + (Path.HasExtension(file) ? file : file + ".exe");
         try
@@ -1092,6 +1137,7 @@ internal sealed partial class MainForm
     {
         try
         {
+            if (DesktopShell.Needed && DesktopShell.Open(run.File, run.Arguments, run.WorkingFolder)) { SyncAddress(); return true; }
             var psi = new System.Diagnostics.ProcessStartInfo(run.File) { UseShellExecute = true, Arguments = run.Arguments };
             if (run.WorkingFolder != null) psi.WorkingDirectory = run.WorkingFolder;
             System.Diagnostics.Process.Start(psi)?.Dispose();
@@ -1148,8 +1194,8 @@ internal sealed partial class MainForm
         }
     }
 
-    /// <summary>A folder the user chose to open (address bar, breadcrumb, results, menus): shown as the folder.</summary>
-    bool OpenFolder(string location, string? select = null)
+    /// <summary>A folder the user chose to open (address bar, breadcrumb, results, menus, -path): shown as the folder.</summary>
+    public bool OpenFolder(string location, string? select = null)
     {
         // The search left goes into Back with the folder it showed over (taken before the box empties).
         var page = CaptureSearchPage(opened: select ?? location);
@@ -1220,7 +1266,7 @@ internal sealed partial class MainForm
         string? location = _browsing ? _explorer.CurrentPath ?? _explorer.CurrentParsingName : null;
         try
         {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", location is null ? "" : "\"" + location + "\"") { UseShellExecute = true })?.Dispose();
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(DesktopShell.ExplorerPath, location is null ? "" : "\"" + location + "\"") { UseShellExecute = true })?.Dispose();
         }
         catch (Exception ex)
         {
@@ -1243,9 +1289,10 @@ internal sealed partial class MainForm
 
     /// <summary>
     /// Opens where File Explorer opens its new windows and tabs (Folder Options' "Open File Explorer to"): Home, This PC,
-    /// Downloads or OneDrive. Home when that place doesn't open (no OneDrive on this PC, say).
+    /// Downloads or OneDrive. Home when that place doesn't open (no OneDrive on this PC, say). A search showing is left,
+    /// except as the window opens (<paramref name="opening"/>): it was started with those words.
     /// </summary>
-    void GoToStartPlace()
+    void GoToStartPlace(bool opening = false)
     {
         string? where = ExplorerStartPlace() switch
         {
@@ -1257,11 +1304,12 @@ internal sealed partial class MainForm
         if (where is not null)
         {
             var page = CaptureSearchPage();
-            LeaveResults();
+            if (!opening) LeaveResults();
             if (!_explorer.IsHandleCreated) _ = _explorer.Handle; // create the shell view even while hidden
             if (_explorer.Navigate(where, leavingPage: page)) return; // not BrowseTo: a place that isn't there says nothing, Home just opens
         }
-        GoHome();
+        if (!opening) GoHome();
+        else if (!BrowseTo(HomeLocation)) BrowseTo(ThisPcLocation);
     }
 
     /// <summary>File Explorer's "Open File Explorer to", read each time (it can change while the app runs); Home when it can't be read.</summary>
@@ -1286,24 +1334,31 @@ internal sealed partial class MainForm
     }
 
     /// <summary>Opens the last folder (or where File Explorer opens) when the window starts, like File Explorer.</summary>
-    void OpenStartLocation()
+    void OpenStartLocation() => OpenFirst(_explorerStart ? _explorerLocation : _app.Settings.LastLocation);
+
+    /// <summary>A window's or a tab's first folder: this one, or where File Explorer opens when there is none or it doesn't open.</summary>
+    void OpenFirst(string? location)
     {
-        if (_explorerStart)
-        {
-            if (_explorerLocation is { Length: > 0 } where && BrowseTo(where)) return;
-            GoToStartPlace();
-            return;
-        }
-        string last = _app.Settings.LastLocation;
-        if (last.Length > 0 && BrowseTo(last)) return;
-        GoToStartPlace();
+        if (location is not { Length: > 0 }) GoToStartPlace(opening: true);
+        else if (!BrowseTo(location)) _explorer.Meanwhile(() => GoToStartPlace(opening: true)); // the status bar goes on saying why
+        ShowStartPlaceMeanwhile();
     }
 
-    partial void SyncNavTreeCore(string location);
-
-    void SyncNavTree()
+    /// <summary>
+    /// A window or tab whose first folder is on a computer that hasn't answered yet shows where File Explorer opens, rather
+    /// than nothing: the folder still opens over it when it answers.
+    /// </summary>
+    void ShowStartPlaceMeanwhile()
     {
-        if (_explorer.CurrentParsingName is { } location) SyncNavTreeCore(location);
+        if (_explorer.Waiting && !_explorer.HasLocation) _explorer.Meanwhile(() => GoToStartPlace(opening: true));
+    }
+
+    partial void SyncNavTreeCore(string location, byte[]? idList);
+
+    /// <summary>Highlights the open folder in the navigation pane; <paramref name="idList"/>: see <see cref="NavigationTree.SelectFolder"/>.</summary>
+    void SyncNavTree(byte[]? idList = null)
+    {
+        if (_explorer.CurrentParsingName is { } location) SyncNavTreeCore(location, idList);
     }
 
     void FocusAddress()
@@ -1312,14 +1367,15 @@ internal sealed partial class MainForm
         _breadcrumb.BeginEdit();
     }
 
+    /// <summary>After typing an address was given up (Escape): the keyboard goes back to where it was when the typing began.</summary>
+    void ReturnFocusFromAddress() => ReturnFocus(_breadcrumb.FocusBeforeEdit);
+
     /// <summary>
-    /// After typing an address was given up (Escape): the keyboard goes back to the window that had it when the typing
-    /// began (the folder view, the navigation pane, the results, the search box), if it is still there and shown;
-    /// otherwise to the files.
+    /// The keyboard goes back to the window that had it <paramref name="before"/> (the folder view, the navigation pane,
+    /// the results, the search box), if it is still there and shown; otherwise to the files.
     /// </summary>
-    void ReturnFocusFromAddress()
+    void ReturnFocus(IntPtr before)
     {
-        IntPtr before = _breadcrumb.FocusBeforeEdit;
         try
         {
             if (before != IntPtr.Zero && before != _address.Handle && IsWindow(before) && IsChild(Handle, before)
@@ -1349,8 +1405,8 @@ internal sealed partial class MainForm
     /// <summary>Folders open inside Rock Preview; files open with their default app.</summary>
     void OpenSelectedOrBrowse()
     {
-        var paths = SelectedPaths(1000);
-        if (paths.Count == 1 && Directory.Exists(paths[0]))
+        var paths = SelectedPathsFor("Open", SelectionLimits.Open);
+        if (paths.Count == 1 && SelectedResultFolders(1).Count == 1)
         {
             OpenFolder(paths[0]);
             _app.RecordRuns(paths);
@@ -1398,11 +1454,20 @@ internal sealed partial class MainForm
     {
         if (_zapActive) return ZapFilter();
         if (_useSelScope && _selScope.Count > 0)
-            return _selScope.Count == 1 ? Quote(WithSlash(_selScope[0])) : "<" + string.Join(" | ", _selScope.Select(f => Quote(WithSlash(f)))) + ">";
+        {
+            var scopes = _selScope.Select(f => Quote(WithSlash(IndexedName(f)))).ToList();
+            return scopes.Count == 1 ? scopes[0] : "<" + string.Join(" | ", scopes) + ">";
+        }
         if (SearchFolder is { } folder)
-            return Quote(WithSlash(folder));
+            return Quote(WithSlash(IndexedName(folder)));
         return null;
     }
+
+    /// <summary>
+    /// The folder as the index names it, which is how its files are found: a folder on a SUBST drive, on the second letter
+    /// mapped to a share or behind a link is in the index under the folder it stands for.
+    /// </summary>
+    string IndexedName(string folder) => _app.CoverageOf(folder)?.IndexedAs ?? folder;
 
     static string WithSlash(string folder) => folder.EndsWith('\\') ? folder : folder + "\\";
     static string Quote(string s) => "\"" + s + "\"";
@@ -1426,12 +1491,15 @@ internal sealed partial class MainForm
             return;
         }
         bool on = !ThumbnailMode;
-        SetViewMode(on ? _lastThumbSize : 0);
+        SetViewMode(on ? s_lastThumbSize : 0);
         if (on) _app.Tried(GettingStarted.Thumbnails);
         FocusFiles(); // not FocusList: with nothing selected it would select the first file (and preview it)
     }
 
-    /// <summary>The folders "every file in..." covers: the open folder, or the folders selected in the results.</summary>
+    /// <summary>
+    /// The folders "every file in..." covers: the open folder, or the folders selected in the results (one more than
+    /// <see cref="MaxScopeFolders"/> when there are too many).
+    /// </summary>
     List<string> ZapTargets()
     {
         var roots = new List<string>();
@@ -1440,7 +1508,7 @@ internal sealed partial class MainForm
             if (_explorer.CurrentPath is { } folder) roots.Add(folder);
             return roots;
         }
-        foreach (var p in SelectedPaths(64)) if (Directory.Exists(p)) roots.Add(p.TrimEnd('\\').Length == 2 ? p : p.TrimEnd('\\'));
+        foreach (var p in SelectedResultFolders(MaxScopeFolders + 1)) roots.Add(p.TrimEnd('\\').Length == 2 ? p : p.TrimEnd('\\'));
         if (roots.Count == 0 && _browsing && _explorer.CurrentPath is { } open) roots.Add(open);
         return roots;
     }
@@ -1461,23 +1529,28 @@ internal sealed partial class MainForm
         }
 
         // Home: the files opened lately, as Home lists them under Recent.
-        List<string>? recent = ExplorerShown && AtHome ? ReadRecentFiles() : null;
-        var roots = recent != null ? [] : ZapTargets();
-        if (roots.Count == 0 && recent == null)
+        bool recent = ExplorerShown && AtHome;
+        var roots = recent ? [] : ZapTargets();
+        if (roots.Count == 0 && !recent)
         {
             MessageBox.Show(this, "Open a folder, or select folders in the results, to see every file in it at once.",
                 "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+        if (roots.Count > MaxScopeFolders)
+        {
+            MessageBox.Show(this, $"Every file can be shown for up to {MaxScopeFolders} folders at once. Select fewer folders.",
+                "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         _zapRoots = roots;
-        _tab.ZapRecent = recent;
-        _zapLabel = recent != null ? "Recent files" : ZapLabel(roots);
+        _zapLabel = recent ? "Recent files" : ZapLabel(roots);
         // The files come in the order the folder showed them (newest first in Downloads, say), not the last search's.
         // A folder whose order can't be read (the view not ready, or a column of its own) shows by name, as Windows
         // does by default, rather than in the tab's last order. Home's recent files keep the tab's order (newest first).
         _sortBeforeZap = (_sort, _desc);
         _sortFromFolder = ExplorerShown ? _explorer.CurrentSort() : null;
-        if (ExplorerShown && recent == null) _sortFromFolder ??= (SortKey.Name, false);
+        if (ExplorerShown && !recent) _sortFromFolder ??= (SortKey.Name, false);
         if (_sortFromFolder is { } folderSort)
         {
             (_sort, _desc) = folderSort;
@@ -1486,7 +1559,8 @@ internal sealed partial class MainForm
         }
         _zapActive = true;
         _zapThumbs = thumbs;
-        if (recent == null) ChooseZapSource(roots); // the index, or the disk when the index doesn't have the folders
+        if (recent) ReadRecentFiles();
+        else ChooseZapSource(roots); // the index, or the disk when the index doesn't have the folders
         if (thumbs) _app.Tried(GettingStarted.Thumbnails);
         _suppress = true;
         _search.Clear(); // the search box now filters inside the zapped files
@@ -1509,7 +1583,7 @@ internal sealed partial class MainForm
         _zapActive = false;
         _zapThumbs = false;
         _zapRoots = [];
-        _tab.ZapRecent = null;
+        ForgetRecentFiles(_tab);
         DisposeListing(_tab);
         _tab.ZapSearchRoots = [];
         _tab.FolderBarDismissedFor = null;
@@ -1605,15 +1679,48 @@ internal sealed partial class MainForm
     bool AtHome => _browsing && _explorer.CurrentPath == null
                    && (_explorer.CurrentParsingName?.Contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903", StringComparison.OrdinalIgnoreCase) ?? false);
 
-    /// <summary>The files opened lately (Windows' Recent folder), newest first.</summary>
-    static List<string> ReadRecentFiles() => RecentFiles.Read(Environment.GetFolderPath(Environment.SpecialFolder.Recent),
-        lnk => Shortcuts.Read(lnk)?.Path, File.Exists);
+    /// <summary>
+    /// "Every file in" Home: the files opened lately (Windows' Recent folder, a shortcut to each), newest first. Read off
+    /// the window's thread, as there can be hundreds and some may point to a slow drive; the view says it is looking for
+    /// them until they are known. A file on the network isn't asked after, since the wait can be long: the index, which
+    /// shows only the files it has, answers for it.
+    /// </summary>
+    void ReadRecentFiles()
+    {
+        var tab = _tab;
+        tab.ZapRecent = [];
+        tab.ReadingRecent = true;
+        int read = ++tab.RecentRead;
+        Task.Run(() => RecentFiles.Read(Environment.GetFolderPath(Environment.SpecialFolder.Recent),
+                lnk => Shortcuts.Read(lnk)?.Path, p => NetworkPlaces.IsOnNetwork(p) || File.Exists(p)))
+            .ContinueWith(t =>
+            {
+                if (tab.RecentRead != read) return; // left meanwhile, or read again
+                tab.ReadingRecent = false;
+                tab.ZapRecent = t.IsCompletedSuccessfully ? t.Result : [];
+                // In the window the tab is in by now (it can move to another).
+                if (tab.Window is not { IsDisposed: false } window || !window._tabs.Contains(tab)) return;
+                if (tab == window._tab && window.Visible) window.RunSearch(SearchReason.NewQuery);
+                else tab.Stale = tab.StaleNewQuery = true;
+            }, CancellationToken.None, TaskContinuationOptions.None, _ui);
+    }
+
+    /// <summary>The tab no longer shows Home's recent files: a read still under way is ignored.</summary>
+    static void ForgetRecentFiles(FolderTab tab)
+    {
+        tab.RecentRead++;
+        tab.ReadingRecent = false;
+        tab.ZapRecent = null;
+    }
 
     string ZapFilter()
     {
-        // Home's recent files: each by its folder and name.
+        // Home's recent files: each by its folder (as the index names it) and its name.
         if (_tab.ZapRecent is { } recent)
-            return "file: " + RecentFiles.Filter(recent) + (_app.Settings.EverydayFilesOnly ? " " + _app.Settings.Everyday.Filter : "");
+        {
+            var files = recent.Select(p => Path.GetDirectoryName(p) is { } folder ? WithSlash(IndexedName(folder)) + Path.GetFileName(p) : p).ToList();
+            return "file: " + RecentFiles.Filter(files) + (_app.Settings.EverydayFilesOnly ? " " + _app.Settings.Everyday.Filter : "");
+        }
         bool deep = _app.Settings.ZapIncludeSubfolders;
         // The names the index (or the tab's listing) has the folders under: a SUBST drive's folder is under its target.
         var roots = _tab.ZapSearchRoots.Count > 0 ? _tab.ZapSearchRoots : _zapRoots;

@@ -349,8 +349,8 @@ public static class ContentPresentation
         string r = reason.Trim().TrimEnd('.');
         foreach (var lead in new[] { "Paused ", "while " })
             if (r.StartsWith(lead, StringComparison.OrdinalIgnoreCase)) r = r[lead.Length..].TrimStart();
-        int cut = r.IndexOfAny([':', ';', ',']);
-        if (cut > 0) r = r[..cut];
+        int cut = r.IndexOfAny([':', ';', ',', '(']);
+        if (cut > 0) r = r[..cut].TrimEnd();
         return r.Length is > 0 and <= 32 ? r : null;
     }
 

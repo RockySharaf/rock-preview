@@ -35,7 +35,10 @@ public sealed class SearchResults
 {
     public required int[] Ids { get; init; }
     public TimeSpan Elapsed { get; init; }
-    /// <summary>Non-null when the query is invalid (e.g. bad regex); Ids is then empty.</summary>
+    /// <summary>
+    /// Non-null when the query is invalid (e.g. bad regex) or its regex is too slow; Ids is then empty. With Ids: a few
+    /// names the regex took too long on, which weren't checked.
+    /// </summary>
     public string? Error { get; init; }
     /// <summary>How many of the first Ids matched by name (then come those matched only inside files); -1 when no plain word looked inside files.</summary>
     public int NameMatches { get; init; } = -1;
@@ -165,6 +168,11 @@ public interface IIndexManager : IDisposable
     /// network, FAT and exFAT drives), though <see cref="UsesService"/> is false then too.
     /// </summary>
     bool ScansInsteadOfReading => false;
+    /// <summary>
+    /// One of the drives <see cref="ScansInsteadOfReading"/> is about has no change journal, so each start reads all of it
+    /// again. The others only catch up on what changed while the app was closed. False until a drive was read once.
+    /// </summary>
+    bool ReadsDrivesAgain => false;
     /// <summary>
     /// The run under way has begun to plan its roots, so whether the service's pipe answered is known or being found out
     /// (<see cref="UsesService"/>). False from a start until then: that run will see a pipe that answers by now.

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -165,6 +166,55 @@ internal sealed class ReadOnlyComStream : IStream, IDisposable
 }
 
 /// <summary>
+/// The previewers not to start again while Rock Preview runs. They load on the window's own thread, which answers nothing
+/// until they are done. A file whose previewer was slow, or took its time to fail, isn't given to it again; after two such
+/// files in a row, or when it can't be started at all, no other file is either, until one loads quickly.
+/// </summary>
+internal sealed class HandlerMemory
+{
+    /// <summary>Loads that take this long are slow. A failure this quick costs nothing: the file may be tried again.</summary>
+    internal const long SlowMs = 4000, QuickFailureMs = 300;
+    private const int InARow = 2, MaxFiles = 1000;
+
+    /// <summary>What was seen since Rock Preview started.</summary>
+    public static readonly HandlerMemory Session = new();
+
+    private readonly Dictionary<Guid, (int Count, string Why)> _handlers = new();
+    private readonly Dictionary<string, string> _files = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>How giving a file to a previewer ended. Not for one that was busy: that passes.</summary>
+    /// <param name="started">False when the previewer could not be created.</param>
+    public void Note(Guid handler, string path, bool started, bool loaded, long ms)
+    {
+        if (!loaded && ms < QuickFailureMs) return;
+        lock (_files)
+        {
+            if (loaded && ms < SlowMs)
+            {
+                _handlers.Remove(handler);
+                _files.Remove(path);
+                return;
+            }
+            string what = !started ? "could not be started" : !loaded ? "could not show " : "was slow with ";
+            int count = started && _handlers.TryGetValue(handler, out var before) ? before.Count + 1 : started ? 1 : InARow;
+            _handlers[handler] = (count, started ? what + "the last files" : what);
+            if (_files.Count >= MaxFiles) _files.Clear();
+            _files[path] = started ? what + "this file" : what;
+        }
+    }
+
+    /// <summary>Why the file should not be given to its previewer again ("was slow with this file"); null when it may be.</summary>
+    public string? WhyNot(Guid handler, string path)
+    {
+        lock (_files)
+        {
+            if (_files.TryGetValue(path, out string? why)) return why;
+            return _handlers.TryGetValue(handler, out var seen) && seen.Count >= InARow ? seen.Why : null;
+        }
+    }
+}
+
+/// <summary>
 /// WinForms host for a shell IPreviewHandler (Office, Outlook, Visio, PowerToys, Adobe…). Must live on the UI STA
 /// thread. Tries out-of-process activation first (prevhost.exe surrogate, like Explorer), then in-process.
 /// Initialization order: IInitializeWithFile → IInitializeWithStream → IInitializeWithItem.
@@ -190,6 +240,9 @@ internal sealed class PreviewHandlerHost : Control
     public string? LoadedPath { get; private set; }
     public string? Error { get; private set; }
 
+    /// <summary>The last Load got its handler (it may still have failed on the file); false when it could not be created.</summary>
+    public bool Started { get; private set; }
+
     /// <summary>The last Load failed because the handler's program answered busy.</summary>
     public bool Busy { get; private set; }
 
@@ -197,19 +250,25 @@ internal sealed class PreviewHandlerHost : Control
     /// <see cref="PreviewHandlerRules.NamedProgram"/>); otherwise null.</summary>
     public string? BusyProgram { get; private set; }
 
-    /// <summary>Creates, initializes and shows the handler. Returns false (and leaves the host empty) on failure.</summary>
-    public bool Load(string path, Guid clsid)
+    /// <summary>
+    /// Creates, initializes and shows the handler. Returns false (and leaves the host empty) on failure. With
+    /// <paramref name="outOfProcess"/> it runs in a process of its own or not at all (see
+    /// <see cref="PreviewResult.HandlerOutOfProcess"/>).
+    /// </summary>
+    public bool Load(string path, Guid clsid, bool outOfProcess = false)
     {
         Unload();
         Error = null;
+        Started = false;
         Busy = false;
         BusyProgram = null;
         if (!IsHandleCreated) CreateControl();
         object? obj = null;
         try
         {
-            obj = Create(clsid, out int localHr, out int inprocHr);
+            obj = Create(clsid, outOfProcess, out int localHr, out int inprocHr);
             if (obj == null) { Error = CreateError(clsid, localHr, inprocHr); return false; }
+            Started = true;
             bool ok = false;
             if (obj is IInitializeWithFile iwf)
             {
@@ -265,7 +324,7 @@ internal sealed class PreviewHandlerHost : Control
     /// and no waits (see <see cref="PreviewHandlerRules.CreateAttempts"/>), so arrowing through a folder of its files
     /// does not stall on each. An object that comes back with a failure code is released.
     /// </summary>
-    private static object? Create(Guid clsid, out int localHr, out int inprocHr)
+    private static object? Create(Guid clsid, bool outOfProcess, out int localHr, out int inprocHr)
     {
         var iid = IID_IUnknown;
         inprocHr = 0;
@@ -284,6 +343,7 @@ internal sealed class PreviewHandlerHost : Control
         else LastBusy.TryRemove(clsid, out _);
         if (localHr == 0 && o != null) return o;
         if (o != null) Release(o);
+        if (outOfProcess) return null;
         inprocHr = CoCreateInstance(ref clsid, IntPtr.Zero, CLSCTX_INPROC_SERVER, ref iid, out o);
         if (inprocHr == 0 && o != null) return o;
         if (o != null) Release(o);

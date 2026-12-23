@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Anything.Core;
+using Anything.Interop;
 using Microsoft.Win32;
 
 namespace Anything;
@@ -17,8 +18,8 @@ namespace Anything;
 /// files), -asuser &lt;SID&gt; (whose choice it is), -launch, -update [-launch] (the app's Update now: the installed copy
 /// updated in place, every choice kept, <see cref="RunUpdate"/>), and for -uninstall: -removedata, -confirmed with -dir (already
 /// asked about that copy, in Settings › About), -portable with those (Settings › About's Remove from this PC: a copy that
-/// isn't installed, whose program stays) and -ownpartdone with -parent &lt;pid&gt; (the user's own part is done: the
-/// elevated half of an uninstall for everyone, which that process waits for).
+/// isn't installed, whose program stays). -ownpartdone with -parent &lt;pid&gt; is the elevated half of an install or
+/// uninstall for everyone: that process waits for it and does the user's own part itself (<see cref="InstallForEveryone"/>).
 /// </summary>
 internal static partial class Setup
 {
@@ -30,6 +31,8 @@ internal static partial class Setup
     /// ones named AppName.
     /// </summary>
     public const string OldShortcutName = "Ultimate File Explorer";
+    /// <summary>The shortcut in File Explorer's Send to menu (<see cref="SendToMenu"/>).</summary>
+    public const string SendToName = "RShare";
     public const string ExeName = "RockPreview.exe";
     const string UninstallKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\RockPreview";
     const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -51,15 +54,15 @@ internal static partial class Setup
         public bool IndexService;     // instant indexing through the Rock Preview service (Windows asks once)
         public bool? CheckForUpdates; // tell the user about new versions; null = leave their choice as it is
         public Anything.Core.Content.ContentMode? Content; // search inside files; null = leave the user's choice as it is
-        public string? AsUser; // the SID of the user who chose in the setup window: an elevated copy writes their choices only for them
+        public string? AsUser; // the SID of the user who chose: another account's elevated copy never does their own part for them
         public bool Launch;
         public bool Background; // an automatic update: the new version starts in the background (the tray), and nothing pops up
         public bool Quiet;
         public bool RemoveData;
         public bool Confirmed; // uninstall: the user already said yes (Settings › About), so don't ask again
         public bool Portable;  // uninstall, with Confirmed: this copy isn't installed; what it set up goes, its program stays
-        public bool OwnPartDone; // uninstall for everyone: the user's own registry part was done before elevating
-        public int ParentPid;    // with OwnPartDone: the copy without rights that waits for this one
+        public bool OwnPartDone; // the elevated half, for everyone: the user's own part is done by the copy that started it
+        public int ParentPid;    // with OwnPartDone: that copy, without rights, which waits for this one
         public bool Auto;   // start installing at once (the elevated copy started for an install for everyone)
 
         public string TargetFolder => string.IsNullOrWhiteSpace(Folder) ? DefaultFolder(AllUsers) : Folder!;
@@ -136,7 +139,7 @@ internal static partial class Setup
             switch (a.TrimStart('-', '/').ToLowerInvariant())
             {
                 case "allusers": o.AllUsers = true; break;
-                case "dir" when i + 1 < args.Count: o.Folder = args[++i]; break;
+                case "dir" when i + 1 < args.Count: o.Folder = FullPath(args[++i]); break;
                 case "desktop": o.DesktopShortcut = true; break;
                 case "runasadmin": o.RunAsAdmin = true; break;
                 case "startwithwindows": o.StartWithWindows = true; break;
@@ -160,6 +163,16 @@ internal static partial class Setup
         return o;
     }
 
+    /// <summary>
+    /// A folder given without its drive is meant from where this copy was started: made whole at once, since the elevated
+    /// half starts somewhere else and Settings › Apps keeps the path.
+    /// </summary>
+    static string FullPath(string folder)
+    {
+        try { return string.IsNullOrWhiteSpace(folder) ? folder : Path.GetFullPath(folder); }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return folder; }
+    }
+
     /// <summary>Runs setup or uninstall; returns the process exit code.</summary>
     public static int Run(IReadOnlyList<string> args)
     {
@@ -169,20 +182,23 @@ internal static partial class Setup
         {
             if (HasSwitch(args, "uninstall")) return RunUninstall(o);
             if (HasSwitch(args, "update")) return RunUpdate(o);
+            // The elevated half must have the rights it was started for (with UAC turned off, "runas" doesn't give them): it
+            // would ask for them again and again. The copy that waits for it says so.
+            if (o.OwnPartDone && !Program.IsElevated()) return NoPermission;
             if (o.Quiet)
             {
                 if (o.AllUsers && !Program.IsElevated())
                 {
-                    // Whoever's password elevates, the choices (search inside files) belong to the user who ran it.
-                    o.AsUser ??= CurrentUserSid();
-                    return Program.RelaunchElevated(o.ToArgs()) ? 0 : 5;
+                    int code = InstallForEveryone(o, _ => { });
+                    if (code != 0) return code == -1 ? NoPermission : code;
                 }
-                Install(o, _ => { });
-                if (o.Launch) LaunchInstalled(o);
+                else Install(o, _ => { });
+                if (o.Launch && !o.OwnPartDone) LaunchInstalled(o);
                 return 0;
             }
-            Application.Run(new SetupForm(o));
-            return 0;
+            using var form = new SetupForm(o);
+            Application.Run(form);
+            return o.OwnPartDone && !form.Installed ? NotInstalled : 0;
         }
         catch (Exception ex) when (o.Quiet)
         {
@@ -191,20 +207,58 @@ internal static partial class Setup
         }
     }
 
+    /// <summary>Exit codes of the elevated half: it was closed without installing, or it didn't get administrator rights.</summary>
+    public const int NotInstalled = 2, NoPermission = 5;
+
     // ---- install ------------------------------------------------------------------------------
+
+    /// <summary>
+    /// An install for everyone, from a copy without administrator rights: a copy Windows elevates does what is for the whole
+    /// PC (the program, the shortcuts, Settings › Apps, the service), then this one does the user's own part (<see
+    /// cref="InstallOwnPart"/>). The elevated copy may run as another account (an administrator's password), whose folders
+    /// and start with Windows aren't the user's. Returns 0, -1 when Windows didn't give permission, or the elevated copy's
+    /// code: it said why, and nothing of the user's has changed.
+    /// </summary>
+    public static int InstallForEveryone(Options o, Action<string> status)
+    {
+        if (FolderProblem(o) is { } problem) throw new InvalidOperationException(problem); // before Windows asks for permission
+        o.AsUser ??= CurrentUserSid(); // the service is to answer this user, whoever's password elevates
+        status("Installing Rock Preview for everyone on this PC...");
+        var args = o.ToArgs();
+        if (!o.Quiet) args.Add("-auto");
+        args.AddRange(["-ownpartdone", "-parent", Environment.ProcessId.ToString()]);
+        int code = Program.RunElevatedAndWait(args);
+        if (code != 0) return code;
+        var older = OlderCopies(o);
+        InstallOwnPart(o);
+        RetireOlderCopies(o, o.TargetExe, older, status);
+        status("Rock Preview is installed.");
+        return 0;
+    }
+
+    /// <summary>Why the chosen folder can't hold an install for everyone, or null (<see cref="SharedProgramFolder"/>).</summary>
+    static string? FolderProblem(Options o) => o.AllUsers ? SharedProgramFolder.Problem(o.TargetFolder, IsThereForEveryone(o)) : null;
+
+    static bool IsThereForEveryone(Options o) => FindInstalled(o.TargetFolder, allUsers: true) is not null;
 
     /// <summary>Copies the program and registers it. Throws with a user-readable message on failure.</summary>
     public static void Install(Options o, Action<string> status)
     {
         string source = Environment.ProcessPath ?? throw new InvalidOperationException("Can't find the setup program.");
         string folder = o.TargetFolder, exe = o.TargetExe;
-        var older = OlderCopies(o); // before this install's Settings › Apps entry takes the place of theirs
+        // Not the user's own part when this is the elevated half, or runs as another account than the one that chose (an
+        // administrator's password): it would change that account instead.
+        bool ownPart = !o.OwnPartDone && (string.IsNullOrEmpty(o.AsUser) || string.Equals(o.AsUser, CurrentUserSid(), StringComparison.OrdinalIgnoreCase));
+        if (FolderProblem(o) is { } problem) throw new InvalidOperationException(problem); // before anything is closed
+        using var held = Program.IsElevated() ? OwnProgram.Hold() : null; // what is copied is what Windows gave the rights to
+        var older = ownPart ? OlderCopies(o) : []; // before this install's Settings › Apps entry takes the place of theirs
 
         status("Closing Rock Preview...");
-        CloseRunning(exe, o.Quiet, anyFolder: true, again: "install again", status: status);
+        CloseRunning(exe, o.Quiet, anyFolder: true, exceptPid: o.ParentPid, again: "install again", status: status);
 
         status("Copying Rock Preview...");
-        Directory.CreateDirectory(folder);
+        if (o.AllUsers) SharedProgramFolder.Prepare(folder, IsThereForEveryone(o)); // every account runs it: only administrators change it
+        else Directory.CreateDirectory(folder);
         if (!SamePath(source, exe)) CopyWithRetry(source, exe);
 
         status("Adding shortcuts...");
@@ -233,24 +287,7 @@ internal static partial class Setup
             key.SetValue("EstimatedSize", (int)Math.Min(int.MaxValue, new FileInfo(exe).Length / 1024), RegistryValueKind.DWord);
             key.SetValue("RunAsAdministrator", o.RunAsAdmin ? 1 : 0, RegistryValueKind.DWord);
         }
-        // Start with Windows (the same per-user entry Rock Preview's Options page uses).
-        using (var run = Registry.CurrentUser.CreateSubKey(RunKeyPath))
-        {
-            if (o.StartWithWindows) run.SetValue(RunValue, "\"" + exe + "\" -startup");
-            else if (run.GetValue(RunValue) is string old && PointsInto(old, folder)) run.DeleteValue(RunValue, false);
-        }
-        // New-version notices: the choice made in the setup window (a quiet install without the switch leaves it alone).
-        if (o.CheckForUpdates is bool check) SetCheckForUpdates(check);
-        if (o.Content is { } m) SetContentMode(m, o.AsUser);
-        // Rock Preview instead of File Explorer: on when chosen (now pointing at this copy); unticked in the setup
-        // window turns it off. A quiet install without the switch leaves the user's choice alone.
-        try
-        {
-            if (o.ReplaceExplorer) ExplorerReplacement.Enable(exe);
-            else if (!o.Quiet && ExplorerReplacement.IsEnabled()) ExplorerReplacement.Disable();
-        }
-        catch (Exception) { }
-        SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0, IntPtr.Zero, IntPtr.Zero);
+        if (ownPart) InstallOwnPart(o);
         // Instant indexing: the Rock Preview service, installed once (Windows asks for permission unless setup already runs
         // as administrator). An older one is stopped, replaced and started again (IndexService.NeedsUpdate), so it is
         // always this release: its fixes, and its name and description in Windows' Services list. Declined, the app
@@ -261,18 +298,42 @@ internal static partial class Setup
             status(updateService ? "Updating the instant-indexing service..." : "Turning on instant indexing...");
             try
             {
-                var user = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
-                if (Program.IsElevated()) global::Anything.IndexService.Install(exe, user);
+                // It answers the user who chose, not the administrator whose password elevated this.
+                var user = string.IsNullOrEmpty(o.AsUser) ? System.Security.Principal.WindowsIdentity.GetCurrent().User!
+                                                          : new System.Security.Principal.SecurityIdentifier(o.AsUser);
+                if (Program.IsElevated()) global::Anything.IndexService.Install(user);
                 else Program.RunElevatedAndWait(["-installservice", "-for", user.Value]);
             }
             catch (Exception ex) { Log(ex); }
         }
-        if (older.Count > 0)
-        {
-            status("Removing older copies...");
-            RetireOlderCopies(o, exe, older);
-        }
+        RetireOlderCopies(o, exe, older, status);
         status("Rock Preview is installed.");
+    }
+
+    /// <summary>
+    /// The user's own part of an install, in the current account's registry and settings: start with Windows, new-version
+    /// notices, search inside files, and Rock Preview instead of File Explorer.
+    /// </summary>
+    static void InstallOwnPart(Options o)
+    {
+        // Start with Windows (the same per-user entry Rock Preview's Options page uses).
+        using (var run = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+        {
+            if (o.StartWithWindows) run.SetValue(RunValue, "\"" + o.TargetExe + "\" -startup");
+            else if (run.GetValue(RunValue) is string old && PointsInto(old, o.TargetFolder)) run.DeleteValue(RunValue, false);
+        }
+        // New-version notices: the choice made in the setup window (a quiet install without the switch leaves it alone).
+        if (o.CheckForUpdates is bool check) SetCheckForUpdates(check);
+        if (o.Content is { } m) SetContentMode(m);
+        // Rock Preview instead of File Explorer: on when chosen (now pointing at this copy); unticked in the setup
+        // window turns it off. A quiet install without the switch leaves the user's choice alone.
+        try
+        {
+            if (o.ReplaceExplorer) ExplorerReplacement.Enable(o.TargetExe);
+            else if (!o.Quiet && ExplorerReplacement.IsEnabled()) ExplorerReplacement.Disable();
+        }
+        catch (Exception) { }
+        SHChangeNotify(0x08000000 /* SHCNE_ASSOCCHANGED */, 0, IntPtr.Zero, IntPtr.Zero);
     }
 
     // ---- older copies ---------------------------------------------------------------------------
@@ -311,8 +372,10 @@ internal static partial class Setup
     /// opens this one, and its other shortcuts, Settings › Apps entry and program go. The settings and the index are
     /// shared by every copy, so they stay: the app checks the index when it starts and builds it again if it can't use it.
     /// </summary>
-    static void RetireOlderCopies(Options o, string exe, List<string> older)
+    static void RetireOlderCopies(Options o, string exe, List<string> older, Action<string> status)
     {
+        if (older.Count == 0) return;
+        status("Removing older copies...");
         var current = System.Version.Parse(Version);
         foreach (string folder in older)
         {
@@ -454,7 +517,7 @@ internal static partial class Setup
                 Log(ex);
                 code = 1;
                 if (!o.Background) MessageBox.Show($"Rock Preview couldn't finish updating: {ex.Message}\n\n" +
-                    "It opens again as it is now. Try Update now later, or get the new version from its page on GitHub.",
+                    "It opens again as it is now. Try Help › Check for Updates later, or get the new version from its page on GitHub.",
                     AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -508,25 +571,29 @@ internal static partial class Setup
         {
             if (o.RunAsAdmin)
                 Process.Start(new ProcessStartInfo(o.TargetExe, args) { UseShellExecute = true, Verb = "runas", WorkingDirectory = o.TargetFolder })?.Dispose();
-            else if (Program.IsElevated())
-                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + o.TargetExe + "\"") { UseShellExecute = false })?.Dispose(); // Explorer starts it unelevated
-            else
+            else if (!DesktopShell.Needed)
                 Process.Start(new ProcessStartInfo(o.TargetExe, args) { UseShellExecute = true, WorkingDirectory = o.TargetFolder })?.Dispose();
+            else if (!DesktopShell.Open(o.TargetExe, args, o.TargetFolder, waitMs: 10_000))
+                Process.Start(new ProcessStartInfo(DesktopShell.ExplorerPath, "\"" + o.TargetExe + "\"") { UseShellExecute = false })?.Dispose(); // normal rights too, but no arguments
         }
         catch (Win32Exception) { /* UAC cancelled */ }
     }
 
-    /// <summary>The installed copy (just me first, then everyone); with <paramref name="folder"/>, only the one installed there.</summary>
-    public static Installed? FindInstalled(string? folder = null)
+    /// <summary>
+    /// The installed copy (just me first, then everyone); with <paramref name="folder"/>, only the one installed there, and
+    /// with <paramref name="allUsers"/>, only one for everyone (or only one for just this user).
+    /// </summary>
+    public static Installed? FindInstalled(string? folder = null, bool? allUsers = null)
     {
-        foreach (var (root, allUsers) in new[] { (Registry.CurrentUser, false), (Registry.LocalMachine, true) })
+        foreach (var (root, everyone) in new[] { (Registry.CurrentUser, false), (Registry.LocalMachine, true) })
         {
+            if (allUsers is bool only && only != everyone) continue;
             try
             {
                 using var key = root.OpenSubKey(UninstallKeyPath);
                 if (key?.GetValue("InstallLocation") is string location && File.Exists(Path.Combine(location, ExeName))
                     && (folder is null || SamePath(location, folder)))
-                    return new Installed(allUsers, location, key.GetValue("DisplayVersion") as string ?? "");
+                    return new Installed(everyone, location, key.GetValue("DisplayVersion") as string ?? "");
             }
             catch (Exception) { }
         }
@@ -602,7 +669,9 @@ internal static partial class Setup
     /// registry: folders, drives, This PC and Win+E back to File Explorer, start with Windows, their shortcuts. The rest is
     /// done by a copy Windows elevates, which may run as another account (an administrator's password) and would clean
     /// that account's registry instead. If Windows doesn't give permission, or that copy stops before removing the
-    /// program, this user's part is put back, so nothing points at a program that's gone and nothing half-changes.
+    /// program, this user's part is put back, so nothing points at a program that's gone and nothing half-changes. Their
+    /// settings and search index go last, and from here too: a copy with administrator rights never deletes in a folder
+    /// its user can change (a link put there would have it delete something else).
     /// </summary>
     static int UninstallForEveryone(Options o, string folder, bool removeData)
     {
@@ -618,11 +687,14 @@ internal static partial class Setup
 
         var args = new List<string> { "-uninstall", "-confirmed", "-ownpartdone", "-parent", Environment.ProcessId.ToString(), "-dir", folder };
         if (o.Quiet) args.Add("-quiet");
-        if (removeData) args.Add("-removedata");
-        // Whoever's password elevates, "delete my settings and search index" is about the user who ran it.
+        // Whoever's password elevates, this user's own part is done.
         if (CurrentUserSid() is { } sid) { args.Add("-asuser"); args.Add(sid); }
         int code = Program.RunElevatedAndWait(args);
-        if (code == 0) return 0;
+        if (code == 0)
+        {
+            if (removeData) DeleteUserData();
+            return 0;
+        }
         if (File.Exists(exe)) own.PutBack(exe);
         // The elevated copy told the user why it stopped; a refused or cancelled permission prompt is said here.
         return code == -1
@@ -661,8 +733,9 @@ internal static partial class Setup
             Caption = owner is null ? AppName + " Setup" : AppName,
             Heading = portable ? "Remove Rock Preview from this PC?" : "Uninstall Rock Preview?",
             Text = portable
-                ? "Folders, drives, This PC and Win+E go back to File Explorer, start with Windows is turned off, and the " +
-                  "instant-indexing service is removed unless other accounts on this PC use it too. The program stays in " +
+                ? "Folders, drives, This PC and Win+E go back to File Explorer, start with Windows is turned off, RShare leaves " +
+                  "File Explorer's Send to menu, and the instant-indexing service is removed unless other accounts on this PC " +
+                  "use it too. The program stays in " +
                   $"{folder}: delete {Path.GetFileName(Environment.ProcessPath) ?? ExeName} afterwards. Your files are not affected."
                 : $"Rock Preview will be removed from this PC ({folder}). Your files are not affected.",
             Icon = TaskDialogIcon.Information,
@@ -746,9 +819,9 @@ internal static partial class Setup
         if (warnings.Count > 0) warnings.Add("To remove it, run \"sc delete RockPreviewService\" in a command prompt opened as administrator.");
         if (!keepProgram) (allUsers ? Registry.LocalMachine : Registry.CurrentUser).DeleteSubKeyTree(UninstallKeyPath, throwOnMissingSubKey: false);
 
-        // Only its own data folders ("Rock Preview", with the space, the name before the rename): settings, index, logs; of
-        // the user who asked, not of the administrator whose password elevated it.
-        if (removeData) DeleteUserData(o.AsUser);
+        // Only its own data folders ("Rock Preview", with the space, the name before the rename): settings, index, logs. The
+        // elevated half of an uninstall for everyone isn't told to: the copy that waits for it does.
+        if (removeData) DeleteUserData();
 
         // The program file: deleted now, or (when it is the uninstaller that is running) by a helper started once
         // "was uninstalled" is closed. The folder is removed only if that leaves it empty.
@@ -776,20 +849,20 @@ internal static partial class Setup
     /// What a copy that isn't installed set up in Windows for this user, which deleting its file would leave behind. The
     /// instant-indexing service is its to remove only when it answers this user alone.
     /// </summary>
-    internal sealed record Footprint(bool Takeover, bool StartsWithWindows, ServiceFor Service)
+    internal sealed record Footprint(bool Takeover, bool StartsWithWindows, bool SendTo, ServiceFor Service)
     {
-        public bool Any => Takeover || StartsWithWindows || Service == ServiceFor.OnlyThisUser;
+        public bool Any => Takeover || StartsWithWindows || SendTo || Service == ServiceFor.OnlyThisUser;
     }
 
     /// <summary>
     /// What the copy whose program file is <paramref name="exe"/> (the running one, whatever it is called) set up in
     /// Windows for this user: folders, drives, This PC or Win+E that run that file, a start-with-Windows entry that starts
-    /// it, and whom the instant-indexing service answers (one for the whole PC, which other accounts' copies may use too).
-    /// Reads the registry and asks the service manager: call it off the UI thread.
+    /// it, RShare in the Send to menu, and whom the instant-indexing service answers (one for the whole PC, which other
+    /// accounts' copies may use too). Reads the registry and asks the service manager: call it off the UI thread.
     /// </summary>
     public static Footprint FootprintOf(string exe)
     {
-        bool takeover = false, startup = false;
+        bool takeover = false, startup = false, sendTo = false;
         var service = ServiceFor.NotThisUser;
         try { takeover = ExplorerReplacement.References(exe); } catch (Exception) { }
         try
@@ -798,8 +871,9 @@ internal static partial class Setup
             startup = run is not null && RunValues.Any(name => run.GetValue(name) is string cmd && UninstallRules.RunsProgram(cmd, exe));
         }
         catch (Exception) { }
+        try { sendTo = SendToMenu.Starts(exe); } catch (Exception) { }
         try { service = ServiceForThisUser(); } catch (Exception) { }
-        return new Footprint(takeover, startup, service);
+        return new Footprint(takeover, startup, sendTo, service);
     }
 
     /// <summary>
@@ -844,8 +918,9 @@ internal static partial class Setup
     /// The current account's own part of an uninstall, in its own registry. Folders, drives, This PC and Win+E go back to
     /// File Explorer first, right after the copy closed: while they still run this copy, opening a folder would start it
     /// again. If they still run it afterwards, the uninstall stops before removing anything else, so they never point
-    /// at a program that's gone. Then start with Windows and this account's shortcuts (not with <paramref
-    /// name="keepProgram"/>: the program they open stays). <paramref name="exe"/> is the copy's program file.
+    /// at a program that's gone. Then start with Windows, RShare in the Send to menu, and this account's shortcuts (not
+    /// those with <paramref name="keepProgram"/>: the program they open stays). <paramref name="exe"/> is the copy's
+    /// program file.
     /// </summary>
     static OwnPart RemoveOwnPart(string exe, bool keepProgram = false)
     {
@@ -861,20 +936,21 @@ internal static partial class Setup
                     $"Explorer, then {(keepProgram ? "try again" : "uninstall again")}.");
         }
         var startup = RemoveStartupEntries(exe);
-        var shortcuts = new List<(string, byte[])>();
+        var shortcuts = DeleteShortcutsTo(exe, Environment.SpecialFolder.SendTo);
         if (!keepProgram)
             foreach (var special in new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.DesktopDirectory })
                 shortcuts.AddRange(DeleteShortcutsTo(exe, special));
         return new OwnPart(takeover, startup, shortcuts);
     }
 
-    /// <summary>Deletes this program's shortcuts (either name) in that folder; returns the deleted files' contents.</summary>
+    /// <summary>Deletes this program's shortcuts (by any of its names) in that folder; returns the deleted files' contents.</summary>
     static List<(string Path, byte[] Bytes)> DeleteShortcutsTo(string exe, Environment.SpecialFolder special)
     {
         var deleted = new List<(string, byte[])>();
-        foreach (string name in new[] { AppName, OldShortcutName })
+        if (Environment.GetFolderPath(special) is not { Length: > 0 } folder) return deleted; // this account has none
+        foreach (string name in new[] { AppName, OldShortcutName, SendToName })
         {
-            string lnk = Path.Combine(Environment.GetFolderPath(special), name + ".lnk");
+            string lnk = Path.Combine(folder, name + ".lnk");
             if (!File.Exists(lnk) || ShortcutTarget(lnk) is not { } target || !SamePath(target, exe)) continue;
             try { var bytes = File.ReadAllBytes(lnk); File.Delete(lnk); deleted.Add((lnk, bytes)); }
             catch (IOException) { } catch (UnauthorizedAccessException) { }
@@ -888,16 +964,19 @@ internal static partial class Setup
     /// </summary>
     static void StartDeleteHelper(string exe, string folder)
     {
-        // An update's renamed old program ("RockPreview.exe.old") goes too, or the folder couldn't be removed.
-        string script = $"/d /c for /l %i in (1,1,30) do @(ping -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" \"{exe}.old*\" >nul 2>&1 & " +
+        // An update's renamed old program ("RockPreview.exe.old") goes too, or the folder couldn't be removed. ping is named
+        // in full and nothing runs from the temp folder: a command prompt looks for a program where it stands first, and
+        // this one can have administrator rights.
+        string system = Environment.SystemDirectory;
+        string script = $"/d /c for /l %i in (1,1,30) do @(\"{Path.Combine(system, "ping.exe")}\" -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" \"{exe}.old*\" >nul 2>&1 & " +
                         $"if not exist \"{exe}\" (rmdir \"{folder}\" >nul 2>&1 & exit /b))";
         try
         {
-            Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), script)
+            Process.Start(new ProcessStartInfo(Path.Combine(system, "cmd.exe"), script)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = Path.GetTempPath(),
+                WorkingDirectory = system,
             })?.Dispose();
         }
         catch (Win32Exception ex) { Log(ex); }

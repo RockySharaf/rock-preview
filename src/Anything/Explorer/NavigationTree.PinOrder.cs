@@ -80,6 +80,10 @@ internal sealed partial class NavigationTree
         if (item == IntPtr.Zero) return false;
         IntPtr parent = SendMessage(_hwndFocus, TVM_GETNEXTITEM, (IntPtr)3 /* TVGN_PARENT */, item);
         if (parent == IntPtr.Zero || !IsFlatRow(parent)) return false; // not one of Quick access's folders
+        // Still being put in the order of the last drop, one by one: Windows has only some of them pinned now, and a second
+        // move worked out from those would mix with the first. Nor is it the shell's drag, which copies a folder into the
+        // next one. A moment later they can be moved again.
+        if (QuickAccessPins.Moving) return true;
 
         // Which rows are the pinned folders: the first ones under Quick access, in Windows' order (frequent folders follow).
         var pins = QuickAccessPins.Read();
@@ -100,7 +104,9 @@ internal sealed partial class NavigationTree
         }
         finally { Marshal.FreeHGlobal(text); }
         int from = rows.IndexOf(item);
-        if (from < 0 || rows.Count != pins.Count || rows.Count < 2) return false; // a frequent folder (or the pins are changing)
+        // A frequent folder, or the tree doesn't show Windows' order: the tree's own drag, unless it only hasn't caught up
+        // with a move yet.
+        if (from < 0 || rows.Count != pins.Count || rows.Count < 2) return QuickAccessPins.JustMoved;
 
         var beginDrag = new byte[NmTreeViewSize];
         Marshal.Copy(notify, beginDrag, 0, beginDrag.Length);
@@ -262,6 +268,14 @@ internal static class QuickAccessPins
     }
 
     static readonly List<Thread> s_moves = [];
+    static long s_movedAt = -JustMovedMs;
+    const int JustMovedMs = 3000; // QueuePinCheck's wait, and the tree built again
+
+    /// <summary>Folders are being put in a new order now.</summary>
+    public static bool Moving { get { lock (s_moves) return s_moves.Count > 0; } }
+
+    /// <summary>Folders were put in a new order so short a time ago that a tree may not show it yet.</summary>
+    public static bool JustMoved => Environment.TickCount64 - Interlocked.Read(ref s_movedAt) < JustMovedMs;
 
     /// <summary>
     /// <see cref="Move"/> on a thread of its own (pinning goes through the shell and its extensions, off the window's
@@ -273,7 +287,11 @@ internal static class QuickAccessPins
         var thread = new Thread(() =>
         {
             try { if (Move(paths, from, to)) moved(); }
-            finally { lock (s_moves) s_moves.Remove(Thread.CurrentThread); }
+            finally
+            {
+                Interlocked.Exchange(ref s_movedAt, Environment.TickCount64);
+                lock (s_moves) s_moves.Remove(Thread.CurrentThread);
+            }
         }) { IsBackground = false, Name = "Quick access order" };
         thread.SetApartmentState(ApartmentState.STA);
         lock (s_moves) s_moves.Add(thread);

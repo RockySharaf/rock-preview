@@ -15,7 +15,8 @@ internal sealed class XmpScanReader : IContentReader
     const int MaxPackets = 16;
 
     public ContentKind Kind => ContentKind.Design;
-    public byte Version => 1;
+    /// <summary>2: files named .EPS in capitals were read as InDesign files before (ExtractorChanges reads only those again).</summary>
+    public byte Version => 2;
     public bool Handles(ReadOnlySpan<char> extension) => extension is "indd" or "eps";
 
     public DocStatus Read(IByteSource source, ReadOnlySpan<char> extension, ExtractSink sink, ExtractBudget budget)

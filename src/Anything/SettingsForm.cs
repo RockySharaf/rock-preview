@@ -22,13 +22,13 @@ internal sealed partial class SettingsForm : Form
     bool _loading, _indexChanged;
 
     // General
-    readonly ToggleSwitch _startWithWindows = new(), _runInBackground = new(), _showTray = new(), _replaceExplorer = new(), _openInTabs = new(), _checkUpdates = new(), _autoUpdate = new();
+    readonly ToggleSwitch _startWithWindows = new(), _runInBackground = new(), _showTray = new(), _replaceExplorer = new(), _openInTabs = new(), _sendTo = new(), _checkUpdates = new(), _autoUpdate = new();
     readonly ToggleSwitch _rememberSearches = new();
     // Appearance
     readonly ToggleSwitch _filtersBar = new(), _statusBar = new();
     SettingCard? _fontCard;
     // Defaults
-    readonly ComboBox _defaultSort = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ChoiceBox _defaultSort = new();
     readonly ToggleSwitch _foldersFirst = new();
     readonly ToggleSwitch _matchCase = new(), _wholeWord = new(), _matchPath = new(), _diacritics = new(), _regex = new();
     (bool Case, bool WholeWord, bool Path, bool Diacritics, bool Regex) _shownMatch; // as the page last showed or saved them
@@ -41,7 +41,7 @@ internal sealed partial class SettingsForm : Form
     // Indexing
     readonly ToggleSwitch _ntfs = new(), _removable = new(), _network = new();
     readonly ToggleSwitch _dateAccessed = new(), _folderSizes = new(), _recentChanges = new(), _recentFromJournal = new(), _runHistory = new();
-    readonly ComboBox _rescan = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ChoiceBox _rescan = new();
     readonly RowList _driveRows = new();
     readonly NoteLabel _alsoSearched = new();
     readonly List<(DriveEntry Drive, ToggleSwitch Switch, SubRow Row)> _drives = [];
@@ -286,7 +286,7 @@ internal sealed partial class SettingsForm : Form
     PageStack GeneralPage()
     {
         string key = _app.ActiveHotkey ?? "the hotkey";
-        _replaceExplorer.Enabled = _checkUpdates.Enabled = _autoUpdate.Enabled = !_app.IsDemo;
+        _replaceExplorer.Enabled = _sendTo.Enabled = _checkUpdates.Enabled = !_app.IsDemo;
         // The Store's copy leaves File Explorer as it is, and the Store updates it.
         bool store = StorePackage.IsInstalled;
         var cards = new List<Control>
@@ -304,20 +304,43 @@ internal sealed partial class SettingsForm : Form
         cards.Add(Card("Open folders in tabs", store
             ? "A folder opened from the taskbar button's list, or a command line, opens as a new tab in the window you used last. Off: each opens in a new window."
             : "A folder opened from Windows, or Win+E, opens as a new tab in the window you used last. Off: each opens in a new window.", _openInTabs));
+        if (!store) // what the Store's copy puts in Windows' folders, Windows' menus don't see
+            cards.Add(Card("RShare in File Explorer",
+                "Select files there, right-click and choose Send to › RShare to get them on your phone. On Windows 11, Send to is under Show more options.", _sendTo));
         cards.Add(SearchHistoryCard());
         if (!store)
         {
             cards.Add(Card("Tell me when a new version is out",
-                "Once a day it asks GitHub for the latest version. Nothing about you or your files is sent.", _checkUpdates));
-            cards.Add(Card("Update automatically",
-                "A new version installs by itself every night at the time set, even with Rock Preview open (it opens again " +
-                "after); if the PC is off then, the next time it starts. It also installs whenever Rock Preview is closed to " +
-                "the background. Your settings and index are kept.", AutoUpdateControls()));
+                "Once a day it asks GitHub for the latest version, and the About page says when it is a newer one. Nothing about you or your files is sent.", _checkUpdates));
+            cards.Add(_autoUpdateCard = Card("Update automatically", "", AutoUpdateControls()));
         }
         return Page("General", [.. cards]);
     }
 
     readonly DateTimePicker _autoUpdateAt = new() { Format = DateTimePickerFormat.Custom, CustomFormat = "h:mm tt", ShowUpDown = true };
+
+    SettingCard? _autoUpdateCard;
+
+    /// <summary>
+    /// Update automatically can be changed only in a copy that can update itself, and while the daily check that finds a
+    /// new version is on. Otherwise its card shows Off and says why; the choice made is kept for when it can.
+    /// </summary>
+    void ShowAutoUpdate()
+    {
+        if (_autoUpdateCard is not { } card) return; // the Store updates its copy
+        var s = _app.Settings;
+        string? whyNot = _app.IsDemo ? null : _app.WhyNotByItself
+            ?? (s.CheckForUpdates ? null : "Off while \"Tell me when a new version is out\" is off: nothing looks for a new version then.");
+        bool loading = _loading;
+        _loading = true; // shown, not chosen
+        _autoUpdate.Checked = s.AutoUpdate && whyNot is null;
+        _loading = loading;
+        _autoUpdate.Enabled = whyNot is null && !_app.IsDemo;
+        _autoUpdateAt.Enabled = _autoUpdate.Enabled && s.AutoUpdate;
+        card.SetDescription(whyNot ?? "A new version installs by itself every night at the time set, even with Rock Preview open (it opens again " +
+            "after); if the PC is off then, the next time it starts. It also installs whenever Rock Preview is closed to " +
+            "the background. Your settings and index are kept.");
+    }
 
     /// <summary>The nightly update's time (11:00 PM unless changed) beside its switch.</summary>
     Control AutoUpdateControls()
@@ -500,7 +523,7 @@ internal sealed partial class SettingsForm : Form
             status = index.UsesService && outdated && !store ? "On, through an older version of the Rock Preview Service. Update it to this one for its fixes; Windows asks for permission once."
                 : index.UsesService ? "On: the Rock Preview Service reads your drives, so every change shows up at once."
                 : index.IsElevated ? "On, because Rock Preview runs as administrator."
-                : store ? "Off in the Microsoft Store version: it builds its index by scanning folders. New files still show up at once, but each start reads the drives again to catch up."
+                : store ? "Off in the Microsoft Store version: it builds its index by scanning folders. New files still show up at once."
                 : service && !index.ScansInsteadOfReading ? "Ready: the Rock Preview Service is installed. None of the drives searched now is one it reads (a local NTFS drive); network, FAT32 and exFAT drives are scanned."
                 : service && outdated ? "The Rock Preview Service isn't answering. Updating it usually brings it back; Windows asks for permission once."
                 : service ? "The Rock Preview Service isn't answering. Restarting the PC usually brings it back."
@@ -509,11 +532,11 @@ internal sealed partial class SettingsForm : Form
             turnOn = !offer ? null : CardButton(service ? "Update" : "Turn on", () => { Close(); _app.Post(() => _app.TurnOnInstantIndexing(null)); });
         }
         // The Store's copy reading no drive, itself or through a service or its helper: each drive is scanned, NTFS ones
-        // too, then followed by FolderIndexer's FileSystemWatcher (scanned again when it misses changes, and at each
-        // start). An installed service or a running helper that reads no fixed drive for it (stopped, or installed for
-        // another account) counts as none; with whole drives off, one is taken to read them once they're on. A pipe the
-        // index still reads through counts only while it is the service's or the helper's: not just after the helper
-        // ended or was turned off, before indexing has started again. The helper's own start counts as reading.
+        // too, then followed by FolderIndexer's FileSystemWatcher (when it misses changes, and at each start, the folders
+        // that changed are read again). An installed service or a running helper that reads no fixed drive for it (stopped,
+        // or installed for another account) counts as none; with whole drives off, one is taken to read them once they're
+        // on. A pipe the index still reads through counts only while it is the service's or the helper's: not just after the
+        // helper ended or was turned off, before indexing has started again. The helper's own start counts as reading.
         bool reads = service && index.UsesService || helperReads && (index.UsesService || !index.HasPlanned);
         bool scansDrives = store && !reads && !index.IsElevated && (!(service || helperReads) || index.ScansInsteadOfReading);
 
@@ -527,8 +550,9 @@ internal sealed partial class SettingsForm : Form
         var rescanRow = new RowList();
         rescanRow.Controls.Add(new SubRow("Check them again", _rescan, detail: "Network drives and folders don't always say when files change."));
 
-        // Only a drive that is read (NtfsVolumeIndexer) has a change journal to reach back with: none in the Store's copy
-        // scanning its drives, so the switch isn't shown there.
+        // Only a drive that is read (NtfsVolumeIndexer) reaches back with its change journal: a scanned one learns from it
+        // which folders to read again, not what changed in them when. So the switch isn't shown in the Store's copy
+        // scanning its drives.
         RowList? journalRow = null;
         if (!scansDrives)
         {
@@ -601,15 +625,17 @@ internal sealed partial class SettingsForm : Form
             return (!index.ScansInsteadOfReading
                 ? "Ready: the Rock Preview Service is installed. None of the drives searched now is one it reads (a local NTFS drive); network, FAT32 and exFAT drives are scanned."
                 : "The Rock Preview Service isn't answering. Restarting the PC usually brings it back.", null);
-        // Scanning keeps up with changes as they happen; what it can't skip is the first index and reading the drives again
-        // at each start (nothing follows them while Rock Preview is closed).
+        // Scanning keeps up with changes as they happen, and each start catches up on those made since. What it can't skip
+        // is the first index, and on a drive without a change journal reading all of it again at each start.
+        string starts = index.ReadsDrivesAgain
+            ? ", and each time Rock Preview starts it reads your drives again to catch up (a few minutes on a big drive; searches work meanwhile)."
+            : ". After that, each start usually only catches up on what changed.";
         if (_app.IndexHelperNeedsAdministrator)
-            return ("Off: instant indexing needs a Windows account that is an administrator. This version scans folders instead: new files still show up at once, " +
-                    "but each start reads your drives again to catch up, which takes a while on a big drive.", null);
+            return ("Off: instant indexing needs a Windows account that is an administrator. This version scans folders instead. " +
+                    "New, changed and deleted files still show up at once, but the first index takes longer" + starts, null);
         if (!on)
-            return ("Off: Rock Preview scans folders to build its index. New, changed and deleted files still show up at once, but the first index takes longer, " +
-                    "and each time Rock Preview starts it reads your drives again to catch up (a few minutes on a big drive; searches work meanwhile). " +
-                    "If you turn it on, Windows asks for permission each time Rock Preview starts, and a small helper then reads the drives in seconds until you exit Rock Preview. " +
+            return ("Off: Rock Preview scans folders to build its index. New, changed and deleted files still show up at once, but the first index takes longer" + starts +
+                    " If you turn it on, Windows asks for permission each time Rock Preview starts, and a small helper then reads the drives in seconds until you exit Rock Preview. " +
                     "The window stays a normal app, so dragging files in keeps working.",
                 Do("Turn on", _app.TurnOnIndexHelper));
         return _app.HelperState switch
@@ -895,7 +921,7 @@ internal sealed partial class SettingsForm : Form
         }));
         var cards = new List<Control>
         {
-            Card("Open or hide from any app", "Click the box and press the keys you want. Backspace turns it off.", row),
+            Card("Open or hide from any app", "Click the box and press a key with Ctrl, Alt or the Windows key, or a function key. Backspace turns it off.", row),
             Card("Use the Windows key", "Adds the Windows logo key to the hotkey, for example Win+Alt+X.", _hotkeyWin),
         };
         if (_app.HotkeyError is { } error) cards.Add(Card("The hotkey isn't working", error));
@@ -1054,11 +1080,12 @@ internal sealed partial class SettingsForm : Form
         _showTray.Checked = s.ShowTrayIcon;
         _replaceExplorer.Checked = s.UseInsteadOfExplorer;
         _openInTabs.Checked = s.OpenFoldersInTabs;
+        _sendTo.Checked = !StorePackage.IsInstalled && Environment.ProcessPath is { } program && SendToMenu.IsOn(program);
         _rememberSearches.Checked = s.RememberSearches;
         _checkUpdates.Checked = s.CheckForUpdates;
         _autoUpdate.Checked = s.AutoUpdate;
         _autoUpdateAt.Value = DateTime.Today + s.AutoUpdateAt;
-        _autoUpdateAt.Enabled = s.AutoUpdate && !_app.IsDemo;
+        ShowAutoUpdate();
         _filtersBar.Checked = s.FiltersVisible;
         _statusBar.Checked = s.StatusBarVisible;
         UpdateFontCard();
@@ -1129,6 +1156,7 @@ internal sealed partial class SettingsForm : Form
             ExplorerOptions.ShowHidden = _hiddenFiles.Checked;
             foreach (var w in _app.Windows) w.OnHiddenFilesChanged();
         };
+        _sendTo.CheckedChanged += (_, _) => SendToChanged();
         _ntfs.CheckedChanged += (_, _) => { if (_loading) return; _app.Settings.Index.IndexNtfsVolumes = _ntfs.Checked; UpdateDrivesEnabled(); IndexChanged(); };
         _removable.CheckedChanged += (_, _) => { if (_loading) return; _app.Settings.Index.IndexRemovableDrives = _removable.Checked; IndexChanged(); };
         _network.CheckedChanged += (_, _) => { if (_loading) return; _app.Settings.Index.IndexNetworkDrives = _network.Checked; IndexChanged(); };
@@ -1221,8 +1249,8 @@ internal sealed partial class SettingsForm : Form
         s.UseInsteadOfExplorer = _replaceExplorer.Checked;
         s.OpenFoldersInTabs = _openInTabs.Checked;
         s.CheckForUpdates = _checkUpdates.Checked;
-        s.AutoUpdate = _autoUpdate.Checked;
-        _autoUpdateAt.Enabled = s.AutoUpdate && !_app.IsDemo;
+        if (_autoUpdate.Enabled) s.AutoUpdate = _autoUpdate.Checked; // not the Off it shows where it can't work
+        ShowAutoUpdate();
         s.FiltersVisible = _filtersBar.Checked;
         s.StatusBarVisible = _statusBar.Checked;
         var before = s.Defaults;
@@ -1239,6 +1267,20 @@ internal sealed partial class SettingsForm : Form
         s.UsbPrompt = _usbPrompt.Checked;
         _app.ApplySettings(indexChanged: false);
         if (s.Defaults != before) foreach (var w in _app.Windows) w.OnDefaultsChanged(before, s.Defaults);
+    }
+
+    /// <summary>RShare in File Explorer's Send to menu: the menu itself is the setting, so the switch shows what became of it.</summary>
+    void SendToChanged()
+    {
+        if (_loading || Environment.ProcessPath is not { } program) return;
+        try { SendToMenu.Set(_sendTo.Checked, program); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "File Explorer's Send to menu couldn't be changed.\n\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _loading = true;
+            _sendTo.Checked = SendToMenu.IsOn(program);
+            _loading = false;
+        }
     }
 
     /// <summary>The navigation pane's places or Quick access's frequent folders: saved, and every window's pane shows it.</summary>
@@ -1443,7 +1485,9 @@ internal sealed partial class SettingsForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        // Closing with Escape or the title bar's X raises no Leave: what was typed last is kept here.
         PatternsChanged();
+        EverydayChanged();
         base.OnFormClosing(e);
     }
 
@@ -1740,7 +1784,10 @@ internal sealed partial class SettingsForm : Form
 
     }
 
-    /// <summary>Captures a key combination for the global hotkey.</summary>
+    /// <summary>
+    /// Captures a key combination for the global hotkey. One that can't be it (a letter alone: no program would get that
+    /// letter any more) is ignored, and the box keeps what it had.
+    /// </summary>
     internal sealed class HotkeyBox : TextBox
     {
         public uint Modifiers { get; private set; }
@@ -1755,15 +1802,16 @@ internal sealed partial class SettingsForm : Form
 
         public void Set(uint modifiers, Keys key)
         {
-            Modifiers = key == Keys.None ? 0 : modifiers;
+            Modifiers = modifiers;
             Key = key;
             Text = key == Keys.None ? "None" : Hotkey.Format(Modifiers, key);
         }
 
         public void SetWin(bool on)
         {
-            if (Key == Keys.None) return;
-            Set(on ? Modifiers | Native.MOD_WIN : Modifiers & ~Native.MOD_WIN, Key);
+            uint m = on ? Modifiers | Native.MOD_WIN : Modifiers & ~Native.MOD_WIN;
+            if (Key != Keys.None && !Hotkey.IsUsable(m, Key)) m |= Native.MOD_ALT; // Win+X without Win: Alt+X, not X alone
+            Set(m, Key);
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1774,7 +1822,7 @@ internal sealed partial class SettingsForm : Form
                 return base.ProcessCmdKey(ref msg, keyData);
             if (mods == Keys.None && key is Keys.Back or Keys.Delete)
             {
-                Set(0, Keys.None);
+                Set(Modifiers & Native.MOD_WIN, Keys.None); // "Use the Windows key" stays as it is, for the next key
                 return true;
             }
             if (Hotkey.IsModifierKey(key)) return true;
@@ -1783,7 +1831,7 @@ internal sealed partial class SettingsForm : Form
             if ((mods & Keys.Alt) != 0) m |= Native.MOD_ALT;
             if ((mods & Keys.Shift) != 0) m |= Native.MOD_SHIFT;
             if (Native.IsKeyDown(Keys.LWin) || Native.IsKeyDown(Keys.RWin) || (Modifiers & Native.MOD_WIN) != 0) m |= Native.MOD_WIN;
-            Set(m, key);
+            if (Hotkey.IsUsable(m, key)) Set(m, key);
             return true;
         }
     }
@@ -1984,6 +2032,26 @@ internal sealed class SettingCard : Panel
     {
         if (disposing) _small?.Dispose();
         base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// A drop-down list to choose from. Turning the mouse wheel over it scrolls the page: Windows' own would change the choice
+/// as the page goes by under the pointer. While it is dropped down the wheel scrolls its list.
+/// </summary>
+internal sealed class ChoiceBox : ComboBox
+{
+    public ChoiceBox() => DropDownStyle = ComboBoxStyle.DropDownList;
+
+    protected override void WndProc(ref Message m)
+    {
+        const int WM_MOUSEWHEEL = 0x020A;
+        if (m.Msg == WM_MOUSEWHEEL && !DroppedDown && Parent is { } parent)
+        {
+            m.Result = Native.SendMessage(parent.Handle, m.Msg, m.WParam, m.LParam);
+            return;
+        }
+        base.WndProc(ref m);
     }
 }
 

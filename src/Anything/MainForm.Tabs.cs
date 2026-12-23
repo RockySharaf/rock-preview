@@ -63,7 +63,9 @@ internal sealed partial class MainForm
             Explorer.SelectionChanged += () => Window?.OnTabSelectionChanged(this);
             Explorer.SelectionContentChanged += () => { if (Window?._tab == this) Window.QueueStatusUpdate(); }; // the selection's size
             Explorer.NavigationFailed += msg => Window?.OnTabNavigationFailed(this, msg);
+            Explorer.WaitingChanged += () => { if (Window?._tab == this) Window.UpdateStatusRight(); }; // a folder on another computer
             Explorer.FolderOpenInNewTab += location => Window?.OpenTabBehind(location); // its menu's "Open in new tab"
+            Explorer.RShareChosen += () => Window?.OpenRShare(); // and its RShare
             Explorer.DeletingSelection += watch => Window?.OnTabDeletingSelection(this, watch);
             Explorer.DeleteWaiting += () => Window?.OnTabDeleteWaiting(this);
         }
@@ -104,8 +106,12 @@ internal sealed partial class MainForm
         public bool Descending;
         public bool Browsing, ZapActive, ZapThumbs;
         public List<string> ZapRoots = [];
-        /// <summary>Home's recent files shown as "every file in" (Thumbnails at Home), or null.</summary>
+        /// <summary>Home's recent files shown as "every file in" (Thumbnails at Home; none yet while they are read), or null.</summary>
         public List<string>? ZapRecent;
+        /// <summary>Those files are still being read, off the window's thread (MainForm.Browse.cs, ReadRecentFiles).</summary>
+        public bool ReadingRecent;
+        /// <summary>Counts the reads started and forgotten: one that finishes after a newer one, or after the tab left those files, is ignored.</summary>
+        public int RecentRead;
         public string ZapLabel = "";
         public List<string> SelScope = [];
         public bool UseSelScope;
@@ -123,7 +129,10 @@ internal sealed partial class MainForm
         public bool Stale, StaleNewQuery;
         // Where the results list was, kept while another tab shows (the list itself belongs to the window).
         public int FocusedId = -1, TopIndex;
-        public List<int>? SelectedIds;
+        public GridPlace? GridPlace; // the thumbnails' scroll position; null when the tab showed something else
+        public int[]? SelectedIds;
+        /// <summary>The selection was too scattered to put back when its rows changed: let go of whole, and the status bar says so.</summary>
+        public bool SelectionLetGo;
 
         public bool ShowsFolder => Browsing && SearchText.Length == 0 && !ZapActive;
 
@@ -160,12 +169,11 @@ internal sealed partial class MainForm
         hover.Tick += (_, _) =>
         {
             hover.Stop();
-            // Still over it (the drag may have left the strip, which says nothing here).
             if ((uint)hovered < (uint)_tabs.Count && _tabStrip.TabAtScreen(Cursor.Position) == hovered && _tabs[hovered] != _tab)
                 SelectTab(_tabs[hovered]);
         };
         Disposed += (_, _) => hover.Dispose();
-        ShellDragDrop.AcceptDrops(_tabStrip, screen =>
+        ShellDragDrop.AcceptDrops(_tabStrip, (screen, readDragged) =>
         {
             int i = _tabStrip.TabAtScreen(screen);
             if (i != hovered)
@@ -174,7 +182,13 @@ internal sealed partial class MainForm
                 hover.Stop();
                 if (i >= 0) hover.Start();
             }
-            return i >= 0 && _tabs[i].ShowsFolder ? _tabs[i].Explorer.CurrentPath : null;
+            return UnlessRefused(i >= 0 && _tabs[i].ShowsFolder ? _tabs[i].Explorer.CurrentPath : null, readDragged);
+        }, dragEnded: () =>
+        {
+            // Dropped on the tab, or gone: it doesn't open after all, and opens again for a drag that comes back to it.
+            hover.Stop();
+            hovered = -1;
+            ForgetDropRule();
         });
     }
 
@@ -267,8 +281,8 @@ internal sealed partial class MainForm
         _tabs.Insert(index < 0 || index > _tabs.Count ? _tabs.Count : index, t);
         AttachTab(t);
         SelectTab(t);
-        if (location is not { Length: > 0 } || !BrowseTo(location)) GoToStartPlace();
-        if (search is { Length: > 0 }) SetSearch(search);
+        OpenFirst(location);
+        if (search is { Length: > 0 }) t.Explorer.Meanwhile(() => SetSearch(search)); // the tab's own words: its folder still opens
         else RunSearch(SearchReason.NewQuery);
         BeginInvoke(() => { if (t == _tab) FocusTabContent(); }); // after whatever else wants the focus now (showing the window)
     }
@@ -331,11 +345,13 @@ internal sealed partial class MainForm
         UpdateSortIndicator();
         SyncMenus();
         SyncAddress();
-        SyncNavTree();
-        ApplyViewMode();
+        SyncNavTree(_explorer.CurrentIdList);
+        ApplyViewMode(keepPlace: true);
         UpdateLeftView(); // and the folder bar and the empty text
+        if (ThumbnailMode && t.GridPlace is { } place) _grid.Place = place; // now that the grid has the tab's size of thumbnail
         _tabStrip.SelectedIndex = _tabs.IndexOf(t);
         SearchIfStale(); // t is the active tab
+        ShowStartPlaceMeanwhile(); // opened behind, and still waiting
     }
 
     /// <summary>Remembers the active tab's place in its results (by id, so it survives the results being refreshed).</summary>
@@ -344,17 +360,13 @@ internal sealed partial class MainForm
         t.FocusedId = -1;
         t.SelectedIds = null;
         t.TopIndex = 0;
+        t.GridPlace = null;
         if (ExplorerShown || _ids.Length == 0 || !ResultsCurrent) return;
         int fi = FocusedIndex();
         if (fi >= 0 && fi < _ids.Length) t.FocusedId = _ids[fi];
-        int selCount = _list.SelectedIndices.Count;
-        if (selCount > 0 && selCount <= 5000)
-        {
-            t.SelectedIds = [];
-            foreach (int i in _list.GetSelectedIndices(5000)) if (i < _ids.Length) t.SelectedIds.Add(_ids[i]);
-        }
-        try { t.TopIndex = _list.TopItem?.Index ?? 0; }
-        catch (ArgumentException) { }
+        t.SelectedIds = SelectedIds(t);
+        t.TopIndex = _list.TopRowIndex;
+        if (ThumbnailMode) t.GridPlace = _grid.Place;
     }
 
     /// <summary>Puts the active tab's results in the list, with the selection, focus and scroll position it had.</summary>
@@ -370,7 +382,7 @@ internal sealed partial class MainForm
             if (_ids.Length > 0 && ResultsCurrent)
             {
                 SelectIds(t.FocusedId, t.SelectedIds);
-                if (t.TopIndex > 0 && t.TopIndex < _ids.Length) _list.TopItem = _list.Items[t.TopIndex];
+                _list.ScrollToRow(t.TopIndex);
             }
         }
         catch (ArgumentException) { }
@@ -389,21 +401,43 @@ internal sealed partial class MainForm
         }
     }
 
-    /// <summary>Selects the results with these ids and focuses <paramref name="focusedId"/>'s; returns its index, or -1.</summary>
-    int SelectIds(int focusedId, List<int>? selectedIds)
+    /// <summary>
+    /// The most selected results read or put back one by one when their rows change (up to about a second); one range is
+    /// put back however long it is. As many as the file commands take.
+    /// </summary>
+    const int MostPutBack = SelectionLimits.Files;
+
+    /// <summary>
+    /// The ids of the selected results, by which they stay the same files when the rows change; null for none. Too many
+    /// to put back are let go of whole, never in part, and the status bar says so.
+    /// </summary>
+    int[]? SelectedIds(FolderTab t)
     {
-        if (_ids.Length == 0 || (focusedId < 0 && selectedIds is null)) return -1;
-        var want = new HashSet<int>(selectedIds ?? []);
-        if (focusedId >= 0) want.Add(focusedId);
-        var found = new Dictionary<int, int>(want.Count);
-        for (int i = 0; i < _ids.Length && found.Count < want.Count; i++)
-            if (want.Contains(_ids[i])) found[_ids[i]] = i;
+        int count = _list.SelectedIndices.Count;
+        if (count == 0 || _ids.Length == 0) return null;
+        if (count > MostPutBack && _list.SelectedRange() is null) { t.SelectionLetGo = true; return null; }
+        var runs = _list.SelectedRuns();
+        if (runs is [{ From: 0 } all] && all.To >= _ids.Length - 1) return _ids; // every one of them (the array never changes)
+        var ids = new int[RowRuns.Count(runs)];
+        int n = 0;
+        foreach (var run in runs)
+            for (int row = run.From; row <= run.To && row < _ids.Length; row++) ids[n++] = _ids[row];
+        return n == ids.Length ? ids : ids[..n];
+    }
+
+    /// <summary>Selects the results with these ids and focuses <paramref name="focusedId"/>'s; returns its index, or -1.</summary>
+    int SelectIds(int focusedId, int[]? selectedIds)
+    {
+        if (_ids.Length == 0) return -1;
         if (selectedIds is not null)
-            foreach (int id in selectedIds)
-                if (found.TryGetValue(id, out int ix)) _list.SetSelected(ix, true);
-        if (focusedId < 0 || !found.TryGetValue(focusedId, out int fx)) return -1;
-        _list.Items[fx].Focused = true;
-        return fx;
+        {
+            var rows = RowRuns.Showing(selectedIds, _ids);
+            if (RowRuns.Plan(rows).Changes <= MostPutBack) _list.SetSelection(rows);
+            else _tab.SelectionLetGo = true;
+        }
+        int focus = focusedId < 0 ? -1 : Array.IndexOf(_ids, focusedId);
+        if (focus >= 0) _list.SetFocusedIndex(focus);
+        return focus;
     }
 
     /// <summary>Puts the keyboard in the active tab's files: the folder view, or the results.</summary>

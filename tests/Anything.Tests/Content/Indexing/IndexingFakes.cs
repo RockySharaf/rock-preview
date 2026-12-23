@@ -129,7 +129,12 @@ internal sealed class FakeStore : IContentStore
     {
         lock (_gate)
         {
-            foreach (var v in _volumes) if (string.Equals(v.Key, volumeKey, StringComparison.OrdinalIgnoreCase)) return v.Index;
+            int i = _volumes.FindIndex(v => string.Equals(v.Key, volumeKey, StringComparison.OrdinalIgnoreCase));
+            if (i >= 0)
+            {
+                _volumes[i] = _volumes[i] with { DisplayRoot = displayRoot };
+                return _volumes[i].Index;
+            }
             var e = new VolumeEntry((ushort)_volumes.Count, volumeKey, displayRoot, DateTime.MinValue);
             _volumes.Add(e);
             return e.Index;

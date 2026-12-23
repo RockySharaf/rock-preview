@@ -69,6 +69,30 @@ internal sealed class SearchContext
     public int Count { get; }
     public DateTime Now { get; }
 
+    /// <summary>The search's cancellation, for tests so slow that the scan's own checks come too late.</summary>
+    public CancellationToken Cancellation { get; init; }
+    /// <summary>The search was cancelled, or its regular expression is too slow: every slow test answers at once.</summary>
+    public bool Stopping => Volatile.Read(ref _slowNames) >= MaxSlowNames || Cancellation.IsCancellationRequested;
+
+    /// <summary>A regular expression that ran out of time on this many names is given up.</summary>
+    internal const int MaxSlowNames = 3;
+    int _slowNames;
+
+    /// <summary>A regular expression ran out of time on a name: whether it matches isn't known.</summary>
+    public void RegexTimedOut() => Interlocked.Increment(ref _slowNames);
+
+    /// <summary>
+    /// What to say about names a regular expression ran out of time on, null when there were none; QueryException when there
+    /// were so many that the scan stopped.
+    /// </summary>
+    public string? SlowNames()
+    {
+        int n = Volatile.Read(ref _slowNames);
+        if (n >= MaxSlowNames) throw new QueryException("This regular expression is too slow, so the search stopped. Try a simpler one.");
+        return n == 0 ? null : n == 1 ? "The regular expression took too long on 1 name, which wasn't checked."
+            : $"The regular expression took too long on {n} names, which weren't checked.";
+    }
+
     public bool NeedChildCounts { get; set; }
     /// <summary>The query or the sort uses run history (runcount:, dr:, Run Count, Date Run).</summary>
     public bool NeedRuns { get; set; }
@@ -157,6 +181,7 @@ internal sealed class SearchContext
         if (Index.HasDateAccessed && Index.Accessed(id) is not 0 and var indexed) return indexed;
         var memo = _diskAccessed ?? Interlocked.CompareExchange(ref _diskAccessed, new ConcurrentDictionary<int, long>(), null) ?? _diskAccessed!;
         if (memo.TryGetValue(id, out long known)) return known;
+        if (Stopping) return 0;
         int root = id;
         for (int guard = 0; Index.Parent(root) != FileIndex.NoParent && guard < 4096; guard++) root = Index.Parent(root);
         var offline = _offlineRoots ?? Interlocked.CompareExchange(ref _offlineRoots, new ConcurrentDictionary<int, bool>(), null) ?? _offlineRoots!;
@@ -178,11 +203,11 @@ internal sealed class SearchContext
     {
         var cache = _depth ?? Interlocked.CompareExchange(ref _depth, new int[Count], null) ?? _depth!;
         if ((uint)folder >= (uint)cache.Length) return Index.Depth(folder);
-        int v = cache[folder];
-        if (v != 0) return v - 1;
-        int parent = Index.Parent(folder);
-        int d = parent == FileIndex.NoParent ? 0 : FolderDepth(parent) + 1;
-        cache[folder] = d + 1;
+        // Up to a folder whose depth is known, then down again. In loops: folders can be nested too deep for the stack.
+        int known = folder, steps = 0;
+        for (; known != FileIndex.NoParent && cache[known] == 0; known = Index.Parent(known)) steps++;
+        int d = (known == FileIndex.NoParent ? 0 : cache[known]) + steps - 1;
+        for (int cur = folder, v = d + 1; cur != known; cur = Index.Parent(cur)) cache[cur] = v--;
         return d;
     }
 }

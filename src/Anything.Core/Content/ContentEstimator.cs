@@ -810,16 +810,19 @@ public static class ContentEstimator
     /// lock). OneDrive folders: NTFS roots mask the cloud bits, so a sample of up to 200 of their files is stat'ed and the
     /// placeholder share taken off.
     /// </summary>
+    /// <param name="namesOf">The names folders go by, for the index's roots (tests pass their own letters and links).</param>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    internal static ContentCensus CountIndex(FileIndex index, ContentSettings settings, bool allRootsInScope, CancellationToken ct)
+    internal static ContentCensus CountIndex(FileIndex index, ContentSettings settings, bool allRootsInScope, CancellationToken ct,
+        Func<IEnumerable<string>, FolderNames>? namesOf = null)
     {
+        namesOf ??= names => new FolderNames(VolumeKeys.Letters(shares: true), names);
         var s = settings.Clone();
         s.Mode = ContentMode.DocumentsAndPictures;
         s.Kinds = ContentKinds.All;
         var roots = new RootTable();
         var oneDrive = OneDriveFolders();
-        var scope = Scope(s, allRootsInScope, roots, null);
-        var cloudScope = oneDrive.Count > 0 && !allRootsInScope ? Scope(s, false, roots, oneDrive) : null;
+        var scope = Scope(s, allRootsInScope, roots, null, namesOf);
+        var cloudScope = oneDrive.Count > 0 && !allRootsInScope ? Scope(s, false, roots, oneDrive, namesOf) : null;
         var walker = new FolderWalker();
         var cloudWalker = cloudScope != null ? new FolderWalker() : null;
         var kinds = new Dictionary<ContentKind, (int Files, long Bytes, int NetFiles, long NetBytes, long Capped)>();
@@ -832,9 +835,9 @@ public static class ContentEstimator
         int cloud = 0;
         long maxBytes = MaxDocumentBytes(s);
         WarmUp(scope);
-        // The generation the last walk went through whole: the reservoirs' ids are of that generation only.
-        long walked = -1;
-        for (int attempt = 0; attempt < 3; attempt++)
+        // The generation the last walk went through whole: the reservoirs' ids are of that generation only (as the roots').
+        long walked = -1, rootsOf = -1;
+        for (int attempt = 0; attempt < 4; attempt++)
         {
             kinds.Clear(); cloudCounts.Clear(); reservoirs.Clear(); cloudSample.Clear(); seen.Clear();
             seenCloudCandidates = 0;
@@ -842,6 +845,8 @@ public static class ContentEstimator
             walker.Reset(index, scope, roots);
             cloudWalker?.Reset(index, cloudScope!, roots);
             long generation = index.Generation;
+            if (generation != rootsOf) roots.ForgetEntries();
+            rootsOf = generation;
             bool restart = false;
             // Slices that adapt to how long they take (a cold walker, a busy PC), starting small, and held out of
             // background mode: a writer waiting behind a background-priority holder (the journal) stalls every search.
@@ -896,15 +901,15 @@ public static class ContentEstimator
             foreach (var w in new[] { walker, cloudWalker })
             {
                 if (w == null || w.UnknownRoots.Count == 0) continue;
-                roots.Add([.. w.UnknownRoots], VolumeKeys.For, (_, _) => 0, scope);
+                roots.Add(w.UnknownRoots, VolumeKeys.For, (_, _) => 0, scope);
                 resolved = true;
             }
             if (resolved)
             {
                 // New roots: the include folders' keys are resolved through them now.
-                scope = Scope(s, allRootsInScope, roots, null);
+                scope = Scope(s, allRootsInScope, roots, null, namesOf);
                 roots.Rescope(scope);
-                if (cloudScope != null) cloudScope = Scope(s, false, roots, oneDrive);
+                if (cloudScope != null) cloudScope = Scope(s, false, roots, oneDrive, namesOf);
                 restart = true;
             }
             if (!restart) { walked = generation; break; }
@@ -983,7 +988,7 @@ public static class ContentEstimator
             int folder = index.Add("Docs", root, FileAttributes.Directory, -1, 0, 0);
             int file = index.Add("warm.txt", folder, FileAttributes.Archive, 1, 1, 0);
             var roots = new RootTable();
-            roots.Add(["W:"], _ => ("path:W:", "", @"W:\"), (_, _) => 0, scope);
+            roots.Add([new(root, "W:")], _ => ("path:W:", "", @"W:\"), (_, _) => 0, scope);
             var walker = new FolderWalker();
             walker.Reset(index, scope, roots);
             walker.TryKeyOf(file, out _, out _, out _);
@@ -992,7 +997,7 @@ public static class ContentEstimator
         catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
-    static ContentScope Scope(ContentSettings s, bool allRoots, RootTable roots, IReadOnlyList<string>? onlyFolders)
+    static ContentScope Scope(ContentSettings s, bool allRoots, RootTable roots, IReadOnlyList<string>? onlyFolders, Func<IEnumerable<string>, FolderNames> namesOf)
     {
         var settings = s;
         if (onlyFolders != null)
@@ -1008,7 +1013,7 @@ public static class ContentEstimator
             if (snapshot.Resolve(folder) is { } r) return r;
             var (key, prefix, _) = VolumeKeys.For(folder);
             return (key, prefix);
-        });
+        }, namesOf(snapshot.Names).Of);
     }
 
     static List<string> OneDriveFolders()

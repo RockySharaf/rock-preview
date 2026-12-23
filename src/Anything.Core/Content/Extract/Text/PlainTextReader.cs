@@ -16,7 +16,8 @@ internal sealed class PlainTextReader : IContentReader
     public const int MaxBytes = 4 << 20;
 
     public ContentKind Kind => ContentKind.Text;
-    public byte Version => 1;
+    /// <summary>2: pages whose names end in capitals (.HTM) were read as plain text before (ExtractorChanges reads only those again).</summary>
+    public byte Version => 2;
     public bool Handles(ReadOnlySpan<char> extension) => extension is "txt" or "text" or "md" or "markdown" or "csv" or "tsv" or "htm" or "html";
 
     public DocStatus Read(IByteSource source, ReadOnlySpan<char> extension, ExtractSink sink, ExtractBudget budget)

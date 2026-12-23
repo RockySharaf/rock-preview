@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Text;
 using System.Windows.Forms;
 using Anything.Core.Content;
@@ -26,7 +27,7 @@ internal sealed class TextView : Control
 
     private string _text = "";
     private string[] _lines = { "" };
-    private int _maxLen;
+    private int _maxCells; // the longest line's length; sideways everything counts in cells (TextCells)
     private readonly VScrollBar _v = new() { Dock = DockStyle.Right };
     private readonly HScrollBar _h = new() { Dock = DockStyle.Bottom };
     private Font _font;
@@ -36,6 +37,7 @@ internal sealed class TextView : Control
     private bool _selecting;
     private float _fontSize = 10f;
     private bool _vOn, _hOn; // own flags: Control.Visible reads false while the parent is hidden
+    private WheelSteps _wheelDown, _wheelAcross, _wheelZoom;
 
     private Func<string, IReadOnlyList<(int Start, int Length)>>? _find;
     private readonly Dictionary<int, (int Start, int Length)[]> _ranges = new();
@@ -80,14 +82,14 @@ internal sealed class TextView : Control
         _text = text ?? "";
         var raw = TextLines.Split(_text);
         var lines = new string[raw.Count];
-        _maxLen = 0;
+        _maxCells = 0;
         for (int i = 0; i < lines.Length; i++)
         {
             string l = raw[i];
             if (l.IndexOf('\t') >= 0) l = ExpandTabs(l);
             if (l.Length > MaxDisplayLineLength) l = l[..MaxDisplayLineLength] + " …";
             lines[i] = l;
-            if (l.Length > _maxLen) _maxLen = l.Length;
+            _maxCells = Math.Max(_maxCells, TextCells.At(l, l.Length));
         }
         _lines = lines;
         FirstLineNumber = Math.Max(1, firstLineNumber);
@@ -178,9 +180,9 @@ internal sealed class TextView : Control
         _vOn = _lines.Length > vis; _v.Visible = _vOn;
         int cols = VisibleCols;
         _h.Minimum = 0;
-        _h.Maximum = Math.Max(0, _maxLen + 2);
+        _h.Maximum = Math.Max(0, _maxCells + 2);
         _h.LargeChange = Math.Max(1, cols);
-        _hOn = _maxLen + 2 > cols; _h.Visible = _hOn;
+        _hOn = _maxCells + 2 > cols; _h.Visible = _hOn;
         if (_v.Value > MaxV) _v.Value = MaxV;
         if (_h.Value > MaxH) _h.Value = MaxH;
         ApplyPending();
@@ -228,8 +230,8 @@ internal sealed class TextView : Control
             _v.Value = Math.Clamp(line - vis / 3, 0, MaxV);
         if (col >= 0 && _hOn)
         {
-            int cols = VisibleCols;
-            if (col < _h.Value || col >= _h.Value + cols - 4) _h.Value = Math.Clamp(col - cols / 4, 0, MaxH);
+            int cols = VisibleCols, cell = TextCells.At(_lines[line], col);
+            if (cell < _h.Value || cell >= _h.Value + cols - 4) _h.Value = Math.Clamp(cell - cols / 4, 0, MaxH);
         }
         else if (recentre && col < 0) _h.Value = 0;
         Invalidate();
@@ -338,14 +340,16 @@ internal sealed class TextView : Control
                 TextRenderer.DrawText(g, (ln + FirstLineNumber).ToString(), _font, new Rectangle(0, y, gw - 10, _lineH), colors.LineNumber,
                     flags | TextFormatFlags.Right);
             string line = _lines[ln];
-            if (_find != null) PaintMatches(g, line, ln, left, cols, gw, y, width, matchBrush, currentBrush, flags, null);
-            if (left < line.Length)
+            var (from, to, gap) = TextCells.Shown(line, left, cols);
+            int x = gw + (int)Math.Round(gap * _advance);
+            if (_find != null) PaintMatches(g, line, ln, from, to, x, y, width, matchBrush, currentBrush, flags, null);
+            if (from < to)
             {
-                string part = line.Substring(left, Math.Min(cols, line.Length - left));
-                TextRenderer.DrawText(g, part, _font, new Point(gw, y), colors.Text, flags);
+                string part = line[from..to];
+                TextRenderer.DrawText(g, part, _font, new Point(x, y), colors.Text, flags);
                 // Light body text doesn't read on yellow: the matches are painted again with their own text colour.
                 if (_find != null && colors.MatchText is { } onMatch)
-                    PaintMatches(g, line, ln, left, cols, gw, y, width, matchBrush, currentBrush, flags, (part, onMatch));
+                    PaintMatches(g, line, ln, from, to, x, y, width, matchBrush, currentBrush, flags, (part, onMatch));
             }
         }
         if (ShowLineNumbers)
@@ -356,17 +360,18 @@ internal sealed class TextView : Control
     }
 
     /// <summary>
-    /// Fills the visible part of each match on a line behind its text; with <paramref name="text"/>, fills it again over
-    /// the text drawn and draws that text in the colour given, clipped to the match.
+    /// Fills the visible part of each match on a line behind its text, which is the line's characters from
+    /// <paramref name="from"/> to <paramref name="to"/>, drawn at <paramref name="x"/>; with <paramref name="text"/>, fills
+    /// it again over the text drawn and draws that text in the colour given, clipped to the match.
     /// </summary>
-    private void PaintMatches(Graphics g, string line, int ln, int left, int cols, int gw, int y, int width, Brush match, Brush current, TextFormatFlags flags,
+    private void PaintMatches(Graphics g, string line, int ln, int from, int to, int x, int y, int width, Brush match, Brush current, TextFormatFlags flags,
         (string Part, Color Color)? text)
     {
         foreach (var (s, l) in RangesOf(ln))
         {
-            int a = Math.Max(s, left), b = Math.Min(s + l, Math.Min(line.Length, left + cols));
+            int a = Math.Max(s, from), b = Math.Min(s + l, to);
             if (b <= a) continue;
-            int x0 = gw + ColumnX(g, line, left, a, flags), x1 = gw + ColumnX(g, line, left, b, flags);
+            int x0 = x + ColumnX(g, line, from, a, flags), x1 = x + ColumnX(g, line, from, b, flags);
             if (x0 >= width) continue;
             var box = new Rectangle(x0, y, Math.Max(2, Math.Min(x1, width) - x0), _lineH);
             var fill = ln == _curLine && s == _curStart ? current : match;
@@ -380,7 +385,7 @@ internal sealed class TextView : Control
             {
                 g.SetClip(box);
                 g.FillRectangle(fill, box);
-                TextRenderer.DrawText(g, t.Part, _font, new Point(gw, y), t.Color, flags | TextFormatFlags.PreserveGraphicsClipping);
+                TextRenderer.DrawText(g, t.Part, _font, new Point(x, y), t.Color, flags | TextFormatFlags.PreserveGraphicsClipping);
             }
             finally
             {
@@ -390,7 +395,7 @@ internal sealed class TextView : Control
         }
     }
 
-    /// <summary>Where the character at idx starts, from the first shown column: monospace for ASCII, measured otherwise (wide and fallback glyphs).</summary>
+    /// <summary>Where the character at idx starts, from the first shown character: monospace for ASCII, measured otherwise (wide and fallback glyphs).</summary>
     private int ColumnX(Graphics g, string line, int left, int idx, TextFormatFlags flags)
     {
         if (idx <= left) return 0;
@@ -410,7 +415,9 @@ internal sealed class TextView : Control
         base.OnMouseWheel(e);
         if ((ModifierKeys & Keys.Control) != 0)
         {
-            _fontSize = Math.Clamp(_fontSize + (e.Delta > 0 ? 1 : -1), 6, 36);
+            int points = _wheelZoom.Add(e.Delta, 1);
+            if (points == 0) return;
+            _fontSize = Math.Clamp(_fontSize + points, 6, 36);
             _font.Dispose();
             _font = new Font("Consolas", _fontSize);
             Measure();
@@ -420,11 +427,14 @@ internal sealed class TextView : Control
         }
         if ((ModifierKeys & Keys.Shift) != 0)
         {
-            _h.Value = Math.Clamp(_h.Value - e.Delta / 120 * 8, 0, MaxH);
+            _h.Value = Math.Clamp(_h.Value - _wheelAcross.Add(e.Delta, 8), 0, MaxH);
             return;
         }
-        ScrollBy(-e.Delta / 120 * SystemInformation.MouseWheelScrollLines);
+        ScrollBy(-_wheelDown.Add(e.Delta, LinesPerNotch(SystemInformation.MouseWheelScrollLines, VisibleLines)));
     }
+
+    /// <summary>Lines for one notch of the wheel: Windows' setting, where -1 means one screen at a time.</summary>
+    internal static int LinesPerNotch(int setting, int page) => setting < 0 ? page : setting;
 
     private int LineAt(int y) => Math.Clamp(_v.Value + y / _lineH, 0, _lines.Length - 1);
 
@@ -507,5 +517,72 @@ internal sealed class TextView : Control
     {
         if (disposing) _font.Dispose();
         base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// The wheel's movement as whole steps. A notch is 120, but touchpads and fine wheels send many small amounts: they add up
+/// here until they make a step, and start over when the direction changes.
+/// </summary>
+internal struct WheelSteps
+{
+    private const int Notch = 120;
+    private long _rest;
+
+    /// <summary>The steps to take now, when a whole notch is <paramref name="perNotch"/> of them.</summary>
+    public int Add(int delta, int perNotch)
+    {
+        if (delta < 0 ? _rest > 0 : _rest < 0) _rest = 0;
+        long sum = _rest + (long)delta * perNotch;
+        _rest = sum % Notch;
+        return (int)(sum / Notch);
+    }
+}
+
+/// <summary>
+/// Places on a line of text in cells, the width of one Latin letter. Consolas has the letters of Latin, Greek and Cyrillic;
+/// other scripts come from other fonts, where Chinese, Japanese and Korean characters and emoji are up to two cells wide.
+/// They count as two, so a line may seem longer than it is but never shorter, and its end can always be scrolled to.
+/// </summary>
+internal static class TextCells
+{
+    // A character of another font can be a third as wide as it counts: this many times the cells are drawn, to fill the view.
+    private const int Narrowest = 3;
+
+    /// <summary>The cell where the character at <paramref name="index"/> starts; at the line's length: the cells it takes.</summary>
+    public static int At(string line, int index)
+    {
+        var before = line.AsSpan(0, index);
+        if (Ascii.IsValid(before)) return index;
+        int cells = 0;
+        foreach (char c in before) cells += Of(c);
+        return cells;
+    }
+
+    /// <summary>
+    /// The characters to draw when the first cell shown is <paramref name="left"/> and <paramref name="cols"/> cells fit:
+    /// from, to, and the cells left empty before them (a wide character that starts further left isn't drawn).
+    /// </summary>
+    public static (int From, int To, int Gap) Shown(string line, int left, int cols)
+    {
+        if (Ascii.IsValid(line))
+        {
+            int start = Math.Min(left, line.Length);
+            return (start, start + Math.Min(cols, line.Length - start), 0);
+        }
+        int cell = 0, from = 0;
+        // Nor does the line start with the second half of a character, or a mark that belongs on the one before.
+        while (from < line.Length && (cell < left || from > 0 && Of(line[from]) == 0)) cell += Of(line[from++]);
+        int gap = Math.Max(0, cell - left), to = from;
+        while (to < line.Length && (cell < left + cols * Narrowest || Of(line[to]) == 0)) cell += Of(line[to++]);
+        return (from, to, gap);
+    }
+
+    private static int Of(char c)
+    {
+        if (c < '\u0300') return 1;
+        if (char.IsSurrogate(c)) return char.IsHighSurrogate(c) ? 2 : 0; // emoji and rare ideographs
+        if (ThumbnailProvider.IsWide(c) || c is >= '\u0B80' and <= '\u0DFF' or >= '\u2600' and <= '\u27BF') return 2; // also Tamil to Sinhala, and ☀ to ➿
+        return CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format ? 0 : 1;
     }
 }

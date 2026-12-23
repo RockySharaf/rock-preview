@@ -84,11 +84,24 @@ sealed class GlobMatcher(GlobPattern glob, bool usePath) : TextMatcherBase(usePa
 sealed class RegexMatcher(Regex regex, bool usePath) : TextMatcherBase(usePath)
 {
     public override int Cost => UsePath ? 50 : 30;
-    public override bool Test(ReadOnlySpan<char> text)
+
+    public override bool IsMatch(int id, SearchContext ctx)
     {
-        try { return regex.IsMatch(text); }
-        catch (RegexMatchTimeoutException) { return false; }
+        // Looked at for every name: with a slow pattern, the names up to the scan's next check could take minutes.
+        for (int tries = 1; !ctx.Stopping; tries++)
+        {
+            try { return base.IsMatch(id, ctx); }
+            catch (RegexMatchTimeoutException) when (tries == 1) { } // once can be a busy PC that held this thread up
+            catch (RegexMatchTimeoutException)
+            {
+                ctx.RegexTimedOut();
+                return false;
+            }
+        }
+        return false;
     }
+
+    public override bool Test(ReadOnlySpan<char> text) => regex.IsMatch(text);
 }
 
 enum AffixKind { Start, End }

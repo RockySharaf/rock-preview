@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
+using Anything.Core.Thumbs;
 using Anything.Preview.Util;
 
 namespace Anything.Preview;
@@ -48,6 +49,28 @@ internal static class WicImage
         return 1;
     }
 
+    /// <summary>
+    /// Whether a picture claims more pixels than its file can be holding. The size in a header is a few bytes, but some
+    /// formats need memory for every pixel before the first one is shown: a 3 KB progressive JPEG claiming 65500 x 65500
+    /// took 5.8 GB. Up to 400 megapixels (the thumbnails' limit) anything is decoded. Over it, a picture the codec scales
+    /// while it reads is, and one whose file has at least a byte for 16 pixels (a real poster or panorama has), except a
+    /// JPEG of the kind that is held whole.
+    /// </summary>
+    internal static bool ClaimsTooMuch(long width, long height, long fileLength, bool isJpeg, bool scaledWhileRead)
+    {
+        if (scaledWhileRead || ThumbKinds.AdmitDecode(width, height) != DecodeAdmission.Refused) return false;
+        return isJpeg || width * height / 16 > fileLength;
+    }
+
+    internal static bool ClaimsTooMuch(FileStream fs, BitmapDecoder dec, BitmapFrame frame)
+    {
+        int w = frame.PixelWidth, h = frame.PixelHeight;
+        if (ThumbKinds.AdmitDecode(w, h) != DecodeAdmission.Refused) return false;
+        bool jpeg = dec is JpegBitmapDecoder;
+        var kind = jpeg ? ThumbKinds.JpegFrameOf((offset, buffer) => RandomAccess.Read(fs.SafeFileHandle, buffer, offset)) : JpegFrame.Unknown;
+        return ClaimsTooMuch(w, h, fs.Length, jpeg, ThumbKinds.ScaledWhileRead(jpeg, (uint)dec.Frames.Count, kind));
+    }
+
     private static string FormatName(string ext, BitmapDecoder? dec)
     {
         string? codec = null;
@@ -79,7 +102,7 @@ internal static class WicImage
         if (isIcon)
         {
             long best = -1;
-            for (int i = 0; i < frameCount; i++)
+            for (int i = 0; i < Math.Min(frameCount, 256); i++) // the file states the number; real icons have a dozen
             {
                 var f = dec.Frames[i];
                 long score = (long)f.PixelWidth * f.PixelHeight * 64 + f.Format.BitsPerPixel;
@@ -89,6 +112,14 @@ internal static class WicImage
 
         BitmapFrame frame = dec.Frames[frameIndex];
         int ow = frame.PixelWidth, oh = frame.PixelHeight;
+        if (ClaimsTooMuch(fs, dec, frame))
+        {
+            // Said on the info card, and not passed on: Windows' own thumbnailer would decode the same pixels.
+            var card = await InfoCard.RenderAsync(path, ct, "WIC", Array.Empty<byte>()).ConfigureAwait(false);
+            card.AddMeta("Dimensions", $"{ow} × {oh}");
+            card.AddMeta("Preview", "not shown, the picture is too large");
+            return card;
+        }
         res.SourcePixelSize = new Size(ow, oh);
         res.HasAlpha = BitmapUtil.FormatHasAlpha(frame.Format) || BitmapUtil.PaletteHasAlpha(frame);
         int orientation = ReadOrientation(frame);
@@ -102,7 +133,8 @@ internal static class WicImage
             try
             {
                 var prev = dec.Preview;
-                if (prev != null && Math.Max(prev.PixelWidth, prev.PixelHeight) >= Math.Min(1600, Math.Max(box.Width, box.Height) / 2))
+                if (prev != null && Math.Max(prev.PixelWidth, prev.PixelHeight) >= Math.Min(1600, Math.Max(box.Width, box.Height) / 2)
+                    && ThumbKinds.AdmitDecode(prev.PixelWidth, prev.PixelHeight) != DecodeAdmission.Refused)
                 {
                     bmp = BitmapUtil.ToGdi(BitmapUtil.ScaleToFit(prev, BitmapUtil.OrientBox(box, orientation)));
                     res.AddMeta("Decoded", "embedded RAW preview");
@@ -213,10 +245,14 @@ internal static class WicImage
     {
         var data = FileUtil.ReadAllCapped(path, 64L * 1024 * 1024);
         if (data == null) return null;
+        var frames = new List<Bitmap>();
         try
         {
             using var ms = new MemoryStream(data, writable: false);
-            using var img = System.Drawing.Image.FromStream(ms);
+            using var img = System.Drawing.Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+            // GDI+ makes the whole canvas in memory for every frame, at the size the file states: nothing over 64
+            // megapixels is animated (the still picture has its own limit).
+            if (ThumbKinds.AdmitDecode(img.Width, img.Height) != DecodeAdmission.Run) return null;
             var dim = new FrameDimension(img.FrameDimensionsList[0]);
             int count = img.GetFrameCount(dim);
             if (count <= 1) return null; // static GIF: WIC path
@@ -235,7 +271,6 @@ internal static class WicImage
             }
             catch { }
 
-            var frames = new List<Bitmap>();
             var frameDelays = new List<int>();
             for (int i = 0; i < Math.Min(count, maxFrames); i++)
             {
@@ -261,9 +296,11 @@ internal static class WicImage
             res.AddMeta("Duration", FileUtil.FormatDuration(TimeSpan.FromMilliseconds(total)) + $" ({total / 1000.0:0.0}s)");
             return res;
         }
-        catch (OperationCanceledException) { throw; }
-        catch
+        catch (Exception e)
         {
+            // Up to 256 MB of frames: not left for the garbage collector, which doesn't see their size.
+            foreach (var f in frames) f.Dispose();
+            if (e is OperationCanceledException) throw;
             return null;
         }
     }
@@ -283,6 +320,7 @@ internal static class WicImage
             var dec = BitmapDecoder.Create(fs, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.PreservePixelFormat |
                                                BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
             var frame = dec.Frames[Math.Clamp(index, 0, dec.Frames.Count - 1)];
+            if (ClaimsTooMuch(fs, dec, frame)) throw new InvalidDataException("This page is too large to show.");
             int o = ReadOrientation(frame);
             var bmp = BitmapUtil.ToGdi(BitmapUtil.ScaleToFit(frame, BitmapUtil.OrientBox(BitmapUtil.DecodeBox(target), o)));
             BitmapUtil.ApplyOrientation(bmp, o);

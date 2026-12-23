@@ -73,9 +73,9 @@ internal static class ResultSorter
         var items = new Item[n];
 
         Dictionary<string, int>? extRank = null;
-        if (sort is SortKey.Extension or SortKey.Type) extRank = BuildExtRanks(index, ids);
+        if (sort is SortKey.Extension or SortKey.Type) extRank = BuildExtRanks(index, ids, ct);
         Dictionary<int, int>? parentRank = null;
-        if (sort == SortKey.Path) parentRank = BuildParentRanks(index, ctx, ids);
+        if (sort == SortKey.Path) parentRank = BuildParentRanks(index, ctx, ids, ct);
 
         void Fill(int i)
         {
@@ -109,8 +109,15 @@ internal static class ResultSorter
             }
         }
 
-        if (n < 65536) for (int i = 0; i < n; i++) Fill(i);
+        // Date accessed may be read from the disk for every result (minutes, on a share): side by side, as da: reads it.
+        if (n < 65536 && sort != SortKey.DateAccessed)
+            for (int i = 0; i < n; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                Fill(i);
+            }
         else Parallel.For(0, n, new ParallelOptions { CancellationToken = ct }, Fill);
+        ct.ThrowIfCancellationRequested(); // the dates left unread once cancelled are no order
 
         ParallelSort(items, new ItemComparer(index), ct);
         if (descending) Descend<Item>(items, TiesByName(sort) ? static (a, b) => a.K1 == b.K1 && a.K2 == b.K2 : null);
@@ -133,12 +140,14 @@ internal static class ResultSorter
         return ranks.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(ext, out int r) ? r : 0;
     }
 
-    static Dictionary<string, int> BuildExtRanks(FileIndex index, int[] ids)
+    static Dictionary<string, int> BuildExtRanks(FileIndex index, int[] ids, CancellationToken ct)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "" };
         var lookup = set.GetAlternateLookup<ReadOnlySpan<char>>();
+        int seen = 0;
         foreach (int id in ids)
         {
+            if ((++seen & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
             var ext = ExtMatcher.ExtensionOf(index, id);
             if (!lookup.Contains(ext)) set.Add(ext.ToString());
         }
@@ -153,11 +162,13 @@ internal static class ResultSorter
         return ranks;
     }
 
-    static Dictionary<int, int> BuildParentRanks(FileIndex index, SearchContext ctx, int[] ids)
+    static Dictionary<int, int> BuildParentRanks(FileIndex index, SearchContext ctx, int[] ids, CancellationToken ct)
     {
         var parents = new HashSet<int>();
+        int seen = 0;
         foreach (int id in ids)
         {
+            if ((++seen & 0xFFFF) == 0) ct.ThrowIfCancellationRequested();
             int p = index.Parent(id);
             if (p != FileIndex.NoParent) parents.Add(p);
         }

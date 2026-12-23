@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Anything.Interop;
 
@@ -24,6 +25,17 @@ internal static class MenuOrder
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMenuItemInfo(IntPtr hMenu, uint item, bool byPosition, ref MENUITEMINFO info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool InsertMenuItem(IntPtr hMenu, uint item, bool byPosition, ref MENUITEMINFO info);
     [DllImport("user32.dll")] static extern bool RemoveMenu(IntPtr hMenu, uint position, uint flags);
+    [DllImport("user32.dll")] static extern bool DeleteMenu(IntPtr hMenu, uint position, uint flags);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int SHLoadIndirectString(string source, StringBuilder text, int length, IntPtr reserved);
+
+    /// <summary>Windows' own words for "Open with" and "Open with...", in the language of its menus.</summary>
+    static readonly string s_openWith = ShellText(5376) ?? "Open wit&h", s_openWithDots = ShellText(5377) ?? "Open wit&h...";
+
+    static string? ShellText(int id)
+    {
+        var text = new StringBuilder(200);
+        return SHLoadIndirectString($"@{Environment.SystemDirectory}\\shell32.dll,-{id}", text, text.Capacity, IntPtr.Zero) == 0 && text.Length > 0 ? text.ToString() : null;
+    }
 
     /// <summary>Whether a menu item's text is "Open with" (with or without its access key, "..." or a submenu).</summary>
     public static bool IsOpenWith(string? text)
@@ -66,6 +78,23 @@ internal static class MenuOrder
             {
                 if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
             }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Puts one item, <paramref name="id"/>, in the place of "Open with" and its submenu, whose choices would start their
+    /// program with this process's rights (<see cref="DesktopShell"/>): it is for Windows' own list of programs. With
+    /// <paramref name="remove"/> nothing takes its place. False when there's none.
+    /// </summary>
+    public static bool ReplaceOpenWith(IntPtr menu, uint id, bool remove, Func<uint, bool>? isOpenWith = null)
+    {
+        for (int i = GetMenuItemCount(menu) - 1; i >= 0; i--)
+        {
+            if (Read(menu, i, out string? text) is not { } item) continue;
+            if (!IsOpenWith(text) && text != s_openWith && text != s_openWithDots && !(item.hSubMenu == IntPtr.Zero && isOpenWith?.Invoke(item.wID) == true)) continue;
+            if (!DeleteMenu(menu, (uint)i, MF_BYPOSITION)) return false;
+            return remove || Native.InsertMenu(menu, (uint)i, MF_BYPOSITION, id, s_openWithDots);
         }
         return false;
     }

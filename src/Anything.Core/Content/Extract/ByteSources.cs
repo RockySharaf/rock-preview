@@ -130,7 +130,7 @@ internal sealed class ExtractBudget
     {
         Limits = limits;
         Token = ct;
-        _clock = clockMs ?? (static () => Environment.TickCount64);
+        _clock = clockMs ?? ReaderNative.AwakeMs;
         _start = _clock();
     }
 
@@ -169,6 +169,6 @@ internal sealed class ExtractBudget
         if (ElapsedMs > Limits.MaxMilliseconds) throw new ContentLimitException(ContentLimitException.Time);
     }
 
-    /// <summary>Time spent so far, throttle waits excluded.</summary>
+    /// <summary>Time spent so far, throttle waits and the time the PC slept excluded.</summary>
     public long ElapsedMs => Math.Max(0, _clock() - _start - _waited);
 }

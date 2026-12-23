@@ -315,14 +315,16 @@ public sealed class DriveIndexingManagerTests : IDisposable
         }
         long after = DateTime.UtcNow.ToFileTimeUtc();
 
-        // Folder roots keep the time of their last full scan in the database's journal position.
+        // Folder roots keep the time of their last full scan in the database's journal position, or, on a drive with a
+        // change journal, how far that was followed.
         var loaded = IndexDatabase.Load(Db, new FileIndex())!;
         var shareRow = Assert.Single(loaded, l => string.Equals(l.Path, share, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(RootKind.Folder, shareRow.Kind);
         Assert.InRange(shareRow.NextUsn, before, after);
-        Assert.InRange(Assert.Single(loaded, l => string.Equals(l.Path, local, StringComparison.OrdinalIgnoreCase)).NextUsn, before, after);
+        var localRow = Assert.Single(loaded, l => string.Equals(l.Path, local, StringComparison.OrdinalIgnoreCase));
+        if (localRow.JournalId == 0) Assert.InRange(localRow.NextUsn, before, after);
 
-        // Files added while the app is closed: a local root is rescanned at startup, a network root scanned
+        // Files added while the app is closed: a local root is caught up at startup, a network root scanned
         // within the rescan interval is not (its entries are reused, then changes are watched).
         string missedOnShare = Path.Combine(share, "added-while-closed.txt");
         string seenLocally = Path.Combine(local, "added-while-closed.txt");

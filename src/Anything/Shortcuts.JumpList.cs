@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using Anything.Core;
 
 namespace Anything;
 
@@ -33,7 +34,7 @@ internal static partial class Shortcuts
             foreach (string path in recent.Take(JumpListItems).Reverse())
             {
                 bool folder = Directory.Exists(path);
-                string target = folder ? exe : path, args = folder ? "\"" + path.TrimEnd('\\') + (path.Length <= 3 ? "\\\\" : "") + "\"" : "";
+                string target = folder ? exe : path, args = folder ? RecentFiles.OpenFolderArguments(path) : "";
                 if (removed.Contains(target + "|" + args)) continue;
                 var link = (IShellLinkW)new ShellLinkObject();
                 link.SetPath(target);

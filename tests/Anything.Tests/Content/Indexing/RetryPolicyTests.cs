@@ -75,13 +75,13 @@ public class RetryPolicyTests
     {
         var t = new RetryTable();
         Assert.Equal(60_000, t.Fail(1, 5, 0));
-        Assert.True(t.Waiting(1, 59_999));
-        Assert.False(t.Waiting(1, 60_000));
+        Assert.True(t.Waiting(1, 5, 59_999));
+        Assert.False(t.Waiting(1, 5, 60_000));
         Assert.Equal(1000 + 600_000, t.Fail(1, 5, 1000));
         Assert.Equal(2000 + 3_600_000, t.Fail(1, 5, 2000));
         Assert.Equal(long.MaxValue, t.Fail(1, 5, 3000));
         t.Succeeded(1);
-        Assert.False(t.Waiting(1, 0));
+        Assert.False(t.Waiting(1, 5, 0));
     }
 
     [Fact]

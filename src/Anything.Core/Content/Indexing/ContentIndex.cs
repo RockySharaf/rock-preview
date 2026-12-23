@@ -86,6 +86,8 @@ internal sealed class ContentIndex : ContentSource, IContentIndex, IFollowerHost
 
     internal override DocSetCache Cache => _cache;
 
+    internal override void LetGo(string rootName) => Follower?.LetGo(rootName);
+
     internal override void PrefetchCompleted()
     {
         // At once, coalesced (not on the commit debounce).
@@ -785,10 +787,16 @@ internal sealed record ContentIndexOptions(bool AllRootsInScope = false, bool Ig
     public Func<DateTime>? Clock { get; init; }
     /// <summary>Root name → volume key, prefix and display root (tests); VolumeKeys.For by default.</summary>
     public Func<string, (string Key, string RelativePrefix, string DisplayRoot)>? VolumeResolver { get; init; }
+    /// <summary>The drive letters there are now and what they show (tests); Windows' own by default, none with a VolumeResolver.</summary>
+    public Func<IReadOnlyList<Anything.Core.Indexing.DriveEntry>>? Letters { get; init; }
+    /// <summary>With <see cref="Letters"/>: where a junction or symbolic link points, null for any other folder (tests); the disk by default.</summary>
+    public Func<string, string?>? LinkTarget { get; init; }
     /// <summary>Reads run on the follower's own thread when started (tests).</summary>
     public bool InlineReads { get; init; }
-    /// <summary>No follower thread: tests drive it with RunOnce; reads inline.</summary>
+    /// <summary>No follower thread: tests drive it with RunOnce; reads inline (or not: <see cref="ThreadedReads"/>).</summary>
     public bool ManualLoop { get; init; }
+    /// <summary>With <see cref="ManualLoop"/>: files are read on the reader threads, as in the app (tests of what happens meanwhile).</summary>
+    public bool ThreadedReads { get; init; }
     /// <summary>The most-opened list's Recent Items targets (tests); the real folder by default (on-disk indexes only).</summary>
     public Func<IReadOnlyList<string>>? RecentItems { get; init; }
     /// <summary>Whether a root still lists after the watchdog cancelled a read (tests); FolderScanner.ProbeRoot by default.</summary>

@@ -175,6 +175,13 @@ internal interface IFolderView2
     [PreserveSig] int DoRename();
 }
 
+/// <summary>IEnumIDList (ShObjIdl_core.h), Next only.</summary>
+[ComImport, Guid("000214F2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IEnumIDList
+{
+    [PreserveSig] int Next(uint celt, out IntPtr rgelt, out uint pceltFetched);
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct RECT
 {
@@ -318,6 +325,19 @@ internal static class ShellNative
 
     public static string? NameOf(IShellItem item, SIGDN kind)
         => item.GetDisplayName(kind, out var p) == S_OK ? TakeString(p) : null;
+
+    /// <summary>The item of an ID list kept as bytes, or null. Nothing is asked of the disk or computer it is on.</summary>
+    public static IShellItem? ItemOf(byte[] idList)
+    {
+        IntPtr p = Marshal.AllocCoTaskMem(idList.Length);
+        try
+        {
+            Marshal.Copy(idList, 0, p, idList.Length);
+            var iid = IID_IShellItem;
+            return SHCreateItemFromIDList(p, ref iid, out var item) == S_OK ? item : null;
+        }
+        finally { Marshal.FreeCoTaskMem(p); }
+    }
 
     public static byte[] CopyPidl(IntPtr pidl)
     {

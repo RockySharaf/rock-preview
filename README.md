@@ -39,14 +39,16 @@ like PSD, AI or CorelDRAW that take ages to launch. Rock Preview fixes both:
   replace File Explorer too: folders, This PC and Win+E open in it.
 - **Drag and drop with any app**: drag files to Outlook, mail, chat and upload pages, or drop Outlook's mails and
   attachments, and files from anywhere, on a folder, in the address bar too. Dropping copies; hold **Shift** to move
-  (**Ctrl** copies, **Alt** makes a shortcut, as in Windows). Drag pinned folders in the navigation pane up or down to
-  reorder them.
+  (**Ctrl** copies, **Alt** makes a shortcut, as in Windows). Files dropped back in their own folder stay as they are.
+  Drag pinned folders in the navigation pane up or down to reorder them.
 - **👁️ Preview anything**: select a file and see it, without opening another app.
 - **🔎 Search inside files**: the words in PDFs, Office documents, emails and design files, and pictures' details, on
   your own folders and, if you switch it on, your network drives.
 - **🖼️ Thumbnails of everything**: one click shows your search results, or *every* file in a folder and its
   subfolders at once, as thumbnails.
-- **⬆️ Updates in one click**: when a new version is out, **Update now** installs it from inside the app.
+- **📱 RShare**: right-click files, choose **RShare** and scan the QR code to get them on your phone; the phone's photos
+  and files come to the PC the same way. No app on the phone, no account, no cable.
+- **⬆️ Updates itself**: a new version installs at night, or at once from **Help › Check for Updates**.
 
 <div align="center">
 <img src="docs/images/search.gif" alt="Typing a search in Rock Preview: the results change with each letter, across every drive" width="900">
@@ -197,6 +199,7 @@ documents; the first pass takes about 2 minutes in the background"):
   Bin, Album in a music folder), with the current one and its direction checked; **More...** picks other columns.
   **Extract all** shows for a selected ZIP (and 7z, RAR, TAR and the other archives this Windows opens) and inside
   one, and runs Windows' own extraction.
+- In a narrow window, the buttons the command bar has no room for are in its **…** menu, by name and with their own menus.
 - With several files selected, the status bar shows their total size, without opening or downloading any.
 - **New folder** (`Ctrl+Shift+N`) gets Windows' own name in your language, is ready to rename, and can be undone; it
   works in libraries too.
@@ -209,10 +212,13 @@ documents; the first pass takes about 2 minutes in the background"):
   File Explorer to* says (Home, This PC, Downloads or OneDrive).
 - Close Rock Preview while a copy, move or delete it started is still running and that finishes first: the program
   ends once it's done, and an update waits for it.
-- Running as administrator, Windows doesn't let other apps drop files on Rock Preview; a bar says so the first time.
+- Running as administrator, Windows doesn't let other apps drop files on Rock Preview; a bar says so the first time. The
+  files and programs you open from it still get your normal rights, as from File Explorer: **Run as administrator** in a
+  program's right-click menu gives it more.
 - The address bar runs what isn't a place in the open folder, as File Explorer's does: `cmd`, `powershell`, `wt`,
   `notepad notes.txt`; a web address opens in the browser.
-- Right-click a file: **Open**, then **Open file location** (in search results), then **Open with**.
+- Right-click a file: **Open**, then **Open file location** (in search results), then **Open with**, then
+  [**RShare**](#rshare-files-to-and-from-your-phone), which sends one or several to your phone.
 - **View › Hidden items** shows hidden files and folders (File Explorer's own setting).
 - Plug in a USB drive and a small window offers to open it, one click, in place of Windows' AutoPlay (**Settings ›
   Defaults**).
@@ -255,7 +261,13 @@ Office and other installed shell preview handlers are hosted in place; embedded 
 When an Office program is busy (a hidden copy can wait on a message nobody sees), Rock Preview shows the file's text or
 a simpler view meanwhile, and the line under the preview says so, naming the program when it can. Hover that line for
 what to do: close that Office program (in Task Manager if none of its windows is open) and select the file again.
+A previewer that was slow with a file, or failed after a wait, isn't started for that file again while Rock Preview
+runs, and after two such files in a row it is left out for every file: the simpler view shows at once. **Show original**
+above it asks the previewer anyway, and once it is quick again it is used as before.
 Videos and songs are opened only when you press **Play**, so the one selected can still be deleted, renamed or moved.
+Selecting a file that is only online (OneDrive and other cloud drives) doesn't download it: you see Windows' picture of
+it or its details, and **Download and preview** gets the file.
+Objects embedded in an RTF document are never loaded; the picture or text saved with them shows.
 
 ### Thumbnails
 Press **Thumbnails** (or `Ctrl+Shift+X`) to see files as pictures:
@@ -304,6 +316,40 @@ use Thumbnails (10 times at most).
 <img src="docs/images/search.png" alt="Instant search results with highlighted matches" width="900">
 </div>
 
+### RShare: files to and from your phone
+Send files between this PC and a phone, with no app and no account:
+
+1. Right-click a file or folder, or several you selected, and choose **RShare**; or press **RShare** at the right end of
+   the command bar (just a phone in a narrow window; also **Settings ⌄ › File › RShare...**). A small window shows a QR
+   code; what you had selected is already on the phone's list.
+2. Scan the code with the phone's camera: a page from this PC opens in its browser.
+3. There, **Send files to this PC** takes photos, videos and other files from the phone, and **Save** gets the ones the
+   PC offers. Pictures and videos have **Open** too, to keep them with the phone's photos.
+
+To offer more, drop files and folders on the window, or select them and choose **RShare** again; a folder arrives as a
+.zip. What the phone sends is saved in the folder you had open, or in Downloads (**Change...** picks another), and never
+replaces a file: a second *photo.jpg* becomes *photo (2).jpg*. Windows treats these files like downloads. One phone at a
+time can use a code; **New code** is for another one.
+
+It works from Windows' own File Explorer too: select the files there, right-click and choose **Send to › RShare**. On
+Windows 11, **Send to** is under **Show more options** (or hold `Shift` while you right-click). Windows passes a few
+hundred files at a time this way and does nothing at all with more: put those in a folder and send that. The installed
+version adds it by itself the first time it runs; **Settings › General › RShare in File Explorer** takes it out again, or
+adds it for a portable copy. The Microsoft Store version can't add it.
+
+The phone can reach this PC only while that window is open, and only over your own network; after 15 minutes in which no
+phone uses it, it stops by itself. Files go straight between the phone and the PC, not over the internet, and aren't
+encrypted on the way, so use a network you trust. It doesn't work while Rock Preview runs as administrator.
+
+If the page doesn't open on the phone:
+
+- Put it on the same Wi-Fi as the PC, not a guest network, and turn mobile data off if the phone keeps using that.
+- Windows asks once whether Rock Preview may use the network: choose **Allow**. If you didn't, turn it on in **Windows
+  Security › Firewall & network protection › Allow an app through firewall**. The Microsoft Store version doesn't need
+  to ask on a private network.
+- If the window says Windows has the network marked Public and it is your own Wi-Fi, set it to **Private network** in
+  Windows Settings (the window has a link).
+
 ### Use it instead of Windows File Explorer (optional)
 Turn on **Settings › General › Use instead of Windows File Explorer** (or the same box in Setup) and Rock Preview
 takes over:
@@ -325,7 +371,8 @@ Rock Preview doesn't patch File Explorer to change that.
 ## Install
 
 1. Download **`RockPreview-Setup.exe`** from the [latest release](https://github.com/RockySharaf/rock-preview/releases/latest)
-   and run it. Choose *Just me* (no administrator needed) or *Everyone on this PC*. Instant indexing, a desktop
+   and run it. Choose *Just me* (no administrator needed) or *Everyone on this PC* (in Program Files, or in a new folder
+   of its own that setup lets only administrators change; it says so when a folder won't do). Instant indexing, a desktop
    shortcut, *Start with Windows* (so `Alt+X` opens Rock Preview at any time), *Use it instead of Windows File
    Explorer* and new-version notices are all on by default; untick any you don't want. When setup finishes, a small
    window in the corner gives a short tour, ticking off each step as you try it: `Alt+X` to hide Rock Preview
@@ -335,8 +382,8 @@ Rock Preview doesn't patch File Explorer to change that.
    Setup also asks whether to **search inside files**: names only (the default), also inside documents, or also
    pictures' details, each with its size and first-pass time worked out from your folders. Change it, or add drives
    and network folders, any time in **Settings › Indexing**; the app offers it once if you install without choosing.
-   To update, click **Update now** when the app says a new version is out (see [Updates](#updates)), or run the new
-   Setup: it closes the running copy (wherever it runs from), replaces it and keeps your settings and earlier choices.
+   It keeps itself up to date (see [Updates](#updates)). You can run the new Setup too: it closes the running copy
+   (wherever it runs from), replaces it and keeps your settings and earlier choices.
    An older copy is replaced wherever it is, under either name (an install from when the app was called Ultimate File
    Explorer moves to the Rock Preview folder): its shortcuts, start with Windows and Settings › Apps entry go, your
    taskbar pin opens the new one, and your settings and search index stay (the app checks the index when it starts and
@@ -358,7 +405,7 @@ also installed, Uninstall removes the installed copy and leaves what the portabl
 and says so: open the portable copy again afterwards for Remove from this PC.
 
 The portable version has no Settings › Apps entry. If it set Windows up for itself (*Use instead of Windows File
-Explorer*, *Start when Windows starts* or instant indexing), **Settings › About › Remove from this PC** turns all of that
+Explorer*, *Start when Windows starts*, *RShare in File Explorer* or instant indexing), **Settings › About › Remove from this PC** turns all of that
 off, with the same question about your settings and search index, and keeps the program file (`RockPreview.exe`, or
 whatever you renamed it to): delete it afterwards. The instant-indexing service is one for the whole PC, so it stays if
 other accounts on this PC use it too (not a local account deleted from this PC). If the copy set nothing up, deleting
@@ -369,9 +416,10 @@ its file is all there is to do.
 > time. After that Rock Preview runs as a normal app (no more prompts) and the service reads the drives for it, like
 > Everything's service. You can also turn it on later from the yellow bar or **Settings › Indexing**. Without it,
 > Rock Preview still works: it indexes by scanning folders. New files still show up at once, but the first index
-> takes longer and each start reads the drives again to catch up. Each update replaces the service too (stopped,
-> replaced and started again; Windows asks for permission); if that was declined, the app offers it in its yellow bar
-> when it starts.
+> takes longer. After that, each start usually only reads the folders that changed meanwhile (see the
+> [Microsoft Store version](#microsoft-store-version), which works the same way). When the service itself changes, an
+> update replaces it too (stopped, replaced and started again; Windows asks for permission); if that was declined, the
+> app offers it in its yellow bar when it starts.
 
 > **Windows SmartScreen** may say "Windows protected your PC" because the download isn't code-signed. Click **More
 > info › Run anyway**. The [Microsoft Store version](#microsoft-store-version) installs without the warning.
@@ -383,37 +431,43 @@ but Microsoft signs it, so Windows installs it without a warning, and the Store 
 few things work differently there:
 
 - **Instant indexing is optional**: unless you turn it on, the Store version builds its index by scanning folders.
-  New, changed and deleted files show up at once either way, but the first index takes longer, and each time Rock
-  Preview starts it reads the drives again in the background to catch up on what changed while it was closed (searches
-  work meanwhile). Turn it on in **Settings › Indexing** (or from the yellow bar) and Windows asks for permission each
-  time Rock Preview starts (if it started with Windows, when you first open its window); a small helper then reads the
-  drives in seconds until you exit Rock Preview, which closing its window to the tray doesn't do. It needs a Windows
-  account that is an administrator. Rock Preview never runs its own window as administrator (there's no **Run as
-  Administrator**), so dragging files in keeps working. If the GitHub version's Setup installed the **Rock Preview
-  Service** for you on this PC, that service reads the drives for the Store version instead, with no prompts.
+  New, changed and deleted files show up at once either way, but the first index takes longer. After that, each start
+  usually only reads the folders that changed while Rock Preview was closed: Windows keeps a list of them for each NTFS
+  drive. When that list doesn't reach back far enough (after some days, or a day of heavy use), and on drives without
+  one (FAT32, exFAT), the drive is read again in the background. Searches work meanwhile. Turn instant indexing on in
+  **Settings › Indexing** and Windows asks for permission each time Rock Preview starts (if it started with Windows,
+  when you first open its window); a small helper then reads the drives in seconds until you exit Rock Preview, which
+  closing its window to the tray doesn't do. It needs a Windows account that is an administrator. Rock Preview never
+  runs its own window as administrator (there's no **Run as Administrator**), so dragging files in keeps working. If the
+  GitHub version's Setup installed the **Rock Preview Service** for you on this PC, that service reads the drives for
+  the Store version instead, with no prompts.
 - **Use instead of Windows File Explorer** isn't in it: the Store version leaves File Explorer as it is.
 - **Start when Windows starts** is off until you turn it on: Rock Preview offers it once when it first starts, and
   **Settings › General** has it. Task Manager's **Startup apps** can turn it off too. With it on, the hotkey works
   right after you sign in and the drives are caught up by the time you search.
 - When the Store updates it, Rock Preview asks Windows to start it again in the tray.
-- There's no Setup, update check or **Update now**: the Store does all of that. Uninstall it from Windows'
+- There's no Setup and no update check: the Store does all of that. Uninstall it from Windows'
   **Settings › Apps**.
 
 ### Updates
 
-Rock Preview tells you when a new version is out. Once a day it asks GitHub for its latest release; when there is a
-newer one you get a Windows notification and a bar in the window. **Update now** (in the bar, **Help › Check for
-Updates** and the tray icon's menu) downloads the newest installer from GitHub, however many versions came out since,
-checks it against the size and SHA-256 GitHub gives for it, and updates the installed copy in place: the app closes and
-opens again a few seconds later, with your settings, index, bookmarks and choices (shortcuts, start with Windows, File
-Explorer's place, instant indexing, search inside files) as they were. If it can't, it says why and the version you had
-opens again. The portable copy links to the release page instead. **Help › Check for Updates** checks right away. Turn the
-daily check off in Setup or **Settings › General**.
+Rock Preview updates itself; there is nothing to click. Once a day it asks GitHub for its latest release. A newer one
+installs at the time set in **Settings › General › Update automatically** (11:00 PM unless you change it), even with Rock
+Preview open (it opens again after), or the next time the PC is on. It also installs when Rock Preview is closed to the
+background, and comes back there. An update never cuts a copy, move or delete short, and one that starts while no window
+is open doesn't close a window you open meanwhile: it waits for the next quiet moment.
 
-With **Update automatically** on (**Settings › General**, on unless you turn it off), a new version installs by itself
-while Rock Preview is closed to the background, and comes back there; nothing to click. Where Windows would have to ask
-for permission (installed for everyone, or run as administrator) the bar offers **Update now** instead. Turning on instant
-indexing asks Windows for permission once: updates don't ask again unless the service itself changes.
+**Help › Check for Updates** checks right away and installs a newer version at once. An update downloads the newest
+installer from GitHub, however many versions came out since, checks it against the size and SHA-256 GitHub gives for it,
+and updates the installed copy in place: the app closes and opens again a few seconds later, with your settings, index,
+bookmarks and choices (shortcuts, start with Windows, File Explorer's place, instant indexing, search inside files) as
+they were. If it can't, it says why and the version you had opens again.
+
+A copy installed for everyone, or run as administrator, doesn't update by itself, as Windows has to ask for permission:
+**Help › Check for Updates** (or the tray icon's menu) installs the new version. The portable copy opens the release page
+there instead. **Settings › General** says so in both. Turn the daily check off in Setup or **Settings › General**, and
+nothing installs by itself either. Turning on instant indexing asks Windows for permission once: updates don't ask again
+unless the service itself changes.
 
 The [Microsoft Store version](#microsoft-store-version) doesn't do any of this: the Store updates it, and
 **Help › Check for Updates** opens its page in the Store.
@@ -446,6 +500,7 @@ The [Microsoft Store version](#microsoft-store-version) doesn't do any of this: 
 | `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | Sort by Name, Path, Size, Extension, Type, Date Modified, Date Created, Attributes; Date Recently Changed |
 | `Ctrl+D` | Bookmark the current search |
 | `Ctrl+,` | Settings (also the gear on the command bar; its arrow has the rest of Explorer's **⋯** menu) |
+| `F10`, or `Alt` by itself | Go to the command bar: the arrows move along it, `Enter` or `↓` opens a button's menu, `Esc` goes back |
 | `Ctrl+N` | New window, on the current folder |
 | `Esc` | Clear the search / back to the folder |
 | `F1` | Help: how to use Rock Preview, every key, and the search syntax |
@@ -488,12 +543,16 @@ RockPreview.exe [search text]        open with a search
 RockPreview.exe -path "D:\Projects"  open a folder
 RockPreview.exe -explorer [-path X]  a new tab in the window used last, like File Explorer (at X, or where it opens)
 RockPreview.exe /select,"D:\a.pdf"   open the item's folder with it selected (also -select <path>)
+RockPreview.exe -rshare "D:\a.pdf"    open RShare with these files on the phone's list (what Send to › RShare runs)
 RockPreview.exe -admin               restart elevated (instant NTFS index; does nothing in the Store version)
 RockPreview.exe -startup             start in the background
 RockPreview.exe -exit                close the running instance
 rockpreview-cli ext:pdf size:>10mb   search the saved index from a script (-h for options; -da, -run-count add columns)
 rockpreview-cli content:invoice      search inside files too, from the text index (-match-content: plain words too)
 ```
+
+`rockpreview-cli` writes UTF-8 to a file or another program. When you pipe its output on in PowerShell, run
+`[Console]::OutputEncoding = [Text.Encoding]::UTF8` first, or names with accents come out wrong.
 
 ## Build from source
 
@@ -521,7 +580,8 @@ powershell -ExecutionPolicy Bypass -File build\Publish.ps1
 
 Rock Preview runs entirely on your PC. It has no telemetry and no account. Its index and settings stay in
 `%LOCALAPPDATA%\Rock Preview` and `%APPDATA%\Rock Preview` (with `Run History.csv`, which files you opened from the
-results and when; **Settings › Indexing › Run history** turns it off or clears it).
+results and when; **Settings › Indexing › Run history** turns it off or clears it). The settings and the run history each
+have a `.bak` copy beside them, used when their file can't be read.
 
 Search inside files is off unless you choose it. When it's on: a copy of each document's text (up to 1 MB) is kept on
 this PC, in your own profile; never pictures or layout, and nothing leaves this PC. It is kept in
@@ -535,13 +595,19 @@ deletes it too.
 `rockpreview-cli` can read the text index (as it reads the name index), and a CSV exported with the **Matching text**
 column contains document text.
 
-Its only network connection is to GitHub, for new versions: at most once a day (and when you choose **Help › Check
+It connects only to GitHub, for new versions: at most once a day (and when you choose **Help › Check
 for Updates**) it asks GitHub's API for the latest release of `RockySharaf/rock-preview`. The request carries
 Rock Preview's version number and nothing about you, your PC or your files; GitHub sees it like any web request. When
-there is a newer version, **Update now** downloads its installer from the release on GitHub (with **Update
-automatically** on, the app downloads it by itself), and uses it only when its SHA-256 is the one GitHub gives. Turn the
-check off in Setup or **Settings › General** and Rock Preview connects to nothing, unless you choose **Help › Check for
-Updates**. Setup shows this, with a link to this policy, before it installs anything.
+there is a newer version, the installed copy downloads its installer from the release on GitHub (by itself with **Update
+automatically** on, otherwise when you choose **Help › Check for Updates**), and uses it only when its SHA-256 is the one
+GitHub gives. Turn the check off in Setup or **Settings › General** and Rock Preview connects to nothing, unless you
+choose **Help › Check for Updates**. Setup shows this, with a link to this policy, before it installs anything.
+
+[RShare](#rshare-files-to-and-from-your-phone) is the only thing that lets another device reach Rock Preview, and only while you have
+its window open. This PC then answers on its address in your own network (on a port from 48700 to 48719), never on the
+internet, and only the first phone that opens the random address in the QR code gets the page. Files go straight between
+the two, not encrypted, so use a network you trust. Rock Preview keeps no record of it: not the code, the phone or the
+files' names. Closing the window ends it.
 
 The Microsoft Store version connects to nothing at all: the Store updates it. Windows keeps the files it creates in the
 app's own storage (under `%LOCALAPPDATA%\Packages`) and deletes them when it's uninstalled. On a PC that also has the

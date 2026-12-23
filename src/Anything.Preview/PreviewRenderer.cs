@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Anything.Preview.Interop;
+using Anything.Preview.Thumbnails;
 using Anything.Preview.Util;
 
 namespace Anything.Preview;
@@ -43,6 +44,8 @@ public static class PreviewRenderer
             nf.AddMeta("Error", "The file does not exist (it may have been moved or deleted).");
             return nf;
         }
+        bool notHere = ThumbSources.Stat(path, out _, out _, out bool away) && away;
+        if (notHere && !options.Download) return await OnlineOnlyAsync(path, targetSize, ct).ConfigureAwait(false);
 
         string ext = GetExtension(path);
         byte[] head;
@@ -65,6 +68,8 @@ public static class PreviewRenderer
             try
             {
                 r = await step.Run().ConfigureAwait(false);
+                // A hosted previewer reads the file on the window's thread, which would wait for the download: all of it now.
+                if (notHere && r?.Kind == PreviewKind.HostedHandler) FileUtil.ReadThrough(path, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -85,6 +90,20 @@ public static class PreviewRenderer
         var info = await InfoCard.RenderAsync(path, ct, "Info", head.Length > 4096 ? head[..4096] : head).ConfigureAwait(false);
         info.Diagnostics.AddRange(diag);
         return info;
+    }
+
+    /// <summary>
+    /// A file whose contents are not on this PC: reading any of it would download it, and the file was only selected. So
+    /// Windows' own picture of it (which it gets from the cloud provider), as in the thumbnails, or its icon and facts.
+    /// </summary>
+    private static async Task<PreviewResult> OnlineOnlyAsync(string path, Size targetSize, CancellationToken ct)
+    {
+        PreviewResult? r = null;
+        try { r = await ShellThumbnailAsync(path, targetSize, ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
+        r ??= await InfoCard.RenderAsync(path, ct, "Info", openFile: false).ConfigureAwait(false);
+        r.OnlineOnly = true;
+        return r;
     }
 
     private static PreviewResult Error(string path, string provider, Exception ex)
@@ -248,14 +267,20 @@ public static class PreviewRenderer
             // Word can save RTF under a .doc name: it takes the same steps as a real .rtf, not the raw text view.
             case ".doc" when isRtf:
             case ".dot" when isRtf:
+                Step RtfHandler = new("PreviewHandler", () =>
+                {
+                    var r = opt.AllowHostedHandler ? HandlerResult(path, ext) : null;
+                    if (r != null) r.HandlerOutOfProcess = true;
+                    return Task.FromResult(r);
+                });
                 if (text)
                 {
                     steps.Add(BuiltIn("RTF", () => RtfResult(path), thumbnailFirst: false));
                     steps.Add(Text);
-                    steps.Add(Handler);
+                    steps.Add(RtfHandler);
                     break;
                 }
-                steps.Add(Handler);
+                steps.Add(RtfHandler);
                 AddSync("RTF", () => RtfResult(path));
                 steps.Add(Text);
                 break;
@@ -350,7 +375,7 @@ public static class PreviewRenderer
                     steps.Add(ShellThumb);
                     steps.Add(Text);
                 }
-                else if (MediaPreview.Video.Contains(ext) || MediaPreview.Audio.Contains(ext))
+                else if (MediaPreview.IsMedia(ext, head))
                 {
                     Add("Media", async () => await MediaPreview.RenderAsync(path, ext, target, ct).ConfigureAwait(false));
                 }
@@ -460,7 +485,8 @@ public static class PreviewRenderer
         {
             using var s = new FileStream(path + ":Zone.Identifier", FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var r = new StreamReader(s);
-            string text = r.ReadToEnd();
+            var head = new char[4096]; // the zone comes first; a stream of any size can be attached to a file
+            string text = new(head, 0, r.ReadBlock(head, 0, head.Length));
             int i = text.IndexOf("ZoneId=", StringComparison.OrdinalIgnoreCase);
             return i >= 0 && i + 7 < text.Length && text[i + 7] is '3' or '4';
         }
@@ -598,8 +624,16 @@ public static class PreviewRenderer
 
     private static PreviewResult? RtfResult(string path)
     {
-        var bytes = FileUtil.ReadHead(path, 8 * 1024 * 1024);
+        using var fs = FileUtil.OpenShared(path);
+        long length = fs.Length;
+        var bytes = FileUtil.ReadUpTo(fs, 8 * 1024 * 1024);
         if (!Bytes.StartsWithAscii(bytes, "{\\rtf")) return null;
-        return new PreviewResult(path, PreviewKind.Document, "RTF") { FormatName = "Rich Text document", Rtf = System.Text.Encoding.Latin1.GetString(bytes) };
+        var r = new PreviewResult(path, PreviewKind.Document, "RTF")
+        {
+            FormatName = "Rich Text document",
+            Rtf = RtfObjects.Remove(System.Text.Encoding.Latin1.GetString(bytes)),
+        };
+        if (bytes.Length < length) r.AddMeta("Shown", $"first {FileUtil.FormatShortSize(bytes.Length)} of {FileUtil.FormatShortSize(length)}");
+        return r;
     }
 }

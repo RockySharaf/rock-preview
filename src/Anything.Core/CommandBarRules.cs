@@ -3,7 +3,7 @@ namespace Anything.Core;
 /// <summary>
 /// Rules for the command bar and status bar over the Explorer view that need no view, so they can be tested: which
 /// layout the View menu marks and its keys, which way a new sort goes, which files get "Extract all", what a selection
-/// adds up to, and where a new folder can be made.
+/// adds up to, where a new folder can be made, and what the "…" menu calls a button.
 /// </summary>
 public static class CommandBarRules
 {
@@ -93,6 +93,25 @@ public static class CommandBarRules
     public static bool CanMakeFolderIn(string? fileSystemPath, string? parsingName)
         => !string.IsNullOrEmpty(fileSystemPath)
            || parsingName is { } p && p.EndsWith(".library-ms", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A button's tooltip as a menu's row: what it says, and apart from it the keys it names in brackets, as menus show
+    /// them ("Cut (Ctrl+X)" is Cut with Ctrl+X). Other words in brackets are left alone.
+    /// </summary>
+    public static (string Name, string? Keys) MenuRow(string? tooltip)
+    {
+        tooltip ??= "";
+        for (int open = tooltip.IndexOf('('); open >= 0; open = tooltip.IndexOf('(', open + 1))
+        {
+            int close = tooltip.IndexOf(')', open);
+            if (close < 0) break;
+            string keys = tooltip[(open + 1)..close];
+            if (keys is "Del" or "Esc" or ['F', >= '1' and <= '9', ..] || keys.StartsWith("Ctrl+", StringComparison.Ordinal)
+                || keys.StartsWith("Alt+", StringComparison.Ordinal) || keys.StartsWith("Shift+", StringComparison.Ordinal))
+                return (tooltip[..open].TrimEnd(), keys);
+        }
+        return (tooltip, null);
+    }
 
     /// <summary>Above this many selected items the status bar shows the count only, without adding up their sizes.</summary>
     public const int SelectionSizeLimit = 10_000;

@@ -93,6 +93,7 @@ internal sealed class ShellContextMenu
     const uint FirstShellId = 1;
     const uint LastShellId = 0x7000;
     const uint FirstExtraId = 0x7100;
+    const uint OpenWithId = 0x70FF;
 
     static IContextMenu2? s_menu2;
     static IContextMenu3? s_menu3;
@@ -135,20 +136,12 @@ internal sealed class ShellContextMenu
     public static bool Show(IWin32Window owner, IReadOnlyList<string> paths, Point screenPoint, IReadOnlyList<ExtraMenuItem> extras, Action? onRename,
         Action<bool>? onDelete = null, Func<bool>? onPaste = null)
     {
-        if (paths.Count == 0) return false;
-        var pidls = new List<IntPtr>();
+        if (paths.Count == 0 || ShellIdLists.Of(paths) is not { } pidls) return false;
         IntPtr folderPtr = IntPtr.Zero, menuPtr = IntPtr.Zero, hmenu = IntPtr.Zero;
         IShellFolder? folder = null;
         object? menuObj = null;
         try
         {
-            foreach (var p in paths)
-            {
-                if (Native.SHParseDisplayName(p, IntPtr.Zero, out IntPtr pidl, 0, out _) != 0 || pidl == IntPtr.Zero)
-                    return false;
-                pidls.Add(pidl);
-            }
-
             // Same parent -> bind to the parent folder with child pidls; otherwise use the desktop with absolute pidls.
             string? parent0 = Path.GetDirectoryName(paths[0]);
             bool sameParent = paths.All(p => string.Equals(Path.GetDirectoryName(p), parent0, StringComparison.OrdinalIgnoreCase));
@@ -192,9 +185,9 @@ internal sealed class ShellContextMenu
                 Native.InsertMenu(hmenu, insertAt + (uint)i, Native.MF_BYPOSITION | Native.MF_STRING, (UIntPtr)(FirstExtraId + (uint)i), extras[i].Text);
             Native.InsertMenu(hmenu, insertAt + (uint)extras.Count, Native.MF_BYPOSITION | Native.MF_SEPARATOR, UIntPtr.Zero, null);
             // Open, Open file location (the first extra), then Open with.
-            if (extras.Count > 0)
-                MenuOrder.MoveOpenWith(hmenu, (int)insertAt + 1, id => id >= FirstShellId && id <= LastShellId
-                    && GetVerb(menu, id - FirstShellId) is "openas" or "openwith");
+            bool IsOpenWith(uint id) => id >= FirstShellId && id <= LastShellId && GetVerb(menu, id - FirstShellId) is "openas" or "openwith";
+            if (extras.Count > 0) MenuOrder.MoveOpenWith(hmenu, (int)insertAt + 1, IsOpenWith);
+            if (DesktopShell.Needed) MenuOrder.ReplaceOpenWith(hmenu, OpenWithId, remove: paths.Count > 1, IsOpenWith); // Windows' list takes one file
 
             s_menu3 = menuObj as IContextMenu3;
             s_menu2 = s_menu3 is null ? menuObj as IContextMenu2 : null;
@@ -210,6 +203,7 @@ internal sealed class ShellContextMenu
             }
 
             if (cmd <= 0) return true;
+            if (cmd == OpenWithId) { FileOps.OpenWith(owner, paths[0]); return true; }
             if (cmd >= FirstExtraId && cmd < FirstExtraId + extras.Count)
             {
                 extras[cmd - (int)FirstExtraId].Invoke();
@@ -231,6 +225,11 @@ internal sealed class ShellContextMenu
                     return true;
                 }
                 if (string.Equals(verb, "paste", StringComparison.OrdinalIgnoreCase) && onPaste is not null && onPaste()) return true;
+                if (DesktopShell.Needed && Anything.Core.FileCommands.OpensProgram(paths, verb))
+                {
+                    FileOps.Open(owner, paths, verb);
+                    return true;
+                }
                 var info = new CMINVOKECOMMANDINFOEX
                 {
                     cbSize = Marshal.SizeOf<CMINVOKECOMMANDINFOEX>(),
@@ -266,17 +265,13 @@ internal sealed class ShellContextMenu
     public static bool InvokeVerb(IWin32Window owner, IReadOnlyList<string> paths, string verb)
     {
         if (paths.Count == 0) return false;
-        var pidls = new List<IntPtr>();
+        if (DesktopShell.Needed && Anything.Core.FileCommands.OpensProgram(paths, verb) && DesktopShell.OpenFiles(paths, verb)) return true;
+        if (ShellIdLists.Of(paths) is not { } pidls) return false;
         IntPtr folderPtr = IntPtr.Zero, menuPtr = IntPtr.Zero, hmenu = IntPtr.Zero, verbA = IntPtr.Zero, verbW = IntPtr.Zero;
         IShellFolder? folder = null;
         object? menuObj = null;
         try
         {
-            foreach (var p in paths)
-            {
-                if (Native.SHParseDisplayName(p, IntPtr.Zero, out IntPtr pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return false;
-                pidls.Add(pidl);
-            }
             if (Native.SHGetDesktopFolder(out folderPtr) != 0) return false;
             folder = (IShellFolder)Marshal.GetObjectForIUnknown(folderPtr);
             Guid iidMenu = IID_IContextMenu;
@@ -378,12 +373,14 @@ internal sealed class ShellContextMenu
     static readonly Guid CLSID_NewMenu = new("D969A300-E7FF-11d0-A93B-00A0C90F2719");
 
     [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr hMenu, int nPos);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     /// <summary>
     /// Shows Explorer's own "New" menu (Folder, Shortcut, Text Document...) for <paramref name="folder"/>. With
-    /// <paramref name="site"/> = that folder's shell view, the shell selects the new item and starts renaming it.
+    /// <paramref name="site"/> = that folder's shell view, the shell selects the new item and starts renaming it. Opened from
+    /// the <paramref name="keyboard"/>, its first row is highlighted, as in every other menu.
     /// </summary>
-    public static bool ShowNewMenu(IWin32Window owner, string folder, object? site, Point screenPoint)
+    public static bool ShowNewMenu(IWin32Window owner, string folder, object? site, Point screenPoint, bool keyboard)
     {
         IntPtr pidl = IntPtr.Zero, hmenu = IntPtr.Zero;
         object? obj = null;
@@ -403,6 +400,7 @@ internal sealed class ShellContextMenu
             s_menu3 = obj as IContextMenu3;
             s_menu2 = s_menu3 is null ? obj as IContextMenu2 : null;
             int cmd;
+            if (keyboard) PostMessage(owner.Handle, 0x0100 /* WM_KEYDOWN */, (IntPtr)0x28 /* VK_DOWN */, IntPtr.Zero); // the menu takes it
             try { cmd = Native.TrackPopupMenuEx(sub, Native.TPM_RETURNCMD, screenPoint.X, screenPoint.Y, owner.Handle, IntPtr.Zero); }
             finally
             {

@@ -14,7 +14,7 @@ public class TextReadersTests
         var doc = ReaderRun.Bytes(Encoding.UTF8.GetBytes("one\r\ntwo\rthree\nfour\ffive"), "txt");
         Assert.Equal(DocStatus.Ok, doc.Status);
         Assert.Equal("one\ntwo\nthree\nfour\nfive", doc.Body); // a form feed in a text file is a line end, never a page
-        Assert.Equal(1, doc.ExtractorVersion);
+        Assert.Equal(2, doc.ExtractorVersion);
     }
 
     [Fact]
@@ -63,6 +63,17 @@ public class TextReadersTests
         Assert.Equal("Page & Title", doc.Field(DocField.Title));
         Assert.Equal("alpha; beta", doc.Field(DocField.Keywords));
         Assert.Equal("A summary", doc.Field(DocField.Comment));
+    }
+
+    [Theory]
+    [InlineData("HTM")]
+    [InlineData("Html")]
+    public void Html_is_read_as_a_page_however_its_extension_is_spelled(string extension)
+    {
+        var bytes = Encoding.UTF8.GetBytes("<html><head><title>Front page</title><style>p{color:red}</style></head><body><p>caf&eacute; opens</p><script>var hidden;</script></body></html>");
+        var doc = ReaderRun.Bytes(bytes, extension);
+        Assert.Equal("café opens", doc.Body.Trim());
+        Assert.Equal("Front page", doc.Field(DocField.Title));
     }
 
     [Theory]

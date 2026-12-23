@@ -23,13 +23,16 @@ internal sealed partial class ExplorerHost
     bool OpenShortcutFolder()
     {
         if (ShortcutFolderTarget() is not { } target) return false;
-        BeginInvoke(() => // not inside the view's own callback
-        {
-            if (target.Path != null) Navigate(target.Path);
-            else if (target.Pidl != null) Navigate(target.Pidl, historyNavigation: false);
-        });
+        if (target.Path != null) OpenAfterCommand(target.Path);
+        else if (target.Pidl != null) BeginInvoke(() => Navigate(target.Pidl, historyNavigation: false));
         return true;
     }
+
+    /// <summary>Opens a folder the view's default command was given, not inside the view's own callback.</summary>
+    void OpenAfterCommand(string location) => BeginInvoke(() =>
+    {
+        if (!Navigate(location)) NavigationFailed?.Invoke($"Can't open \"{location}\"");
+    });
 
     /// <summary>The selected shortcut's folder, by its path or (a place not on disk) by its item; null when there is none to open.</summary>
     (string? Path, byte[]? Pidl)? ShortcutFolderTarget()
@@ -74,9 +77,11 @@ internal sealed partial class ExplorerHost
     static (string? Path, byte[]? Pidl)? FolderTarget(IShellLinkW link)
     {
         var buffer = new StringBuilder(1024);
-        if (link.GetPath(buffer, buffer.Capacity, IntPtr.Zero, 0) == ShellNative.S_OK && buffer.Length > 0)
+        if (link.GetPath(buffer, buffer.Capacity, out var target, 0) == ShellNative.S_OK && buffer.Length > 0)
         {
             string path = Environment.ExpandEnvironmentVariables(buffer.ToString());
+            // On another computer the shortcut's own word is taken for it, and Navigate waits for the computer to answer.
+            if (NetworkPlaces.MayKeepWaiting(path) && (target.dwFileAttributes & (uint)FileAttributes.Directory) != 0) return (path, null);
             // A folder on a share that is down keeps Directory.Exists waiting: after a moment the shortcut is the view's.
             return FolderTabs.Within(() => Directory.Exists(path), ShortcutTargetWait) == true ? (path, null) : null;
         }
@@ -85,13 +90,13 @@ internal sealed partial class ExplorerHost
         try
         {
             var iid = ShellNative.IID_IShellItem;
-            if (ShellNative.SHCreateItemFromIDList(pidl, ref iid, out var target) != ShellNative.S_OK || target == null) return null;
+            if (ShellNative.SHCreateItemFromIDList(pidl, ref iid, out var place) != ShellNative.S_OK || place == null) return null;
             try
             {
                 const uint mask = ShellSelection.SfgaoFolder | ShellSelection.SfgaoStream;
-                return target.GetAttributes(mask, out uint attrs) >= 0 && FolderTabs.CanOpenInTab(attrs) ? (null, ShellNative.CopyPidl(pidl)) : null;
+                return place.GetAttributes(mask, out uint attrs) >= 0 && FolderTabs.CanOpenInTab(attrs) ? (null, ShellNative.CopyPidl(pidl)) : null;
             }
-            finally { Marshal.ReleaseComObject(target); }
+            finally { Marshal.ReleaseComObject(place); }
         }
         finally { ShellNative.ILFree(pidl); }
     }
@@ -100,7 +105,14 @@ internal sealed partial class ExplorerHost
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IShellLinkW
     {
-        [PreserveSig] int GetPath([MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);
+        [PreserveSig] int GetPath([MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, out WIN32_FIND_DATAW pfd, uint fFlags);
         [PreserveSig] int GetIDList(out IntPtr ppidl);
+    }
+
+    /// <summary>What a shortcut remembers of its target. Only the attributes are used.</summary>
+    [StructLayout(LayoutKind.Sequential, Size = 592)]
+    struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
     }
 }

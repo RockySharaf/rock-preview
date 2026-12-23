@@ -145,6 +145,24 @@ internal sealed partial class AnythingApp : ApplicationContext
         RefreshDrives();
         _autoPlay.Set(Settings.UsbPrompt && !IsDemo);
         QueueJumpList();
+        KeepSendTo();
+    }
+
+    /// <summary>
+    /// RShare in File Explorer's Send to menu (<see cref="SendToMenu"/>): the installed copy puts it there, once per user.
+    /// Not one that runs as administrator, where RShare doesn't work, nor while it isn't known whether it was done before.
+    /// </summary>
+    void KeepSendTo()
+    {
+        if (StorePackage.IsInstalled || InstalledCopy is null || Program.IsElevated() || Settings.LoadProblem is not null
+            || Environment.ProcessPath is not { } exe) return;
+        bool made = Settings.SendToMade;
+        Task.Run(() =>
+        {
+            try { SendToMenu.KeepUp(exe, made); }
+            catch (Exception) { return; } // tried again at the next start
+            if (!made) Post(() => { Settings.SendToMade = true; Settings.Save(); });
+        });
     }
 
     // ---- the taskbar button's jump list ---------------------------------------------------------
@@ -332,12 +350,14 @@ internal sealed partial class AnythingApp : ApplicationContext
         if (cmd.Search is not null) w.SetSearch(cmd.Search);
         ShowWindow(w);
         if (cmd.Select is not null) w.ShowItem(cmd.Select); // -select / explorer's /select,: the folder with the item selected
-        else if (cmd.Path is not null) w.BrowseTo(cmd.Path);
+        else if (cmd.Path is not null && cmd.Search is not null) w.BrowseTo(cmd.Path); // the words are looked for in it
+        else if (cmd.Path is not null) w.OpenFolder(cmd.Path); // the folder itself: a search left in the window closes
+        if (cmd.RShare is not null) w.OpenRShare(cmd.RShare); // File Explorer's Send to › RShare
     }
 
     /// <summary>Started with Windows (-startup) with nothing to show: the first start stays in the tray, with no window.</summary>
     static bool StartsInTray(CommandLine cmd) =>
-        cmd.Startup && cmd.Search is null && cmd.Path is null && cmd.Select is null && !cmd.NewWindow && !cmd.Explorer;
+        cmd.Startup && cmd.Search is null && cmd.Path is null && cmd.Select is null && cmd.RShare is null && !cmd.NewWindow && !cmd.Explorer;
 
     /// <summary>
     /// A window whose last tab was closed (nothing left open in it) comes back as a new one opens: one tab where File
@@ -390,7 +410,36 @@ internal sealed partial class AnythingApp : ApplicationContext
         w.FocusSearch(selectAll: true);
         _lastActive = w;
         ShowWelcomeOnce();
+        if (!_toldUnread) Post(TellUnreadOnce);
         if (!_helperTried) Post(StartIndexHelperOnce); // the Store copy's helper, once the window is up
+    }
+
+    bool _toldUnread;
+
+    /// <summary>
+    /// The settings or the run history couldn't be read (<see cref="SafeTextFile"/>): said once, over the first window, as
+    /// their file is left as it is and nothing changed in this run is kept in it.
+    /// </summary>
+    void TellUnreadOnce()
+    {
+        if (_toldUnread || _exiting || _lastActive is not { IsDisposed: false } owner) return;
+        _toldUnread = true;
+        string? settings = Settings.LoadProblem, history = IsDemo ? null : IndexManager.Index.RunHistory.LoadProblem;
+        if ((settings ?? history) is not { } problem) return;
+        string what = settings is null ? "run history" : history is null ? "settings" : "settings and run history";
+        var again = new TaskDialogButton("Start again");
+        var page = new TaskDialogPage
+        {
+            Caption = Title,
+            Heading = $"Your {what} couldn't be read",
+            Text = problem + "\n\nThey are left as they are on the disk, so nothing you change in them now is kept. If another program was only " +
+                   "using them for a moment, starting Rock Preview again brings them back.",
+            Icon = TaskDialogIcon.Warning,
+            DefaultButton = again,
+        };
+        page.Buttons.Add(again);
+        page.Buttons.Add(new TaskDialogButton("Continue"));
+        if (TaskDialog.ShowDialog(owner, page) == again) Restart();
     }
 
     /// <summary>
@@ -438,6 +487,7 @@ internal sealed partial class AnythingApp : ApplicationContext
         {
             // Closed, though only hidden: its Help window (F1) closes with it rather than coming back when it is shown.
             SearchSyntaxForm.CloseFor(w);
+            PhoneTransferForm.CloseFor(w); // and nothing goes on listening for a phone
             w.Hide();
             Post(UpdateAutomaticallyIfIdle); // a new version waiting goes in now, while nothing is open
             foreach (var other in _windows.Where(x => x != w && !x.Visible).ToArray())
@@ -515,7 +565,7 @@ internal sealed partial class AnythingApp : ApplicationContext
         {
             code = await Task.Run(() =>
             {
-                try { IndexService.Install(Environment.ProcessPath!, System.Security.Principal.WindowsIdentity.GetCurrent().User!); return 0; }
+                try { IndexService.Install(System.Security.Principal.WindowsIdentity.GetCurrent().User!); return 0; }
                 catch (Exception) { return 1; }
             });
         }
@@ -601,6 +651,8 @@ internal sealed partial class AnythingApp : ApplicationContext
             else if (!HeldByAnotherCopy())
                 HotkeyError = $"The hotkey {Settings.Hotkey} is already in use by another program. Choose another in Settings › Keyboard.";
         }
+        else if (Settings.Hotkey.Length > 0) // from before a key alone was refused, or typed into the settings file
+            HotkeyError = $"{Settings.Hotkey} can't be the hotkey: it needs Ctrl, Alt or the Windows key with it. Choose another in Settings › Keyboard.";
         if (_tray is not null)
         {
             _tray.Text = TitleWithHotkey;
@@ -631,8 +683,9 @@ internal sealed partial class AnythingApp : ApplicationContext
     internal void OnHotkey()
     {
         IntPtr fg = Native.GetForegroundWindow();
-        // The Help window (F1) in front counts as its window: the hotkey hides both (the help goes with its window).
-        var active = _windows.FirstOrDefault(x => x.Visible && x.IsHandleCreated && (x.Handle == fg || SearchSyntaxForm.IsHelpOf(x, fg)));
+        // The Help window (F1) or RShare in front counts as its window: the hotkey hides both (they go with their window).
+        var active = _windows.FirstOrDefault(x => x.Visible && x.IsHandleCreated
+            && (x.Handle == fg || SearchSyntaxForm.IsHelpOf(x, fg) || PhoneTransferForm.IsOpenFor(x, fg)));
         if (active is not null) active.Hide();
         else ShowSearchWindow(everything: true);
         Tried(active is null ? GettingStarted.Show : GettingStarted.Hide);
@@ -645,7 +698,7 @@ internal sealed partial class AnythingApp : ApplicationContext
     /// </summary>
     void ShowWelcomeOnce()
     {
-        if (IsDemo || _welcome is not null) return;
+        if (IsDemo || _welcome is not null || Settings.LoadProblem is not null) return; // not known whether it was shown
         if (!Settings.WelcomeShown)
         {
             if (ActiveHotkey is null) return;
@@ -816,6 +869,14 @@ internal sealed partial class AnythingApp : ApplicationContext
             {
                 if (!await UpdateDownload.MatchesAsync(held, release.Installer, cts.Token))
                     throw new InvalidDataException("The downloaded installer changed before it could be started. Try again.");
+                // Looked at again, now that the download is done: the user may be back, or copying files. The installer is
+                // kept, and goes in the next time nothing is open (a nightly update of open windows: the next minute).
+                if (!NightlyUpdate.MayCloseNow(unattended, background, _windows.Any(w => w.Visible), ShellProcessReference.Busy))
+                {
+                    _nightlyWaits = !background;
+                    SetUpdateProgress(null);
+                    return;
+                }
                 bool elevate = installed.AllUsers && !Program.IsElevated();
                 var start = new ProcessStartInfo(setup)
                 {
@@ -901,8 +962,10 @@ internal sealed partial class AnythingApp : ApplicationContext
     /// Updates install by themselves here (Settings › General › Update automatically): this copy is the installed one,
     /// just for this user, and nothing about it makes Windows ask for permission (run as administrator).
     /// </summary>
-    public bool UpdatesItself => Settings.AutoUpdate && Settings.CheckForUpdates && !IsDemo && !StorePackage.IsInstalled
-                                 && InstalledCopy is { AllUsers: false } && !Program.IsElevated() && !Setup.InstalledRunsAsAdmin(false);
+    public bool UpdatesItself => Settings.AutoUpdate && Settings.CheckForUpdates && !IsDemo && !StorePackage.IsInstalled && WhyNotByItself is null;
+
+    /// <summary>Why updates never install by themselves in this copy, whatever the switches say, as a sentence; null when they can.</summary>
+    public string? WhyNotByItself => NightlyUpdate.WhyNot(InstalledCopy is not null, InstalledCopy is { AllUsers: true }, Program.IsElevated() || Setup.InstalledRunsAsAdmin(false));
 
     // ---- the nightly update -------------------------------------------------------------------
 
@@ -925,6 +988,7 @@ internal sealed partial class AnythingApp : ApplicationContext
     public static DateTime LastNightlySlot(DateTime now, TimeSpan at) => NightlyUpdate.LastSlot(now, at);
 
     bool _nightlyBusy;
+    bool _nightlyWaits; // tonight's update is downloaded, but files were being copied when it was to go in: it isn't done yet
 
     /// <summary>
     /// The nightly update: at the time set (11:00 PM unless changed) it asks GitHub and installs a newer version, windows
@@ -941,7 +1005,7 @@ internal sealed partial class AnythingApp : ApplicationContext
             Settings.Save();
             return;
         }
-        if (Settings.LastScheduledUpdate >= slot) return;
+        if (Settings.LastScheduledUpdate >= slot && !_nightlyWaits) return;
         if (ShellProcessReference.Busy) return; // a copy from the folder view, or a delete or drop Rock Preview started, still going (overnight): the next minute's look tries again
         _nightlyBusy = true;
         try
@@ -949,6 +1013,7 @@ internal sealed partial class AnythingApp : ApplicationContext
             Version? latest;
             try { latest = await CheckForUpdatesNow(); }
             catch (Exception) { return; } // offline: the next minute's look tries again
+            _nightlyWaits = false;
             Settings.LastScheduledUpdate = slot;
             Settings.Save();
             if (UpdateCheck.IsNewer(latest, CurrentVersion) && !_exiting)
@@ -1181,8 +1246,8 @@ internal sealed partial class AnythingApp : ApplicationContext
     {
         try
         {
-            if (Program.IsElevated()) Process.Start(new ProcessStartInfo("explorer.exe", "\"" + url + "\"") { UseShellExecute = false })?.Dispose();
-            else Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
+            if (!DesktopShell.Needed) Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
+            else if (!DesktopShell.Open(url)) Process.Start(new ProcessStartInfo(DesktopShell.ExplorerPath, "\"" + url + "\"") { UseShellExecute = false })?.Dispose();
         }
         catch (Exception) { }
     }
@@ -1505,6 +1570,9 @@ internal sealed partial class AnythingApp : ApplicationContext
 
     sealed class MessageWindow : NativeWindow
     {
+        /// <summary>In bytes: Windows' longest command line (32,767 characters) and then some. Any program can send one.</summary>
+        const int MaxCommandLine = 1 << 17;
+
         readonly AnythingApp _app;
         bool _hotkey;
 
@@ -1512,8 +1580,9 @@ internal sealed partial class AnythingApp : ApplicationContext
         {
             _app = app;
             CreateHandle(new CreateParams { Caption = title, Parent = Native.HWND_MESSAGE });
-            // Allow a non-elevated second instance to forward its command line to an elevated first instance.
-            Native.ChangeWindowMessageFilterEx(Handle, Native.WM_COPYDATA, Native.MSGFLT_ALLOW, IntPtr.Zero);
+            // Allow a non-elevated second instance to forward its command line to an elevated first instance. Only there: to
+            // a normal copy Windows already lets the user's programs send it, but not one it keeps in a sandbox.
+            if (Program.IsElevated()) Native.ChangeWindowMessageFilterEx(Handle, Native.WM_COPYDATA, Native.MSGFLT_ALLOW, IntPtr.Zero);
         }
 
         public bool RegisterHotkey(uint mods, Keys key)
@@ -1533,7 +1602,7 @@ internal sealed partial class AnythingApp : ApplicationContext
             if (m.Msg == Native.WM_COPYDATA)
             {
                 var cds = Marshal.PtrToStructure<Native.COPYDATASTRUCT>(m.LParam);
-                if (cds.dwData == Program.CopyDataMagic)
+                if (cds.dwData == Program.CopyDataMagic && cds.cbData is >= 0 and <= MaxCommandLine)
                 {
                     string payload = cds.cbData > 0 && cds.lpData != IntPtr.Zero ? Marshal.PtrToStringUni(cds.lpData, cds.cbData / 2) : "";
                     string[] args = payload.Length == 0 ? [] : payload.Split('\0');

@@ -206,6 +206,22 @@ public class ContentReadersTests
         Assert.False(ExtractorChanges.ShouldReread("xyz", ContentKind.None, 0, DocStatus.Unsupported));
     }
 
+    [Theory]
+    [InlineData("HTM", ContentKind.Text, true)]
+    [InlineData("Html", ContentKind.Text, true)]
+    [InlineData("EPS", ContentKind.Design, true)]
+    [InlineData("htm", ContentKind.Text, false)]
+    [InlineData("txt", ContentKind.Text, false)]
+    [InlineData("eps", ContentKind.Design, false)]
+    public void Pages_named_in_capitals_are_read_again_once_and_no_other_text(string extension, ContentKind kind, bool again)
+    {
+        // Version 1 read index.HTM as plain text, tags and scripts included.
+        Assert.Equal(again, ExtractorChanges.ShouldReread(extension, kind, 1, DocStatus.Ok));
+        Assert.Equal(again, ExtractorChanges.ShouldReread(extension, kind, 1, DocStatus.Truncated));
+        Assert.False(ExtractorChanges.ShouldReread(extension, kind, ContentReaders.CurrentVersion(extension, kind), DocStatus.Ok));
+        Assert.False(ExtractorChanges.ShouldReread(extension, kind, 1, DocStatus.PasswordProtected));
+    }
+
     [Fact]
     public void Versions_are_per_reader_so_a_bump_reads_only_that_readers_documents_again_and_once()
     {

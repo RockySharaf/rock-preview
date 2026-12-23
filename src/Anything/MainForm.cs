@@ -71,6 +71,7 @@ internal sealed partial class MainForm : Form
         _app = app;
         _ui = TaskScheduler.FromCurrentSynchronizationContext();
         FilterBackForward();
+        MenuKey.Watch();
         var s = app.Settings;
         _tab = tab ?? new FolderTab();
         _adopted = tab is not null;
@@ -94,7 +95,7 @@ internal sealed partial class MainForm : Form
             (_filterIndex, _sort, _desc) = (Filters.IndexOf(s.Filter), s.Sort, s.SortDescending);
             if (!s.WindowBounds.IsEmpty && Screen.AllScreens.Any(sc => sc.WorkingArea.IntersectsWith(s.WindowBounds)))
             {
-                _initialBounds = s.WindowBounds;
+                _initialBounds = NewWindowBounds.Reachable(s.WindowBounds, [.. Screen.AllScreens.Select(sc => sc.WorkingArea)]);
                 _initialMaximized = s.Maximized;
                 // Opened later with no window to come from (Win+E, the hotkey): on the monitor it was opened on, its size kept.
                 // The app's first window opens where it was left.
@@ -203,9 +204,11 @@ internal sealed partial class MainForm : Form
             UpdateTitle();
             if (!_suppress)
             {
-                // The user went on to search: a typed address still being looked for no longer opens over it. Text the
-                // program sets when a folder opens comes with _suppress, and keeps the lookup.
+                // The user went on to search: a typed address still being looked for no longer opens over it, nor does a
+                // folder on another computer that hasn't answered yet. Text the program sets when a folder opens comes
+                // with _suppress, and keeps the lookup.
                 _addressLookups.Drop();
+                _explorer.StopWaiting();
                 RunSearch(SearchReason.NewQuery);
             }
             UpdateLeftView(); // empty box while browsing = Explorer view; typing = instant results
@@ -407,7 +410,7 @@ internal sealed partial class MainForm : Form
         };
         _list.ItemDrag += (_, _) => DragSelection(_list);
         _list.RenameClick += OnListRenameClick;
-        ShellDragDrop.AcceptDrops(_list, screen => DropFolderAt(_list, screen));
+        ShellDragDrop.AcceptDrops(_list, (screen, readDragged) => UnlessRefused(DropFolderAt(_list, screen), readDragged), dragEnded: ForgetDropRule);
         _list.HeaderContextMenu += ShowHeaderMenu;
         _list.ItemContextMenu += ShowItemMenu;
         _list.TopRowChanged += UpdateContentColumnOrder; // past the line to matches inside files, and back
@@ -459,7 +462,7 @@ internal sealed partial class MainForm : Form
         _grid.VisibleChanged += (_, _) => { if (!_grid.Visible) HideThumbStoreBar(); };
         _grid.NameAt = i =>
         {
-            try { return ResultsCurrent && (uint)i < (uint)_ids.Length ? _resultIndex!.Name(_ids[i]) : ""; }
+            try { return ResultsCurrent && (uint)i < (uint)_ids.Length && _resultIndex!.Name(_ids[i]) is { } name && ResultsStillCurrent ? name : ""; }
             catch (IndexOutOfRangeException) { return ""; }
         };
         _grid.IsSelected = i => _list.IsItemSelected(i);
@@ -471,14 +474,14 @@ internal sealed partial class MainForm : Form
         _grid.ItemActivated += _ => OpenSelected();
         _grid.ItemContextMenu += pt => ShowSelectionMenu(pt, _grid);
         _grid.ItemDrag += () => DragSelection(_grid);
-        ShellDragDrop.AcceptDrops(_grid, screen => DropFolderAt(_grid, screen));
-        _grid.ZoomRequested += notches => SetViewMode(Math.Clamp(Math.Max(48, _app.Settings.ThumbnailSize) + notches * 24, 48, 512));
+        ShellDragDrop.AcceptDrops(_grid, (screen, readDragged) => UnlessRefused(DropFolderAt(_grid, screen), readDragged), dragEnded: ForgetDropRule);
+        _grid.ZoomRequested += notches => SetViewMode(Math.Clamp(EffectiveThumbSize + notches * 24, 48, 512));
         _grid.ForwardKeyDown += OnListKeyDown;
         _grid.EmptyLinkClicked += SearchEverythingInstead;
         _grid.ForwardKeyPress += OnListKeyPress;
     }
 
-    /// <summary>The files dragged out of the results now (a drop back onto their own folder does nothing).</summary>
+    /// <summary>The files dragged out of the results now (a drop back onto their own folder does nothing: <see cref="UnlessRefused"/>).</summary>
     List<string>? _draggingOut;
 
     /// <summary>
@@ -487,12 +490,12 @@ internal sealed partial class MainForm : Form
     /// </summary>
     void DragSelection(Control source)
     {
-        var paths = SelectedPaths(20000);
+        var paths = SelectedPathsFor("Dragging", SelectionLimits.Files);
         if (paths.Count == 0) return;
         _draggingOut = paths;
         try
         {
-            if (ShellDragDrop.DragOut(source.Handle, paths)) return;
+            if (paths.Count <= SelectionLimits.ShellDrag && ShellDragDrop.DragOut(source.Handle, paths)) return;
             var data = new DataObject(DataFormats.FileDrop, paths.ToArray());
             data.SetData("Preferred DropEffect", new MemoryStream(BitConverter.GetBytes(ShellDragDrop.DROPEFFECT_COPY)));
             source.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
@@ -508,21 +511,46 @@ internal sealed partial class MainForm : Form
     {
         var p = view.PointToClient(screen);
         int index = view == _grid ? _grid.IndexAt(p) : _list.HitTest(p).Item?.Index ?? -1;
-        string? folder = null;
-        if (index >= 0 && index < _ids.Length && ResultsCurrent && _resultIndex!.IsAlive(_ids[index]) && _resultIndex.IsDirectory(_ids[index]))
-            folder = _resultIndex.GetFullPath(_ids[index]);
-        else if (_zapActive && _zapRoots.Count == 1) folder = _zapRoots[0];
-        else folder = SearchFolder;
-        // Files dragged from here onto their own folder (or onto themselves) would only be copied next to themselves,
-        // and a folder can't go inside itself: the same rule as the address bar's.
-        return folder != null && _draggingOut is { } own && DropRules.Refused(own, folder) ? null : folder;
+        if (index >= 0 && index < _ids.Length)
+        {
+            if (!ResultsCurrent) return null; // which file this row is isn't known until the results are read again
+            string? folder = null;
+            try
+            {
+                int id = _ids[index];
+                if (_resultIndex!.IsAlive(id) && _resultIndex.IsDirectory(id)) folder = _resultIndex.GetFullPath(id);
+            }
+            catch (IndexOutOfRangeException) { }
+            if (!ResultsStillCurrent) return null;
+            if (folder != null) return folder;
+        }
+        return _zapActive && _zapRoots.Count == 1 ? _zapRoots[0] : SearchFolder;
     }
+
+    // The rule's last answer (UnlessRefused), and the dragged files and folder it is for.
+    (IReadOnlyList<string>? Dragged, string? Folder, bool Refused) _dropRule;
+
+    /// <summary>
+    /// The folder a drop is going to, or null when it can't: files dragged onto their own folder (or onto themselves) would
+    /// only be copied next to themselves, and a folder can't go inside itself (<see cref="DropRules.Refused"/>). Worked out
+    /// again only when the pointer reaches another folder, not on every move: a drag can carry thousands of files.
+    /// </summary>
+    string? UnlessRefused(string? folder, Func<IReadOnlyList<string>> readDragged)
+    {
+        if (folder == null) return null;
+        var dragged = _draggingOut ?? readDragged(); // the results' own drag, or one from elsewhere
+        if (!ReferenceEquals(dragged, _dropRule.Dragged) || folder != _dropRule.Folder)
+            _dropRule = (dragged, folder, ShellDragDrop.Refused(dragged, folder));
+        return _dropRule.Refused ? null : folder;
+    }
+
+    void ForgetDropRule() => _dropRule = default; // the paths aren't kept after the drag
 
     string? PathOf(int id)
     {
         if (!ResultsCurrent) return null;
         var index = _resultIndex!;
-        try { return index.IsAlive(id) ? index.GetFullPath(id) : null; }
+        try { return index.IsAlive(id) && index.GetFullPath(id) is var path && ResultsStillCurrent ? path : null; }
         catch (IndexOutOfRangeException) { return null; }
     }
 
@@ -539,10 +567,10 @@ internal sealed partial class MainForm : Form
         try
         {
             if (!index.IsAlive(id)) return unknown;
-            long modified = index.Modified(id);
-            if (modified <= 0) return unknown;
-            if (index.IsDirectory(id)) return Anything.Core.Thumbs.ThumbStamp.ForFolder(modified);
-            long size = index.Size(id);
+            long modified = index.Modified(id), size = index.Size(id);
+            bool folder = index.IsDirectory(id);
+            if (modified <= 0 || !ResultsStillCurrent) return unknown;
+            if (folder) return Anything.Core.Thumbs.ThumbStamp.ForFolder(modified);
             return size < 0 ? unknown : new Anything.Core.Thumbs.ThumbStamp(size, modified);
         }
         catch (IndexOutOfRangeException) { return unknown; }
@@ -553,6 +581,12 @@ internal sealed partial class MainForm : Form
     /// Ids are read only against the index they came from (<see cref="_resultIndex"/>): the app's, or a listing's.
     /// </summary>
     bool ResultsCurrent => _resultIndex is { } index && index.Generation == _resultGeneration;
+
+    /// <summary>
+    /// The same, asked after something was read by its id and before it is used: the index can be compacted on another
+    /// thread in the middle of the reading, and what was read since may be another file's, which a Delete would then take.
+    /// </summary>
+    bool ResultsStillCurrent => _resultIndex is { } index && index.StillAt(_resultGeneration);
 
     /// <summary>Applies a grid click/keyboard move to the list's selection (the single source of truth).</summary>
     void SelectFromGrid(int index, bool shift, bool ctrl, bool toggle)
@@ -573,19 +607,23 @@ internal sealed partial class MainForm : Form
 
     // ---- view mode and preview ------------------------------------------------------------------
 
-    // "Every file in" has its own view: as thumbnails it shows them even when search results are a list (at Large then),
-    // and as a list it is always a list, whatever size the search results' thumbnails were last saved at.
+    // "Every file in" has its own view: as thumbnails it shows them even when search results are a list (at the size last
+    // used then, Large to begin with), and as a list it is always a list, whatever size the search results' thumbnails
+    // were last saved at.
     int EffectiveThumbSize => _zapActive
-        ? (_zapThumbs ? (_app.Settings.ThumbnailSize > 0 ? _app.Settings.ThumbnailSize : 160) : 0)
+        ? (_zapThumbs ? (_app.Settings.ThumbnailSize > 0 ? _app.Settings.ThumbnailSize : s_lastThumbSize) : 0)
         : _app.Settings.ThumbnailSize;
 
     bool ThumbnailMode => EffectiveThumbSize > 0;
 
-    /// <summary>0 = details list, otherwise thumbnails of that size. Shared by every window.</summary>
+    /// <summary>
+    /// 0 = details list, otherwise thumbnails of that size. Shared by every window. A size chosen in "every file in" (its
+    /// thumbnails zoomed, say) leaves search results a list when they are one: only that view's thumbnails take it.
+    /// </summary>
     void SetViewMode(int thumbnailSize)
     {
-        _app.Settings.ThumbnailSize = thumbnailSize;
-        if (thumbnailSize > 0) _lastThumbSize = thumbnailSize;
+        if (thumbnailSize > 0) s_lastThumbSize = thumbnailSize;
+        if (!_zapActive || _app.Settings.ThumbnailSize > 0) _app.Settings.ThumbnailSize = thumbnailSize;
         ApplyViewMode();
         SyncMenus();
         UpdateCommandStates();
@@ -595,7 +633,7 @@ internal sealed partial class MainForm : Form
     /// View › Extra large, Large, Medium thumbnails or Details (Ctrl+Shift+1, 2, 3, 6). In the Thumbnails view of "every
     /// file in", Details means those files as a list, as Ctrl+Shift+6 means Details in File Explorer: it switches to "as a
     /// list" (Ctrl+Shift+Z) and keeps the thumbnail size, rather than save size 0, which this view can't show (it falls
-    /// back to Large) and which would quietly turn every window's search results into a list. The other way, a thumbnail
+    /// back to the size last used) and which would quietly turn every window's search results into a list. The other way, a thumbnail
     /// size chosen while those files show as a list sets that size and switches them to thumbnails, since the list
     /// itself never shows thumbnails.
     /// </summary>
@@ -612,7 +650,11 @@ internal sealed partial class MainForm : Form
         SetViewMode(thumbnailSize);
     }
 
-    void ApplyViewMode()
+    /// <summary>
+    /// Shows the results as the details list or as thumbnails, at the size chosen. Going from one to the other shows the
+    /// focused result, unless the view has a place of its own to go back to (<paramref name="keepPlace"/>: a tab's).
+    /// </summary>
+    void ApplyViewMode(bool keepPlace = false)
     {
         bool thumbs = ThumbnailMode;
         int focus = FocusedIndex();
@@ -625,9 +667,9 @@ internal sealed partial class MainForm : Form
             _grid.ForeColor = _list.ForeColor;
             _grid.SetCount(_ids.Length, reset: false);
             // Switching to Thumbnails shows the focused item; zooming keeps the place the grid is at.
-            if (focus >= 0 && !shown) _grid.EnsureVisible(focus);
+            if (focus >= 0 && !shown && !keepPlace) _grid.EnsureVisible(focus);
         }
-        else if (focus >= 0 && focus < _ids.Length)
+        else if (focus >= 0 && focus < _ids.Length && !_list.Visible && !keepPlace)
         {
             try { _list.EnsureVisible(focus); } catch (ArgumentException) { }
         }
@@ -683,14 +725,14 @@ internal sealed partial class MainForm : Form
 
     void QueuePreview()
     {
-        if (!_loaded || _split.Panel2Collapsed) return;
+        if (!_loaded || !Visible || _split.Panel2Collapsed) return; // hidden: shown again with the window (OnVisibleChanged)
         _previewTimer.Stop();
         _previewTimer.Start();
     }
 
     void UpdatePreviewNow()
     {
-        if (!_loaded || _split.Panel2Collapsed) return;
+        if (!_loaded || !Visible || _split.Panel2Collapsed) return;
         string? path = null;
         int fi = FocusedIndex();
         if (ExplorerShown) path = _explorer.SelectedPath;
@@ -720,6 +762,9 @@ internal sealed partial class MainForm : Form
         _statusLarge.Click += (_, _) => { if (ExplorerShown) _explorer.SetViewMode(Explorer.ShellNative.FVM_ICON, 96); else ChooseViewMode(160); QueueStatusUpdate(); };
         _status.Items.Add(_statusLeft);
         _status.Items.Add(_statusRight);
+        _statusStopExport.LinkColor = _statusStopExport.ActiveLinkColor = ExplorerTheme.Blue;
+        _statusStopExport.Click += (_, _) => StopExport();
+        _status.Items.Add(_statusStopExport);
         _status.Items.Add(_statusDetails);
         _status.Items.Add(_statusLarge);
         _status.ShowItemToolTips = true;
@@ -733,7 +778,7 @@ internal sealed partial class MainForm : Form
         _status.AutoSize = false;
         _status.Height = S(25);
         _status.Padding = new Padding(S(12), 0, S(4), 0);
-        _statusLeft.Margin = _statusRight.Margin = new Padding(0, 0, S(8), 0);
+        _statusLeft.Margin = _statusRight.Margin = _statusStopExport.Margin = new Padding(0, 0, S(8), 0);
         foreach (var (b, svg) in new[] { (_statusDetails, ExplorerIcons.IconsDetails), (_statusLarge, ExplorerIcons.IconsLarge) })
         {
             b.AutoSize = false;
@@ -757,13 +802,16 @@ internal sealed partial class MainForm : Form
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        ApplyChromeMetrics();
-        ExplorerTheme.StyleDropDowns(_commands.Items);
         if (_initialBounds is { } b)
         {
+            // Twice when it goes onto a monitor with another scaling: Windows resizes it in proportion as it gets there, and
+            // saved again at that size the window grew or shrank at every start.
             Bounds = b;
+            if (Bounds != b) Bounds = b;
             if (_initialMaximized) WindowState = FormWindowState.Maximized;
         }
+        ApplyChromeMetrics(); // now that the window has that monitor's scaling
+        ExplorerTheme.StyleDropDowns(_commands.Items);
         BuildColumns();
         // Before the first UpdateInfoBar (in ApplyUiSettings): a run that offers to start with Windows shows no other offer.
         ShowStartupOfferOnce();
@@ -791,6 +839,9 @@ internal sealed partial class MainForm : Form
     {
         base.OnVisibleChanged(e);
         if (Visible) SearchIfStale();
+        // Not when it is minimized (it is still Visible then): a song goes on playing, as in any player.
+        if (Visible) QueuePreview();
+        else if (_loaded) ReleasePreview();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -799,17 +850,29 @@ internal sealed partial class MainForm : Form
         if (_loaded) BeginInvoke(BuildColumns);
         if (_loaded) BeginInvoke(ApplyChromeMetrics);
         if (_loaded) BeginInvoke(ApplyRowHeight);
+        // It got its monitor's scaling only as it came on screen: still at the size it was to open with (OnLoad).
+        if (_loaded && !_shown && WindowState == FormWindowState.Normal && _initialBounds is { } b) BeginInvoke(() => Bounds = b);
+    }
+
+    bool _shown; // on screen since it was made, if only once
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        _shown = true;
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
+        if (!e.Cancel && StaysForExport(e.CloseReason)) e.Cancel = true;
         if (!e.Cancel) _app.OnWindowClosing(this, e);
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _cts?.Cancel();
+        StopExport();
         foreach (var t in _tabs) DisposeListing(t);
         _listingTimer.Dispose();
         DisposeThumbnailsHint();
@@ -982,9 +1045,10 @@ internal sealed partial class MainForm : Form
 
     /// <summary>
     /// Instant indexing that is off (turn it on), or a service older than this release (update it: its fixes, and its
-    /// name). In the Store's copy, which never installs the service, only while its helper is switched off in Settings ›
-    /// Indexing (the link turns it on), on its first 3 starts at most, and only until it is declined (Don't ask again) or
-    /// the helper turned off: off is a choice there (no question from Windows at each start), so the offer isn't made
+    /// name). In the Store's copy, which never installs the service, only when each start reads a drive again (one without
+    /// a change journal), while its helper is switched off in Settings › Indexing (the link turns it on), on its first 3
+    /// starts at most, and only until it is declined (Don't ask again) or the helper turned off: off is a choice there (no
+    /// question from Windows at each start, and the other drives only catch up on what changed), so the offer isn't made
     /// again. Not now hides it until the next start. Never while the helper reads the drives or Windows' permission was
     /// just declined (the switch is on then), and not in a run that offered to start with Windows: one offer at a time.
     /// </summary>
@@ -997,14 +1061,14 @@ internal sealed partial class MainForm : Form
         bool off = _app.IndexManager.ScansInsteadOfReading;
         bool store = StorePackage.IsInstalled;
         bool show = !_infoDismissed && !_app.IsDemo // the demo index isn't real indexing
-                    && (store ? off && _app.OffersIndexHelper && !_app.Settings.StoreInstantIndexing && !_app.Settings.StoreIndexingBarDismissed
+                    && (store ? _app.IndexManager.ReadsDrivesAgain && _app.OffersIndexHelper && !_app.Settings.StoreInstantIndexing && !_app.Settings.StoreIndexingBarDismissed
                                 && !_app.StoreIndexingBarSnoozed && !_app.StartupOfferedThisRun && _app.StoreIndexingBarDue
                         : outdated || off);
         if (show)
         {
             string version = _app.OutdatedService is { Major: > 0 } v ? $" ({v.ToString(3)})" : "";
-            // The Store copy reads its drives again at every start (no service to keep up while it's closed): that is
-            // what the helper saves, and what it costs is Windows' question at each start.
+            // Reading a drive again at every start is what the Store copy's helper saves, and what it costs is Windows'
+            // question at each start.
             string text = store ? "Each time Rock Preview starts, it reads your drives again to catch up, which can take a few minutes on a big drive. " +
                                   "Instant indexing reads them in seconds, but Windows asks for permission each time Rock Preview starts."
                 : outdated ? $"Rock Preview's background service is an older version{version}. Update it to this one: Windows asks for permission one time."
@@ -1216,18 +1280,17 @@ internal sealed partial class MainForm : Form
         else _list.RowsReplacing(); // the selection kept below is the one from before the rectangle
 
         // Remember focus/selection by id so they survive the refresh (only meaningful within one id generation).
-        int focusedId = -1;
-        List<int>? selectedIds = null;
+        int focusedId = -1, focused = -1;
+        int[]? selectedIds = null;
+        bool sameRows = false, selected = _list.SelectedIndices.Count > 0;
+        if (reason == SearchReason.NewQuery) _tab.SelectionLetGo = false;
         if (_ids.Length > 0 && ReferenceEquals(index, _resultIndex) && generation == _resultGeneration)
         {
-            int fi = FocusedIndex();
-            if (fi >= 0 && fi < _ids.Length) focusedId = _ids[fi];
-            int selCount = _list.SelectedIndices.Count;
-            if (selCount > 0 && selCount <= 5000)
-            {
-                selectedIds = [];
-                foreach (int i in _list.GetSelectedIndices(5000)) if (i < _ids.Length) selectedIds.Add(_ids[i]);
-            }
+            focused = FocusedIndex();
+            if (focused >= 0 && focused < _ids.Length) focusedId = _ids[focused];
+            // Most refreshes find the very same results (some other file changed): the rows keep their selection as it is.
+            sameRows = results.Ids is { } found && found.AsSpan().SequenceEqual(_ids);
+            if (!sameRows) selectedIds = SelectedIds(_tab);
         }
 
         _ids = results.Ids ?? [];
@@ -1244,12 +1307,16 @@ internal sealed partial class MainForm : Form
         int newFocus = -1;
         try
         {
-            if (_list.SelectedIndices.Count > 0) _list.SetAllSelected(false);
-            _list.VirtualListSize = _ids.Length;
-            newFocus = SelectIds(focusedId, selectedIds);
+            if (sameRows) newFocus = focused;
+            else
+            {
+                if (selected) _list.SetAllSelected(false);
+                _list.VirtualListSize = _ids.Length;
+                newFocus = SelectIds(focusedId, selectedIds);
+            }
             // A new order follows the selected file to its new place; with nothing selected the focus is only where
             // the keyboard would start (the first row, say), and the results show from the top.
-            if (selectedIds is not { Count: > 0 }) newFocus = -1;
+            if (sameRows ? !selected : selectedIds is null) newFocus = -1;
             if (_ids.Length > 0)
             {
                 if (reason == SearchReason.NewQuery) _list.EnsureVisible(0);
@@ -1293,6 +1360,7 @@ internal sealed partial class MainForm : Form
         if (_rows.TryGetValue(index, out var r)) return r;
         if (_rows.Count > 3000) _rows.Clear();
         r = Row.Build(_resultIndex!, _ids[index]);
+        if (!ResultsStillCurrent) return null;
         _rows[index] = r;
         return r;
     }
@@ -1363,6 +1431,8 @@ internal sealed partial class MainForm : Form
         string left = _zapActive ? ZapStatus() : n == 1 ? "1 object" : $"{n:N0} objects";
         if (!_zapActive && _search.TextLength > 0 && ScopeLabel() is { } where) left += " in " + where;
         int sel = _list.SelectedIndices.Count;
+        if (sel > 0) _tab.SelectionLetGo = false;
+        else if (_tab.SelectionLetGo) left += "    The selection was too large to keep when the list changed";
         if (sel > 0)
         {
             left += $", {sel:N0} selected";
@@ -1384,7 +1454,7 @@ internal sealed partial class MainForm : Form
                     }
                     catch (IndexOutOfRangeException) { }
                 }
-                if (any) left += $" ({Row.FormatSize(total)})";
+                if (any && ResultsStillCurrent) left += $" ({Row.FormatSize(total)})";
             }
         }
         _statusLeft.Text = left;
@@ -1407,6 +1477,10 @@ internal sealed partial class MainForm : Form
         string right;
         if (folderView && _deleteWaitNote != null)
             right = _deleteWaitNote; // a Delete just did nothing: why, for a few seconds
+        else if (_export is { } export)
+            right = export.Status;
+        else if (folderView && _explorer.WaitingNote is { } waiting)
+            right = waiting; // a folder on another computer that hasn't answered yet, or doesn't
         else if (listingLine != null)
             right = listingLine;
         else if (im.State is IndexState.Loading or IndexState.Scanning or IndexState.Error && !string.IsNullOrEmpty(im.StatusText))

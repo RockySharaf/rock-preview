@@ -218,6 +218,57 @@ public class SearchEngineTests : SearchTestBase
         Assert.Equal([OldZip, Notes2], Find("archive", Inside, SortKey.Name, descending: true));
     }
 
+    // ---------------- slow regular expressions ----------------
+
+    /// <summary>Matches "photo.jpg" at once, and tries every way to split a long run of letters that ends in a dash.</summary>
+    const string SlowPattern = @"regex:^(\w+\.?)+$";
+
+    static FileIndex NamesThatBacktrack(int slow)
+    {
+        var index = new FileIndex();
+        int root = index.AddRoot("C:");
+        index.Add("photo.jpg", root, FileAttributes.Archive, 1, 1, 1);
+        for (int i = 0; i < slow; i++) index.Add($"IMG_20240101_123456789_HDR_edited{i}-", root, FileAttributes.Archive, 1, 1, 1);
+        return index;
+    }
+
+    static SearchResults Search(FileIndex index, string query, CancellationToken ct = default)
+        => new SearchEngine().Search(index, query, new SearchOptions(), SortKey.Name, false, ct);
+
+    [Fact]
+    public void A_regex_too_slow_for_the_names_stops_the_search_and_says_so()
+    {
+        var r = Search(NamesThatBacktrack(2_000), SlowPattern);
+        Assert.Empty(r.Ids);
+        Assert.Contains("too slow", r.Error);
+        Assert.True(r.Elapsed < TimeSpan.FromSeconds(20), $"{r.Elapsed.TotalSeconds:F1} s"); // 2,000 names cost over 3 minutes
+    }
+
+    [Fact]
+    public void A_name_a_regex_took_too_long_on_is_mentioned_and_the_others_are_found()
+    {
+        var index = NamesThatBacktrack(1);
+        var r = Search(index, SlowPattern);
+        Assert.Equal(["photo.jpg"], r.Ids.Select(index.Name));
+        Assert.Contains("1 name", r.Error);
+        Assert.Null(Search(index, @"regex:\.jpg$").Error);
+    }
+
+    [Fact]
+    public void A_cancelled_search_ends_at_once_even_in_a_slow_regex()
+    {
+        var index = NamesThatBacktrack(2_000);
+        using var cts = new CancellationTokenSource();
+        var paths = new FolderPathCache(index);
+        var ctx = new SearchContext(index, paths, DateTime.Now) { Cancellation = cts.Token };
+        var matcher = new QueryCompiler(ctx, largeIndex: false).Compile(QueryParser.Parse(SlowPattern, new SearchOptions()));
+        cts.Cancel();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int id = 1; id < index.Count; id++) Assert.False(matcher.IsMatch(id, ctx)); // up to 2,048 names between two checks before
+        Assert.True(sw.ElapsedMilliseconds < 5_000, $"{sw.ElapsedMilliseconds} ms");
+        Assert.ThrowsAny<OperationCanceledException>(() => Search(index, SlowPattern, cts.Token));
+    }
+
     // ---------------- folders first ----------------
 
     static readonly SearchOptions FoldersFirst = new() { FoldersFirst = true };
@@ -255,10 +306,15 @@ public class SearchEngineTests : SearchTestBase
     public void Exact_files_by_folder_and_whole_name()
     {
         // What Home's recent files as thumbnails asks for: each file by its folder and its whole name, no look-alikes.
-        string Exact(string path) => RecentFiles.ExactFile(path);
-        AssertFinds(Exact(Notes), Notes);
-        AssertFinds($"<{Exact(Notes)} | {Exact(SongTwo)}>", Notes, SongTwo);
-        AssertFinds(@"<parent:""C:\Docs"" regex:""^notes$"">");
+        string Exact(params string[] paths) => RecentFiles.Filter(paths);
+        AssertFinds(Exact(Notes), Notes); // not the notes.txt in Archive
+        AssertFinds(Exact(Notes, SongTwo), Notes, SongTwo);
+        AssertFinds(Exact(@"C:\Docs\notes"));
+        AssertFinds(Exact(@"C:\Music\notes.txt", Report), Report); // the names and folders of files here, but not one of them
+        AssertFinds(Exact(Notes.ToUpperInvariant()), Notes);
+        AssertFinds(Exact(Readme, FooBar_), Readme, FooBar_); // one without an extension
+        AssertFinds("file: " + Exact(Readme, FooBar_, @"C:\Docs\a.b;c"), Readme, FooBar_); // one ext: can't be asked for
+        AssertFinds($"<file: {Exact(Its, Image)}> pic:", Image);
         AssertFinds(Exact(Song), Song); // not "Song Two.MP3"
         AssertFinds(Exact(@"C:\Docs\Archive\old.zip"), OldZip);
         // With whole words on (the default now), and on a file whose name has regex characters in it.
@@ -326,6 +382,15 @@ public class SearchEngineTests : SearchTestBase
         Assert.NotNull(Run("dm:2024-13-01").Error);
         Assert.NotNull(Run("dm:notadate").Error);
     }
+
+    [Theory]
+    [InlineData("dm:0000-05")]
+    [InlineData("dm:9999")]
+    [InlineData("dm:9999-12")]
+    [InlineData("dm:\u0662\u0660\u0662\u0663")] // 2023 in Arabic digits
+    [InlineData("dm:last\u0663days")]
+    [InlineData("size:\u0663kb")]
+    public void A_date_or_size_that_cant_be_read_is_named(string query) => Assert.Contains("invalid value", Run(query).Error);
 
     [Fact]
     public void Date_comparisons_and_ranges_use_periods()
@@ -418,6 +483,17 @@ public class SearchEngineTests : SearchTestBase
     }
 
     [Fact]
+    public void Depth_of_folders_nested_without_end()
+    {
+        const int Levels = 20_000; // no program can open the last ones by path, but one folder in the other they can be made
+        var index = new FileIndex();
+        var ids = new List<int> { index.AddRoot("C:") };
+        for (int i = 1; i <= Levels; i++) ids.Add(index.Add("d", ids[^1], FileAttributes.Directory, -1, 1, 1));
+        var ctx = new SearchContext(index, new FolderPathCache(index), DateTime.Now);
+        foreach (int level in new[] { 5, 3, Levels, Levels - 1, 0, 1, Levels / 2 }) Assert.Equal(level, ctx.Depth(ids[level]));
+    }
+
+    [Fact]
     public void Children_functions()
     {
         AssertFinds("empty:", @"C:\Empty", @"D:\R&D");
@@ -443,6 +519,16 @@ public class SearchEngineTests : SearchTestBase
         AssertFinds("dupe: notes !archive\\");
         Tree.File(@"D:\SONG.MP3", 1);
         AssertFinds("dupe: *.mp3", Song, @"D:\SONG.MP3");
+    }
+
+    [Fact]
+    public void A_cancelled_search_doesnt_compare_the_names_of_everything_it_found()
+    {
+        using var cts = new CancellationTokenSource();
+        int[] ids = [Tree.Id(Notes), Tree.Id(Song), Tree.Id(Notes2)];
+        Assert.Equal([ids[0], ids[2]], SearchEngine.DupeFilter(Tree.Index, ids, cts.Token));
+        cts.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => SearchEngine.DupeFilter(Tree.Index, ids, cts.Token));
     }
 
     [Fact]

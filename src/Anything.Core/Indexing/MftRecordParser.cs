@@ -148,7 +148,7 @@ public static class MftRecordParser
             uint type = BinaryPrimitives.ReadUInt32LittleEndian(rec[off..]);
             if (type == AttrEnd) break;
             int len = (int)BinaryPrimitives.ReadUInt32LittleEndian(rec[(off + 4)..]);
-            if (len < 16 || off + len > bytesInUse) break; // corrupt attribute chain
+            if (len < 16 || len > bytesInUse - off) break; // corrupt attribute chain
             bool nonResident = rec[off + 8] != 0;
             int nameLength = rec[off + 9];
             var attr = rec.Slice(off, len);
@@ -189,6 +189,7 @@ public static class MftRecordParser
                 case AttrData when nameLength == 0:
                     if (!nonResident)
                     {
+                        if (len < 0x18) break; // no room for its header
                         result.HasData = true;
                         result.DataSize = BinaryPrimitives.ReadUInt32LittleEndian(attr[0x10..]);
                         result.DataAllocatedSize = result.DataInitializedSize = result.DataSize;
@@ -234,10 +235,10 @@ public static class MftRecordParser
     {
         value = default;
         if (attr.Length < 0x18) return false;
-        int vlen = (int)BinaryPrimitives.ReadUInt32LittleEndian(attr[0x10..]);
+        uint vlen = BinaryPrimitives.ReadUInt32LittleEndian(attr[0x10..]);
         int vofs = BinaryPrimitives.ReadUInt16LittleEndian(attr[0x14..]);
         if (vofs + (long)vlen > attr.Length) return false;
-        value = attr.Slice(vofs, vlen);
+        value = attr.Slice(vofs, (int)vlen);
         return true;
     }
 

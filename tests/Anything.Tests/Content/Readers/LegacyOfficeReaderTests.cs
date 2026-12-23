@@ -498,10 +498,10 @@ public class LegacyOfficeReaderTests
         foreach (var (bytes, word) in TextFiles())
             foreach (var extension in OldNames)
             {
-                // What a build before stored for a user's extra text extension: the plain-text reader's record.
+                // What a build before stored for a user's extra text extension: the plain-text reader's record, at the
+                // version that reader had until this one came.
                 var stored = AsExtraText(bytes, extension);
-                Assert.Equal(1, stored.ExtractorVersion);
-                Assert.True(ExtractorChanges.ShouldReread(extension, stored.Kind, stored.ExtractorVersion, stored.Status));
+                Assert.True(ExtractorChanges.ShouldReread(extension, stored.Kind, 1, stored.Status));
                 var reread = ReaderRun.Bytes(bytes, extension);
                 Assert.Equal(stored.Body, reread.Body);
                 Assert.Contains(word, reread.Body, StringComparison.OrdinalIgnoreCase);

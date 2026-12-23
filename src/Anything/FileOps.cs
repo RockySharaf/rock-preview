@@ -18,19 +18,27 @@ internal static class FileOps
         return StrFormatByteSizeW(bytes, sb, sb.Capacity) != IntPtr.Zero ? sb.ToString() : bytes.ToString("N0") + " bytes";
     }
 
-    /// <summary>Opens each path with its default app. Returns the ones that opened (for the run history).</summary>
-    public static List<string> Open(IWin32Window owner, IReadOnlyList<string> paths)
+    /// <summary>
+    /// Opens each path with its default app, or runs another command of its type (<paramref name="verb"/>: edit, print...).
+    /// Returns the ones that opened (for the run history).
+    /// </summary>
+    public static List<string> Open(IWin32Window owner, IReadOnlyList<string> paths, string? verb = null)
     {
         var opened = new List<string>();
         if (paths.Count == 0) return opened;
         if (paths.Count > 16 && MessageBox.Show(owner, $"Are you sure you wish to open {paths.Count} files?", "Confirm open",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             return opened;
+        if (DesktopShell.Needed && paths.Where(Path.Exists).ToList() is { Count: > 0 } there && DesktopShell.OpenFiles(there, verb))
+        {
+            opened = there;
+            paths = [.. paths.Except(there)]; // what is gone is said below, as always
+        }
         foreach (var p in paths)
         {
             try
             {
-                var psi = new ProcessStartInfo(p) { UseShellExecute = true };
+                var psi = new ProcessStartInfo(p) { UseShellExecute = true, Verb = verb };
                 string? dir = Path.GetDirectoryName(p);
                 if (!string.IsNullOrEmpty(dir)) psi.WorkingDirectory = dir;
                 Process.Start(psi)?.Dispose();
@@ -45,13 +53,19 @@ internal static class FileOps
         return opened;
     }
 
+    /// <summary>Windows' own list of programs to open the file with.</summary>
+    public static void OpenWith(IWin32Window owner, string path)
+    {
+        if (!DesktopShell.Needed || !DesktopShell.OpenWith(path)) ShellContextMenu.InvokeVerb(owner, [path], "openas");
+    }
+
     public static void OpenPath(IWin32Window owner, IReadOnlyList<string> paths)
     {
         foreach (var p in paths.Take(16))
         {
             try
             {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{p}\"") { UseShellExecute = true })?.Dispose();
+                Process.Start(new ProcessStartInfo(DesktopShell.ExplorerPath, $"/select,\"{p}\"") { UseShellExecute = true })?.Dispose();
             }
             catch (Exception ex)
             {

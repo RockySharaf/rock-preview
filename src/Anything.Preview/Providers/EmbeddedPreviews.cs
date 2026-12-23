@@ -31,20 +31,26 @@ internal static class EmbeddedPreviews
         foreach (var (off, len) in ranges)
         {
             var data = FileUtil.ReadRange(path, off, len);
-            int pos = 0;
-            while ((pos = Bytes.IndexOf(data, XmpGImg, pos)) >= 0)
+            // Each picture is passed over once it is read, and pictures that never end are given up after a few: a file can
+            // repeat the name a million times, and every such search runs to the end of the data.
+            int pos = 0, endless = 0;
+            while (endless < 8 && (pos = Bytes.IndexOf(data, XmpGImg, pos)) >= 0)
             {
-                var img = DecodeXmpImageAt(data, pos + XmpGImg.Length);
-                if (img != null && (best == null || img.Length > best.Length)) best = img;
                 pos += XmpGImg.Length;
+                var img = DecodeXmpImageAt(data, pos, out int end);
+                if (end < 0) { endless++; continue; }
+                pos = end;
+                if (img != null && (best == null || img.Length > best.Length)) best = img;
             }
             if (best != null) break;
         }
         return best;
     }
 
-    private static byte[]? DecodeXmpImageAt(byte[] data, int p)
+    /// <summary>The picture whose name ends at <paramref name="p"/>. <paramref name="end"/>: where its text ended, -1 when it never does.</summary>
+    private static byte[]? DecodeXmpImageAt(byte[] data, int p, out int end)
     {
+        end = p;
         // Attribute form: xmpGImg:image="..."  Element form: <xmpGImg:image>...</xmpGImg:image>
         if (p >= data.Length) return null;
         int start;
@@ -60,7 +66,7 @@ internal static class EmbeddedPreviews
             start = p + 1;
         }
         else return null;
-        int end = Array.IndexOf(data, endChar, start);
+        end = Array.IndexOf(data, endChar, start);
         if (end < 0 || end - start < 100) return null;
         var sb = new StringBuilder(end - start);
         for (int i = start; i < end; i++)
@@ -69,8 +75,8 @@ internal static class EmbeddedPreviews
             if (c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '+' or '/' or '=') sb.Append(c);
             else if (c == '&') // "&#xA;" entity used for line breaks
             {
-                int semi = Array.IndexOf(data, (byte)';', i);
-                if (semi > i && semi - i < 8) i = semi;
+                int semi = Array.IndexOf(data, (byte)';', i, Math.Min(8, end - i));
+                if (semi > i) i = semi;
             }
         }
         while (sb.Length % 4 != 0) sb.Append('=');
@@ -176,14 +182,17 @@ internal static class EmbeddedPreviews
             using var fs = FileUtil.OpenShared(path);
             using var zip = new ZipArchive(fs, ZipArchiveMode.Read);
             version = "CorelDRAW X4 or later (ZIP container)";
+            // A saved preview is small, and there are only a few of them: neither the number nor an entry's unpacked size is
+            // taken on trust.
             var candidates = zip.Entries
-                .Where(e => e.Length > 0 && (e.FullName.StartsWith("previews/", StringComparison.OrdinalIgnoreCase) ||
+                .Where(e => e.Length is > 0 and <= 64 << 20 && (e.FullName.StartsWith("previews/", StringComparison.OrdinalIgnoreCase) ||
                                              e.FullName.Contains("thumbnail", StringComparison.OrdinalIgnoreCase)) &&
                             (e.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
                              e.Name.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) ||
                              e.Name.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)))
                 .OrderByDescending(e => e.FullName.StartsWith("previews/", StringComparison.OrdinalIgnoreCase))
                 .ThenByDescending(e => e.Length)
+                .Take(8)
                 .ToList();
             foreach (var e in candidates)
             {
@@ -211,6 +220,7 @@ internal static class EmbeddedPreviews
                 int len = (int)Bytes.U32LE(data, p + 4);
                 if (len < 0) break;
                 if (id == "DISP") { disp = p + 8; dispLen = len; break; }
+                if (len > data.Length - p - 8) break; // the next chunk starts after what was read
                 p += 8 + len + (len & 1);
             }
             if (disp < 0)
@@ -248,7 +258,7 @@ internal static class EmbeddedPreviews
             using var gz = new GZipStream(new MemoryStream(raw), CompressionMode.Decompress);
             raw = FileUtil.ReadUpTo(gz, 8 * 1024 * 1024);
         }
-        if (!Bytes.StartsWithAscii(raw, "BLENDER")) return null;
+        if (!Bytes.StartsWithAscii(raw, "BLENDER") || raw.Length < 12) return null;
         int p;
         bool large;
         int ptr;
@@ -269,6 +279,7 @@ internal static class EmbeddedPreviews
             if (code == "TEST")
             {
                 int d = p + hdr;
+                if (d + 8 > raw.Length) return null;
                 int w = (int)Bytes.U32LE(raw, d), h = (int)Bytes.U32LE(raw, d + 4);
                 if (w <= 0 || h <= 0 || w > 2048 || h > 2048 || d + 8 + (long)w * h * 4 > raw.Length) return null;
                 var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -280,7 +291,8 @@ internal static class EmbeddedPreviews
                     }
                 return BitmapUtil.FitOrSelf(bmp, box);
             }
-            if (code is "ENDB" or "DNA1" || len < 0) break;
+            // A length that leads past the end, or back to this same block, would go round for ever.
+            if (code is "ENDB" or "DNA1" || len < 0 || len > raw.Length - p - hdr) break;
             p += hdr + (int)len;
         }
         return null;
@@ -317,10 +329,10 @@ internal static class EmbeddedPreviews
             var bmp = ReadDwgImageAt(path, pos, fileLen, box, out kind);
             if (bmp != null) return bmp;
         }
-        // Sentinel search over the first 16 MB.
+        // Sentinel search over the first 16 MB. A drawing has one: a file full of them is not tried a million times.
         var data = FileUtil.ReadHead(path, 16 * 1024 * 1024);
         int at = 0;
-        while ((at = Bytes.IndexOf(data, DwgImageSentinel, at)) >= 0)
+        for (int hits = 0; hits < 4 && (at = Bytes.IndexOf(data, DwgImageSentinel, at)) >= 0; hits++)
         {
             var bmp = ReadDwgImageAt(path, at, fileLen, box, out kind);
             if (bmp != null) return bmp;

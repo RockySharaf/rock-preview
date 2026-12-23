@@ -52,6 +52,16 @@ public class DesignReadersTests
         Assert.True(source.BytesRead <= (9 << 20) + (2 << 20));
     }
 
+    [Fact]
+    public void An_eps_named_in_capitals_reads_the_same()
+    {
+        var lower = ReaderRun.Bytes(Eps(), "eps");
+        var upper = ReaderRun.Bytes(Eps(), "EPS");
+        Assert.NotNull(lower.Field(DocField.Title));
+        Assert.Equal(lower.Status, upper.Status);
+        Assert.Equal(lower.Fields, upper.Fields);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -194,7 +194,7 @@ public class RootGateTests
     }
 
     [Fact]
-    public void StateOfRoot_answers_first_with_entries_and_completeness_and_the_count_decides_where_it_is_null()
+    public void The_managers_own_answer_wins_and_a_root_it_has_let_go_of_is_away()
     {
         var index = new FileIndex();
         var names = new FakeNames(index)
@@ -205,14 +205,16 @@ public class RootGateTests
         };
         using var gate = new RootGate(names, () => 0);
         Assert.True(SpinWait.SpinUntil(() => gate.Loads == 1, 5000));
-        // The manager's own answer wins over the count: a root it holds with no entries yet, still scanning.
+        // A manager that never answers can't tell: the last count decides, and a root it hasn't is not held.
+        Assert.Equal(new RootGateState(RootStatus.Ready, true, true), gate.StateOf("D:"));
+        Assert.Null(gate.StateOf("E:"));
+        // Its own answer wins over the count: a root it holds with no entries yet, still scanning.
         names.RootStates["C:"] = new RootState(RootStatus.Scanning, HasEntries: false, Complete: false);
         Assert.Equal(new RootGateState(RootStatus.Scanning, false, false), gate.StateOf(@"C:\"));
         names.RootStates["C:"] = new RootState(RootStatus.Offline, HasEntries: true, Complete: true);
         Assert.Equal(new RootGateState(RootStatus.Offline, true, true), gate.StateOf("C:"));
-        // Where it says nothing, the last count decides; a root neither knows is not held.
-        Assert.Equal(new RootGateState(RootStatus.Ready, true, true), gate.StateOf("D:"));
-        Assert.Null(gate.StateOf("E:"));
+        // One that answers knows all its roots: D: was let go of (Windows wants to eject it), whatever the count said.
+        Assert.Equal(new RootGateState(RootStatus.Offline, true, false), gate.StateOf("D:"));
         Assert.Equal(1, names.GetRootsCalls);
     }
 

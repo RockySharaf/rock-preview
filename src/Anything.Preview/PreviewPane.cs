@@ -56,6 +56,8 @@ public sealed class PreviewPane : UserControl
     // reason is otherwise only in the tooltip. Busy and Program say whether its program was busy and its name worth
     // telling (from the host, not read from the error text). Tied to the result so it never carries over to the next file.
     private (PreviewResult Result, string Handler, bool Busy, string? Program)? _handlerFallback;
+    // The previewer not started for the current file, and why (HandlerMemory); the banner says so and offers it.
+    private (string Handler, string Why)? _handlerLeftOut;
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _pageCts;
     private int _generation;
@@ -67,7 +69,8 @@ public sealed class PreviewPane : UserControl
 
     // The search match shown (null = none), and how the current result was rendered for it.
     private PreviewMatch? _match;
-    private bool _showOriginal;            // "Show original" was chosen for this file: its own preview, no highlights
+    private bool _showOriginal;            // "Show original" was chosen for this file: its own preview, no highlights, even if it was slow before
+    private bool _download;                // "Download and preview" was chosen for this file, which is online only
     private PreviewOptions? _renderedWith; // the options of the current result, or of the render in flight
     private CancellationTokenSource? _matchCts; // the async parts of showing a match (text window, page jump, boxes)
     private int _matchGeneration;
@@ -96,7 +99,7 @@ public sealed class PreviewPane : UserControl
         Controls.Add(_header);
         _prev.Click += (_, _) => GoToPage(_pageIndex - 1);
         _next.Click += (_, _) => GoToPage(_pageIndex + 1);
-        _banner.LinkClicked += (_, _) => ToggleOriginal();
+        _banner.LinkClicked += (_, _) => FollowBanner();
         _loadingTimer.Tick += (_, _) => { _loadingTimer.Stop(); _loading.Visible = true; _loading.BringToFront(); };
         SetEmpty(true);
     }
@@ -136,7 +139,7 @@ public sealed class PreviewPane : UserControl
     public Task ShowAsync(string? path, PreviewMatch? match)
     {
         if (IsDisposed) return Task.CompletedTask;
-        if (!string.Equals(path, CurrentPath, StringComparison.OrdinalIgnoreCase)) _showOriginal = false;
+        if (!string.Equals(path, CurrentPath, StringComparison.OrdinalIgnoreCase)) _showOriginal = _download = false;
         _match = match;
         return RenderAsync(path);
     }
@@ -187,6 +190,7 @@ public sealed class PreviewPane : UserControl
         AllowHostedHandler = allowHandler,
         PreferBuiltInText = _match != null && !_showOriginal,
         Sheet = _match?.Sheet,
+        Download = _download,
     };
 
     private static bool DiffersForRender(PreviewOptions a, PreviewOptions b) =>
@@ -207,10 +211,22 @@ public sealed class PreviewPane : UserControl
         return false;
     }
 
-    /// <summary>"Show original" and back: the file's own preview without highlights, or its text with them (the banner's link).</summary>
+    /// <summary>The banner's link: downloads an online-only file and previews it, or "Show original" and back.</summary>
+    internal void FollowBanner()
+    {
+        if (CurrentPath == null || _result is not { OnlineOnly: true })
+        {
+            ToggleOriginal();
+            return;
+        }
+        _download = true;
+        _ = RenderAsync(CurrentPath);
+    }
+
+    /// <summary>"Show original" and back: the file's own preview without highlights, or its text with them.</summary>
     internal void ToggleOriginal()
     {
-        if (CurrentPath == null || _match == null) return;
+        if (CurrentPath == null || _match == null && _handlerLeftOut == null) return;
         _showOriginal = !_showOriginal;
         _ = RenderAsync(CurrentPath);
     }
@@ -263,6 +279,15 @@ public sealed class PreviewPane : UserControl
         await DisplayAsync(result, gen, cts.Token);
     }
 
+    /// <summary>
+    /// For a window that is hidden, not closed: stops what plays, lets go of the file and its previewer, and shows nothing.
+    /// The same file shown again afterwards is loaded afresh.
+    /// </summary>
+    public void ReleaseFile()
+    {
+        if (!IsDisposed) Clear();
+    }
+
     /// <summary>Clears the pane and releases everything (media, handlers, bitmaps).</summary>
     public void Clear()
     {
@@ -270,7 +295,7 @@ public sealed class PreviewPane : UserControl
         _generation++;
         CurrentPath = null;
         _match = null;
-        _showOriginal = false;
+        _showOriginal = _download = false;
         _renderedWith = null;
         ResetContent();
         _name.Text = "";
@@ -311,6 +336,7 @@ public sealed class PreviewPane : UserControl
         _result?.Dispose();
         _result = null;
         _handlerFallback = null;
+        _handlerLeftOut = null;
         _nav.Visible = false;
         _zoom.Text = "";
         ShowView(null);
@@ -381,6 +407,11 @@ public sealed class PreviewPane : UserControl
                 // which would move a match scrolled into view meanwhile.
                 ShowView(dv);
                 dv.SetDocument(r, _match?.Find);
+                if (dv.CutShort)
+                {
+                    r.AddMeta("Preview", "the beginning of the document (the rest takes too long to load)");
+                    SetFooter(r, window: null);
+                }
                 break;
             }
             case PreviewKind.Table:
@@ -404,15 +435,31 @@ public sealed class PreviewPane : UserControl
             }
             case PreviewKind.HostedHandler:
             {
-                var host = Ensure(ref _handlerHost, () => new PreviewHandlerHost());
-                ShowView(host);
-                host.Update();
-                bool ok = host.Load(r.Path, r.HandlerClsid);
-                if (gen != _generation) { host.Unload(); return; }
-                if (!ok)
+                string handler = string.IsNullOrEmpty(r.HandlerName) ? "The file's own previewer" : r.HandlerName;
+                string? why = null; // why there is no such preview
+                // One that kept the window waiting before isn't started again, if Rock Preview can show the file itself
+                // and the user didn't ask for it.
+                string? before = _showOriginal || !PreviewRenderer.PrefersTextForMatch(r.Path) ? null : HandlerMemory.Session.WhyNot(r.HandlerClsid, r.Path);
+                PreviewHandlerHost? host = null;
+                if (before == null)
                 {
-                    // Handler failed: fall back to the built-in providers.
-                    string why = host.Error ?? "failed";
+                    host = Ensure(ref _handlerHost, () => new PreviewHandlerHost());
+                    ShowView(host);
+                    host.Update();
+                    // The handler loads on this thread, which draws nothing until it is done: say so first.
+                    _loading.Visible = true;
+                    _loading.BringToFront();
+                    foreach (var label in new[] { _sub, _footer, _loading }) label.Update();
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    if (!host.Load(r.Path, r.HandlerClsid, r.HandlerOutOfProcess)) why = host.Error ?? "failed";
+                    if (gen != _generation) { host.Unload(); return; }
+                    if (!host.Busy) HandlerMemory.Session.Note(r.HandlerClsid, r.Path, host.Started, why == null, clock.ElapsedMilliseconds);
+                    if (why == null) _loading.Visible = false;
+                }
+                if (before != null || why != null)
+                {
+                    // No handler: fall back to the built-in providers ("Loading…" stays, or comes, until they are done).
+                    if (!_loading.Visible) _loadingTimer.Start();
                     var target = TargetSize();
                     var options = OptionsFor(allowHandler: false);
                     _renderedWith = options;
@@ -423,10 +470,13 @@ public sealed class PreviewPane : UserControl
                     }
                     catch (OperationCanceledException) { return; }
                     if (gen != _generation) { fallback.Dispose(); return; }
-                    string handler = string.IsNullOrEmpty(r.HandlerName) ? "The file's own previewer" : r.HandlerName;
-                    // Named in plain words, as the user reads this line in the tooltip and on the info card.
-                    fallback.Diagnostics.Insert(0, HandlerFailedLine(handler, why));
-                    _handlerFallback = (fallback, handler, host.Busy, host.BusyProgram);
+                    if (before != null) _handlerLeftOut = (handler, before);
+                    else
+                    {
+                        // Named in plain words, as the user reads this line in the tooltip and on the info card.
+                        fallback.Diagnostics.Insert(0, HandlerFailedLine(handler, why!));
+                        _handlerFallback = (fallback, handler, host!.Busy, host.BusyProgram);
+                    }
                     r.Dispose();
                     _result = null;
                     await DisplayAsync(fallback, gen, ct);
@@ -495,6 +545,18 @@ public sealed class PreviewPane : UserControl
 
     private void UpdateBanner(PreviewResult r, PreviewMatch? m)
     {
+        if (r.OnlineOnly)
+        {
+            _banner.Set("This file is online only: it isn't on this PC", null, "Download and preview",
+                "Its cloud storage, such as OneDrive, downloads the file to this PC");
+            return;
+        }
+        if (_handlerLeftOut is { } left)
+        {
+            _banner.Set($"{left.Handler} {left.Why}, so a simpler view is shown", null, "Show original",
+                "Show the file's own preview anyway (this window may not answer for a while)");
+            return;
+        }
         if (m == null) { _banner.Set(null, null, null); return; }
         if (r.InsteadOfOriginal && !_showOriginal)
         {

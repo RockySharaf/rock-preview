@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using Anything.Core.Content.Extract;
 using Anything.Core.Content.Store;
 using Anything.Core.Indexing;
 
@@ -17,6 +18,8 @@ internal sealed class ReadJob
     public required string RelativePath;
     public required string RootName;
     public required string RootPath;
+    /// <summary>The root's slot in the follower's table.</summary>
+    public int Slot;
     /// <summary>The share's throttle and back-off key (the volume key of a network root).</summary>
     public required string Share;
     public required bool Network;
@@ -37,8 +40,10 @@ internal sealed class ReadJob
     public long ThrottledBytes;
     /// <summary>Milliseconds the read spent waiting on the throttle (the watchdog leaves them out, as the reader's time limit does).</summary>
     public long ThrottledMs;
-    /// <summary>When the throttle wait going on now started (the scheduler's clock); 0 while none is.</summary>
+    /// <summary>When the throttle wait going on now started (the scheduler's awake clock); 0 while none is.</summary>
     public long ThrottleSince;
+    /// <summary>Set by the scheduler: ends this read alone, when its drive is wanted back, or every read's when it stops.</summary>
+    public CancellationTokenSource? Stop;
 }
 
 /// <summary>How a read ended.</summary>
@@ -56,7 +61,7 @@ internal enum ReadResultKind : byte
     Offline,
     /// <summary>The watchdog had to free or abandon the read and the root still answers: record TimedOut.</summary>
     TimedOut,
-    /// <summary>Stopped while reading: queue it again next time.</summary>
+    /// <summary>Stopped while reading (its drive is being ejected, or the app stops): queue it again.</summary>
     Cancelled,
 }
 
@@ -74,8 +79,13 @@ internal sealed record ReadSchedulerOptions
     public Func<bool> UserActive { get; init; } = () => false;
     /// <summary>Wakes the follower when a result is ready.</summary>
     public Action Wake { get; init; } = () => { };
-    /// <summary>Milliseconds clock.</summary>
+    /// <summary>Milliseconds clock (back-off, the throttle's average).</summary>
     public Func<long> ClockMs { get; init; } = () => Environment.TickCount64;
+    /// <summary>
+    /// Milliseconds clock for how long reads, their throttle waits and the rests after them take. It stands still while
+    /// the PC sleeps: on the other clock a read under way when the lid closed looks hours long when it opens.
+    /// </summary>
+    public Func<long> AwakeMs { get; init; } = ReaderNative.AwakeMs;
     /// <summary>How often the watchdog looks at the lanes.</summary>
     public int WatchdogPeriodMs { get; init; } = 1000;
     /// <summary>Extra time past a read's limit before its I/O is cancelled (spec: 5 s).</summary>
@@ -93,7 +103,8 @@ internal sealed record ReadSchedulerOptions
 /// never hits the next file) and when the read then fails, the root is probed: gone → Offline (5-minute back-off), still
 /// there → TimedOut. At twice the limit + 30 s the thread is abandoned (a managed loop can't be killed), the file is
 /// recorded TimedOut and a fresh thread takes over. Abandoned threads are counted per lane and per root: two in the local
-/// lane stop local reading; two on one share stop that share, and four stop the network lane.
+/// lane stop local reading; two on one share stop that share, and four stop the network lane. Time the PC slept, or the app
+/// stood frozen, never counts as reading.
 /// </summary>
 internal sealed class ReadScheduler : IDisposable
 {
@@ -105,6 +116,8 @@ internal sealed class ReadScheduler : IDisposable
     public const int MaxAbandonedNetwork = 4;
     /// <summary>How long a root that didn't answer is left alone.</summary>
     public const long BackOffMs = 300_000;
+    /// <summary>A watchdog tick this much late means the whole app stood still, the reads too.</summary>
+    const long FrozenMs = 10_000;
 
     readonly IContentSource _source;
     readonly CrashMarker _marker;
@@ -117,7 +130,7 @@ internal sealed class ReadScheduler : IDisposable
     readonly ShareThrottle _throttle;
     readonly Dictionary<string, int> _abandonedByRoot = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> _stoppedRoots = new(StringComparer.OrdinalIgnoreCase);
-    long _seq;
+    long _seq, _watchedMs;
     bool _disposed;
 
     /// <summary>Lanes over a source; threads start with the first job.</summary>
@@ -129,6 +142,7 @@ internal sealed class ReadScheduler : IDisposable
         _throttle = new ShareThrottle(options.ClockMs);
         _local = new Lane(this, network: false);
         _network = new Lane(this, network: true);
+        _watchedMs = options.AwakeMs();
         if (!options.Inline) _watchdog = new Timer(_ => Watch(), null, options.WatchdogPeriodMs, options.WatchdogPeriodMs);
     }
 
@@ -203,6 +217,7 @@ internal sealed class ReadScheduler : IDisposable
         var lane = job.Network ? _network : _local;
         if (_disposed || lane.Stopped != null) return false;
         job.Seq = Interlocked.Increment(ref _seq);
+        job.Stop = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
         if (_options.Inline)
         {
             int slot = _marker.Acquire();
@@ -210,7 +225,19 @@ internal sealed class ReadScheduler : IDisposable
             finally { if (slot >= 0) _marker.Release(slot); }
             return true;
         }
-        return lane.Hand(job);
+        if (lane.Hand(job)) return true;
+        job.Stop.Dispose();
+        return false;
+    }
+
+    /// <summary>
+    /// Ends the read under way on a root (any thread): it comes back Cancelled, and says nothing about the file. Waits until
+    /// its file is closed, <paramref name="waitMs"/> at most.
+    /// </summary>
+    public void LetGo(string rootName, int waitMs)
+    {
+        _local.LetGo(rootName, waitMs);
+        _network.LetGo(rootName, waitMs);
     }
 
     /// <summary>Cancels every read (Stop); lanes take nothing more.</summary>
@@ -235,39 +262,43 @@ internal sealed class ReadScheduler : IDisposable
     /// </summary>
     ReadOutcome Execute(ReadJob job, int slot)
     {
+        using var stop = job.Stop!;
         if (slot < 0) return new ReadOutcome(job, ReadResultKind.Retry, default, 0, TimeSpan.Zero);
         var entry = new MarkerEntry(job.Key, job.Volume, job.Network ? MarkerLane.Network : MarkerLane.Local, job.Request.ExpectedSize, job.Request.ExpectedModifiedUtc);
         uint epoch = _marker.Enter(slot, entry);
         var watch = Stopwatch.StartNew();
+        long awake = _options.AwakeMs();
+        // The precise clock, but never more than the PC was awake for (the awake clock's step is about 16 ms).
+        long Wall() => Math.Min(watch.ElapsedMilliseconds, _options.AwakeMs() - awake + 16);
         var cpu0 = ContentNative.ThreadCpuTime();
+        var ct = stop.Token;
         try
         {
-            var ct = _cts.Token;
             ct.ThrowIfCancellationRequested();
             if (job.StatFirst)
             {
                 if (!_source.TryStat(job.Request.FullPath, out long size, out long modified, out _))
-                    return new ReadOutcome(job, ReadResultKind.Vanished, default, watch.ElapsedMilliseconds, TimeSpan.Zero);
+                    return new ReadOutcome(job, ReadResultKind.Vanished, default, Wall(), TimeSpan.Zero);
                 if (job.HadRow && size == job.StoredSize && modified == job.StoredModified && modified != 0)
                     return new ReadOutcome(job, ReadResultKind.Unchanged, new ContentRead(ExtractedDoc.Failed(job.Request.Kind, job.StoredStatus), size, modified, false, false),
-                        watch.ElapsedMilliseconds, TimeSpan.Zero);
+                        Wall(), TimeSpan.Zero);
             }
             // Network reads wait on the share's bucket inside the read (keyed by the root's volume key, whatever the path's
             // spelling), so a big file is spread out rather than read at once; the wait is left out of the watchdog's clock.
             var request = job.Network ? job.Request with { Throttle = (_, bytes, token) => Throttle(job, bytes, token) } : job.Request;
             var read = _source.Read(request, ct);
             var kind = read.Offline ? ReadResultKind.Offline : read.Retry ? ReadResultKind.Retry : ReadResultKind.Read;
-            return new ReadOutcome(job, kind, read, watch.ElapsedMilliseconds, ContentNative.ThreadCpuTime() - cpu0);
+            return new ReadOutcome(job, kind, read, Wall(), ContentNative.ThreadCpuTime() - cpu0);
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new ReadOutcome(job, ReadResultKind.Cancelled, default, watch.ElapsedMilliseconds, TimeSpan.Zero);
+            return new ReadOutcome(job, ReadResultKind.Cancelled, default, Wall(), TimeSpan.Zero);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // The source promises not to throw for file problems; if it does anyway, nothing is recorded and the file is
             // tried again later (never a permanent problem record from a bug).
-            return new ReadOutcome(job, ReadResultKind.Retry, default, watch.ElapsedMilliseconds, TimeSpan.Zero);
+            return new ReadOutcome(job, ReadResultKind.Retry, default, Wall(), TimeSpan.Zero);
         }
         finally { _marker.Leave(slot, epoch); }
     }
@@ -275,14 +306,14 @@ internal sealed class ReadScheduler : IDisposable
     long Throttle(ReadJob job, long bytes, CancellationToken ct)
     {
         Interlocked.Add(ref job.ThrottledBytes, Math.Max(0, bytes));
-        long since = _options.ClockMs();
+        long since = _options.AwakeMs();
         Interlocked.Exchange(ref job.ThrottleSince, since);
         long waited = 0;
         try { waited = _throttle.Wait(job.Share, bytes, ct); }
         finally
         {
             // The clock's view of the wait, so the watchdog's arithmetic stays in one clock.
-            Interlocked.Add(ref job.ThrottledMs, waited > 0 ? Math.Max(0, _options.ClockMs() - since) : 0);
+            Interlocked.Add(ref job.ThrottledMs, waited > 0 ? Math.Max(0, _options.AwakeMs() - since) : 0);
             Interlocked.Exchange(ref job.ThrottleSince, 0);
         }
         return waited;
@@ -302,9 +333,13 @@ internal sealed class ReadScheduler : IDisposable
     void Watch()
     {
         if (_disposed) return;
-        long now = _options.ClockMs();
-        _local.Watch(now);
-        _network.Watch(now);
+        long now = _options.AwakeMs();
+        // Hours late although the PC counts as awake: a laptop in modern standby freezes its apps, so nothing was read
+        // meanwhile either.
+        long late = now - Interlocked.Exchange(ref _watchedMs, now) - _options.WatchdogPeriodMs;
+        if (late < FrozenMs) late = 0;
+        _local.Watch(now, late);
+        _network.Watch(now, late);
     }
 
     void Abandoned(Lane lane, ReadJob job)
@@ -369,7 +404,27 @@ internal sealed class ReadScheduler : IDisposable
             w.CancelIo(w.ActiveSeq);
         }
 
-        public void Watch(long now)
+        /// <summary>Ends the read in hand if it is on this root, and waits until its file is closed, that long at most.</summary>
+        public void LetGo(string rootName, int waitMs)
+        {
+            Worker? w;
+            lock (_gate) w = _worker;
+            if (w == null) return;
+            long seq;
+            lock (w.Gate)
+            {
+                // (One handed over and not begun ends before it opens its file.)
+                if ((w.Active ?? w.Pending) is not { } job || !string.Equals(job.RootName, rootName, StringComparison.OrdinalIgnoreCase)) return;
+                seq = job.Seq;
+                try { job.Stop!.Cancel(); } catch (ObjectDisposedException) { } // just done
+            }
+            // Again while it goes on: the first time may fall between two of its calls to Windows.
+            var watch = Stopwatch.StartNew();
+            for (w.CancelIo(seq); w.IsReading(seq) && watch.ElapsedMilliseconds < waitMs; w.CancelIo(seq)) Thread.Sleep(10);
+        }
+
+        /// <summary>One look at the read under way; <paramref name="frozen"/> is how long the app stood still since the last.</summary>
+        public void Watch(long now, long frozen)
         {
             Worker? w;
             lock (_gate) w = _worker;
@@ -382,6 +437,8 @@ internal sealed class ReadScheduler : IDisposable
                 if (w.ActiveSeq == 0 || w.Active == null) return;
                 job = w.Active;
                 seq = w.ActiveSeq;
+                // A throttle wait going on is left out below as a whole, the frozen time in it too.
+                if (frozen > 0 && Interlocked.Read(ref job.ThrottleSince) == 0) w.StartMs = Math.Min(now, w.StartMs + frozen);
                 start = w.StartMs;
                 limit = job.Request.Limits.MaxMilliseconds;
             }
@@ -422,7 +479,7 @@ internal sealed class ReadScheduler : IDisposable
         public ReadJob? Pending;
         public ReadJob? Active;
         public long ActiveSeq, AbandonedSeq, CancelledSeq, StartMs;
-        /// <summary>The duty cycle's rest after a file ends then (scheduler clock; 0 = none): the lane takes no file meanwhile.</summary>
+        /// <summary>The duty cycle's rest after a file ends then (awake clock; 0 = none): the lane takes no file meanwhile.</summary>
         public long RestUntil;
         uint _nativeId;
         // Rest owed for the duty cycle and for the demo's pace, taken once it adds up to MinRestMs.
@@ -439,7 +496,13 @@ internal sealed class ReadScheduler : IDisposable
         /// <summary>A file is in hand or being read, or the lane rests after one (the duty cycle, the demo's pace).</summary>
         public bool IsBusy
         {
-            get { lock (Gate) return Pending != null || ActiveSeq != 0 || RestUntil != 0 && RestUntil > _owner._options.ClockMs(); }
+            get { lock (Gate) return Pending != null || ActiveSeq != 0 || RestUntil != 0 && RestUntil > _owner._options.AwakeMs(); }
+        }
+
+        /// <summary>Whether the read with this sequence number is still under way (its file may be open).</summary>
+        public bool IsReading(long seq)
+        {
+            lock (Gate) return ActiveSeq == seq;
         }
 
         /// <summary>Frees a read stuck in synchronous I/O, only while it is still the read with this sequence number.</summary>
@@ -476,7 +539,7 @@ internal sealed class ReadScheduler : IDisposable
                         {
                             Active = job;
                             ActiveSeq = job.Seq;
-                            StartMs = _owner._options.ClockMs();
+                            StartMs = _owner._options.AwakeMs();
                             Pending = null;
                         }
                     }
@@ -508,12 +571,16 @@ internal sealed class ReadScheduler : IDisposable
                         Active = null;
                         // Busy until the rest is over, set before the follower hears of the result: the next file it
                         // hands over would otherwise end the rest at once.
-                        if (!abandoned && rest > 0) RestUntil = _owner._options.ClockMs() + rest;
+                        if (!abandoned && rest > 0) RestUntil = _owner._options.AwakeMs() + rest;
                     }
                     if (abandoned) return; // already recorded as TimedOut; a fresh thread has the lane
-                    if (cancelled && outcome.Kind is not (ReadResultKind.Unchanged or ReadResultKind.Cancelled)
+                    if (outcome.Kind is not (ReadResultKind.Unchanged or ReadResultKind.Cancelled)
                         && !(outcome.Kind == ReadResultKind.Read && outcome.Read.Doc.Status is DocStatus.Ok or DocStatus.Truncated))
-                        outcome = _owner.AfterWatchdogCancel(outcome);
+                    {
+                        // Let go of (LetGo): the failure is the scheduler's doing, not the file's.
+                        if (job.Stop!.IsCancellationRequested) outcome = outcome with { Kind = ReadResultKind.Cancelled };
+                        else if (cancelled) outcome = _owner.AfterWatchdogCancel(outcome);
+                    }
                     _owner.Results.Enqueue(outcome);
                     _owner._options.Wake();
                     if (_owner._disposed) return;

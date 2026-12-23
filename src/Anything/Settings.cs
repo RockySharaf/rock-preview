@@ -41,6 +41,12 @@ internal sealed partial class AppSettings
 
     public string FilePath { get; private set; } = "";
 
+    /// <summary>
+    /// Why the file couldn't be read, else null. The settings are then its copy's from the last save, or the defaults, and
+    /// <see cref="Save"/> leaves the file as it is: a file that was only busy must not lose everything in it.
+    /// </summary>
+    public string? LoadProblem { get; private set; }
+
     // Window
     public Rectangle WindowBounds { get; set; } = Rectangle.Empty;
     public bool Maximized { get; set; }
@@ -212,6 +218,11 @@ internal sealed partial class AppSettings
     /// and Settings › General keeps the switch.
     /// </summary>
     public bool StoreStartupOffered { get; set; }
+    /// <summary>
+    /// RShare was put in File Explorer's Send to menu (once per user, <see cref="SendToMenu"/>). Whether it is there now, the
+    /// menu itself says.
+    /// </summary>
+    public bool SendToMade { get; set; }
     /// <summary>Keep the last searches for the list under the search box (Settings › General). Off, none are saved.</summary>
     public bool RememberSearches { get; set; } = true;
     /// <summary>The searches remembered, newest first (each its own key, since a search can hold any character).</summary>
@@ -258,21 +269,16 @@ internal sealed partial class AppSettings
             s.Columns[c.Key] = new ColumnSetting { Visible = c.DefaultVisible, Width = c.DefaultWidth, Position = c.DefaultPosition };
 
         Dictionary<string, string> v = new(StringComparer.OrdinalIgnoreCase);
-        try
+        var file = SafeTextFile.Read(path);
+        s.LoadProblem = file.Problem;
+        foreach (var raw in file.Text.Split('\n'))
         {
-            if (File.Exists(path))
-            {
-                foreach (var raw in File.ReadAllLines(path, Encoding.UTF8))
-                {
-                    var line = raw.Trim();
-                    if (line.Length == 0 || line[0] is ';' or '#' or '[') continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    v[line[..eq].Trim()] = line[(eq + 1)..];
-                }
-            }
+            var line = raw.Trim();
+            if (line.Length == 0 || line[0] is ';' or '#' or '[') continue;
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            v[line[..eq].Trim()] = line[(eq + 1)..];
         }
-        catch { /* unreadable ini: defaults */ }
 
         string Str(string k, string def) => v.TryGetValue(k, out var x) ? x : def;
         bool Bool(string k, bool def) => v.TryGetValue(k, out var x) ? x.Trim() is "1" or "true" or "True" : def;
@@ -353,11 +359,14 @@ internal sealed partial class AppSettings
         s.StoreIndexingBarDismissed = Bool("store_indexing_bar_dismissed", false);
         s.StoreIndexingBarRuns = Math.Max(0, Int("store_indexing_bar_runs", 0));
         s.StoreStartupOffered = Bool("store_startup_offered", false);
+        s.SendToMade = Bool("send_to_made", false);
         s.RememberSearches = Bool("remember_searches", true);
         if (s.RememberSearches)
             s.SearchHistory.LoadSettings(k => v.TryGetValue(k, out var x) ? x : null);
-        s.CheckForUpdates = Bool("check_for_updates", true);
-        s.AutoUpdate = Bool("auto_update", true);
+        // Not known whether they were turned off: nothing is asked of GitHub, or installed, by itself then.
+        bool known = file.Problem is null || v.Count > 0;
+        s.CheckForUpdates = Bool("check_for_updates", known);
+        s.AutoUpdate = Bool("auto_update", known);
         if (TimeSpan.TryParseExact(Str("auto_update_at", ""), @"hh\:mm", CultureInfo.InvariantCulture, out var at) && at < TimeSpan.FromDays(1)) s.AutoUpdateAt = at;
         s.LastScheduledUpdate = DateTime.TryParse(Str("last_scheduled_update", ""), CultureInfo.InvariantCulture,
             DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var lastNightly) ? lastNightly : default;
@@ -417,6 +426,7 @@ internal sealed partial class AppSettings
 
     public void Save()
     {
+        if (LoadProblem != null) return;
         var sb = new StringBuilder();
         void W(string k, object? val) => sb.Append(k).Append('=').Append(Convert.ToString(val, CultureInfo.InvariantCulture)).Append("\r\n");
         void B(string k, bool val) => W(k, val ? 1 : 0);
@@ -480,6 +490,7 @@ internal sealed partial class AppSettings
         B("store_indexing_bar_dismissed", StoreIndexingBarDismissed);
         W("store_indexing_bar_runs", StoreIndexingBarRuns);
         B("store_startup_offered", StoreStartupOffered);
+        B("send_to_made", SendToMade);
         B("remember_searches", RememberSearches);
         foreach (var (key, value) in SearchHistory.ToSettings(RememberSearches)) W(key, Clean(value));
         B("check_for_updates", CheckForUpdates);
@@ -525,13 +536,7 @@ internal sealed partial class AppSettings
             B(p + "match_regex", b.Regex);
             if (b.MatchContent is bool mc) B(p + "match_content", mc);
         }
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            string tmp = FilePath + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            File.Move(tmp, FilePath, overwrite: true);
-        }
+        try { SafeTextFile.Write(FilePath, sb.ToString()); }
         catch { /* best effort */ }
     }
 

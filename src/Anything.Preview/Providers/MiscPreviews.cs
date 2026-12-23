@@ -11,6 +11,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Anything.Preview.Interop;
@@ -63,22 +64,21 @@ internal static class ArchivePreview
         res.AddMeta("Entries", $"{files:N0} files, {dirs:N0} folders");
         res.AddMeta("Uncompressed", FileUtil.FormatShortSize(total));
         if (total > 0) res.AddMeta("Ratio", $"{100.0 * packed / total:0}%");
-        if (!string.IsNullOrEmpty(zip.Comment)) res.AddMeta("Comment", zip.Comment.Length > 200 ? zip.Comment[..200] + "…" : zip.Comment);
+        if (!string.IsNullOrEmpty(zip.Comment)) res.AddMeta("Comment", FileUtil.Shorten(zip.Comment, 200));
         return res;
     }
 
-    public static PreviewResult? RenderTar(string path, CancellationToken ct)
+    public static PreviewResult? RenderTar(string path, CancellationToken ct, int limitMs = 3000)
     {
         using var fs = FileUtil.OpenShared(path, 1 << 16, sequential: true);
         var head = new byte[2];
         fs.ReadExactly(head);
         fs.Position = 0;
         Stream s = head[0] == 0x1F && head[1] == 0x8B ? new GZipStream(fs, CompressionMode.Decompress) : fs;
-        using var reader = new TarReader(s, leaveOpen: false);
+        using var reader = new TarReader(new TarStream(s, limitMs, ct), leaveOpen: false);
         var rows = new List<string[]>();
         long total = 0;
         int count = 0;
-        var sw = Stopwatch.StartNew();
         TarEntry? e;
         bool truncated = false;
         try
@@ -90,10 +90,10 @@ internal static class ArchivePreview
                 total += e.Length;
                 rows.Add(new[]
                 {
-                    e.Name, e.EntryType is TarEntryType.Directory ? "" : FileUtil.FormatShortSize(e.Length),
+                    FileUtil.Shorten(e.Name, 1000), e.EntryType is TarEntryType.Directory ? "" : FileUtil.FormatShortSize(e.Length),
                     e.ModificationTime.LocalDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
                 });
-                if (rows.Count >= MaxEntries || sw.ElapsedMilliseconds > 3000) { truncated = true; break; }
+                if (rows.Count >= MaxEntries) { truncated = true; break; }
             }
         }
         catch (InvalidDataException) when (rows.Count > 0) { truncated = true; }
@@ -107,6 +107,58 @@ internal static class ArchivePreview
         res.AddMeta("Uncompressed", FileUtil.FormatShortSize(total) + (truncated ? "+" : ""));
         return res;
     }
+
+    /// <summary>
+    /// A tar file as its reader may read it. Packed, a small file can hold an entry of terabytes, which has to be unpacked
+    /// to get past it, and a long name is read into memory whole, whatever size the file gives: this ends the reading
+    /// after some time, and at a name of more than a megabyte.
+    /// </summary>
+    private sealed class TarStream(Stream inner, int limitMs, CancellationToken ct) : Stream
+    {
+        private const int Block = 512, MaxName = 1 << 20;
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+        public override int Read(Span<byte> buffer)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_clock.ElapsedMilliseconds > limitMs) throw new InvalidDataException("The archive takes too long to read.");
+            int n = inner.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+            // The header of a long name (types L, K) or of attributes, names among them (x, g).
+            if (n == Block && buffer[156] is (byte)'L' or (byte)'K' or (byte)'x' or (byte)'g' && SizeIn(buffer) > MaxName)
+                throw new InvalidDataException("A name in the archive is too long.");
+            return n;
+        }
+
+        /// <summary>The size in a header: octal digits, or a binary number for one they have no room for.</summary>
+        private static long SizeIn(ReadOnlySpan<byte> header)
+        {
+            if (header[124] >= 0x80) return long.MaxValue;
+            long size = 0;
+            foreach (byte b in header.Slice(124, 12))
+            {
+                if (b is >= (byte)'0' and <= (byte)'7') size = size * 8 + (b - '0');
+                else if (size > 0) break;
+            }
+            return size;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override bool CanRead => true;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 }
 
 // ====================================================================== fonts
@@ -118,9 +170,12 @@ internal static class FontPreview
     private const string Pangram = "The quick brown fox jumps over the lazy dog";
     private static readonly int[] Sizes = { 12, 16, 20, 28, 36, 48, 64 };
 
+    /// <summary>The largest font shown, a packed one (WOFF) measured unpacked.</summary>
+    private const long MaxFontBytes = 64L * 1024 * 1024;
+
     public static async Task<PreviewResult?> RenderAsync(string path, Size target, CancellationToken ct)
     {
-        byte[]? data = FileUtil.ReadAllCapped(path, 64L * 1024 * 1024);
+        byte[]? data = FileUtil.ReadAllCapped(path, MaxFontBytes);
         if (data == null) return null;
         string kind = "Font";
         if (Bytes.StartsWithAscii(data, "wOFF"))
@@ -134,7 +189,7 @@ internal static class FontPreview
         string provider = "Font (GDI+)";
         if (bmp == null)
         {
-            // CFF-flavoured OpenType: GDI+ can't load it; WPF can (needs an STA thread).
+            // CFF-flavoured OpenType: GDI+ can't load all of it; WPF can (needs an STA thread).
             string p = path;
             // The thumbnail service's threads are STA already and keep off the preview pane's pool.
             var r = Thumbnails.ThumbnailService.IsServiceThread
@@ -154,10 +209,46 @@ internal static class FontPreview
     private static string FontKind(byte[] d) =>
         Bytes.StartsWithAscii(d, "OTTO") ? "OpenType font (CFF)" : Bytes.StartsWithAscii(d, "ttcf") ? "TrueType collection" : "TrueType font";
 
+    /// <summary>
+    /// Whether this is a TrueType or OpenType font (or a collection of them) that is all there. The rest (WOFF 2, the old
+    /// bitmap fonts, a cut or damaged file) GDI+ takes without an error, as a font without a name, and never quite lets go
+    /// of: after a few dozen of them it often finds no font in a sound file either, until the program is restarted.
+    /// </summary>
+    internal static bool IsSoundFont(byte[] d)
+    {
+        if (!Bytes.StartsWithAscii(d, "ttcf")) return IsWholeFont(d, 0);
+        uint fonts = d.Length < 12 ? 0 : Bytes.U32BE(d, 8);
+        if (fonts is 0 or > 1000 || 12 + 4 * fonts > d.Length) return false;
+        for (int i = 0; i < fonts; i++)
+            if (!IsWholeFont(d, Bytes.U32BE(d, 12 + 4 * i))) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// The font that starts at <paramref name="start"/> has the tables that name and measure it, and all it lists lie inside
+    /// the file. Outlines aren't asked for: a font of colour emoji has pictures instead.
+    /// </summary>
+    private static bool IsWholeFont(byte[] d, uint start)
+    {
+        if (start + 12L > d.Length) return false;
+        int at = (int)start, tables = Bytes.U16BE(d, at + 4);
+        if (Bytes.U32BE(d, at) != 0x00010000 && !Bytes.StartsWithAscii(d.AsSpan(at), "true") && !Bytes.StartsWithAscii(d.AsSpan(at), "OTTO")) return false;
+        if (tables > 200 || at + 12 + 16 * tables > d.Length) return false;
+        var needed = new HashSet<string> { "cmap", "head", "hhea", "hmtx", "maxp", "name" };
+        for (int o = at + 12; tables > 0; tables--, o += 16)
+        {
+            uint length = Bytes.U32BE(d, o + 12);
+            if ((long)Bytes.U32BE(d, o + 8) + length > d.Length) return false;
+            if (length > 0) needed.Remove(Encoding.ASCII.GetString(d, o, 4));
+        }
+        return needed.Count == 0;
+    }
+
     private static Bitmap? RenderGdi(byte[] data, int width, out string? family, out string? styles)
     {
         family = null;
         styles = null;
+        if (!IsSoundFont(data)) return null;
         IntPtr mem = Marshal.AllocCoTaskMem(data.Length);
         try
         {
@@ -270,13 +361,18 @@ internal static class FontPreview
         return BitmapUtil.ToGdi(rtb);
     }
 
-    /// <summary>WOFF 1.0 → plain sfnt (zlib-compressed tables).</summary>
+    /// <summary>WOFF 1.0 → plain sfnt (zlib-compressed tables). Null for a broken file, and for one that unpacks to more than <see cref="MaxFontBytes"/>.</summary>
     internal static byte[]? WoffToSfnt(byte[] w)
     {
         try
         {
             uint flavor = Bytes.U32BE(w, 4);
             int numTables = Bytes.U16BE(w, 12);
+            // The sizes come from the file, and a few kilobytes can unpack to gigabytes (every table may point at the same
+            // packed bytes): all of them are added up before the first one is unpacked.
+            long total = 12 + 16L * numTables;
+            for (int i = 0; i < numTables; i++) total += (Bytes.U32BE(w, 44 + i * 20 + 12) + 3L) & ~3L;
+            if (total > MaxFontBytes) return null;
             var tables = new List<(uint Tag, uint Checksum, byte[] Data)>();
             for (int i = 0; i < numTables; i++)
             {
@@ -294,7 +390,7 @@ internal static class FontPreview
             }
             int entrySelector = (int)Math.Floor(Math.Log2(Math.Max(1, numTables)));
             int searchRange = (1 << entrySelector) * 16;
-            using var ms = new MemoryStream();
+            using var ms = new MemoryStream((int)total);
             void U32(uint v) { ms.WriteByte((byte)(v >> 24)); ms.WriteByte((byte)(v >> 16)); ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)v); }
             void U16(int v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)v); }
             U32(flavor); U16(numTables); U16(searchRange); U16(entrySelector); U16(numTables * 16 - searchRange);
@@ -392,6 +488,35 @@ internal static class MediaPreview
         ".midi", ".ac3", ".amr", ".ape", ".mka", ".wv", ".au", ".snd", ".caf",
     };
 
+    /// <summary>
+    /// A file the player shows. The names .ts and .mts are TypeScript source as often as recordings from a camera or a
+    /// TV: the first bytes decide, and what is neither text nor a transport stream (a recording that starts in the
+    /// middle of a packet) is still left to the player.
+    /// </summary>
+    public static bool IsMedia(string ext, byte[] head)
+    {
+        if (ext is ".ts" or ".mts" && !IsTransportStream(head) && TextPreview.LooksLikeText(head, out _)) return false;
+        return Video.Contains(ext) || Audio.Contains(ext);
+    }
+
+    /// <summary>
+    /// An MPEG transport stream: packets of 188 bytes that all start with the byte 0x47, or of 192 bytes with that byte
+    /// after a time code of 4 (cameras, Blu-ray).
+    /// </summary>
+    internal static bool IsTransportStream(ReadOnlySpan<byte> head)
+    {
+        return Packets(head, 0, 188) || Packets(head, 4, 192);
+
+        static bool Packets(ReadOnlySpan<byte> h, int first, int size)
+        {
+            const int Enough = 5;
+            if (h.Length <= first + (Enough - 1) * size) return false;
+            for (int i = 0; i < Enough; i++)
+                if (h[first + i * size] != 0x47) return false;
+            return true;
+        }
+    }
+
     public static async Task<PreviewResult> RenderAsync(string path, string ext, Size target, CancellationToken ct)
     {
         bool video = Video.Contains(ext);
@@ -430,13 +555,15 @@ internal static class MediaPreview
 
 internal static class InfoCard
 {
-    public static async Task<PreviewResult> RenderAsync(string path, CancellationToken ct, string provider = "Info", byte[]? head = null)
+    /// <param name="openFile">False: only what its folder knows of the file, which is not opened.</param>
+    public static async Task<PreviewResult> RenderAsync(string path, CancellationToken ct, string provider = "Info", byte[]? head = null, bool openFile = true)
     {
         var fi = new FileInfo(path);
         var res = new PreviewResult(path, PreviewKind.Info, provider) { FormatName = Shell.GetTypeName(path, false) };
         res.Image = await Shell.GetIconAsync(path, 256, ct).ConfigureAwait(false);
         res.HasAlpha = true;
         AddFileFacts(res, fi);
+        if (!openFile) return res;
         string ext = fi.Extension.ToLowerInvariant();
         if (ext is ".exe" or ".dll" or ".sys" or ".ocx" or ".cpl" or ".scr" or ".msi" or ".mui")
         {

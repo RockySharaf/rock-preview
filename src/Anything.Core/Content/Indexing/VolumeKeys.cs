@@ -4,7 +4,7 @@ namespace Anything.Core.Content.Indexing;
 
 /// <summary>
 /// Root name → volume key, relative prefix and display root (GetVolumeNameForVolumeMountPoint, WNetGetConnection);
-/// resolved and cached per root on the follower, never on demand for a search or a snippet. Keys: "vol:{GUID}" for a
+/// resolved and cached per root entry on the follower, never on demand for a search or a snippet. Keys: "vol:{GUID}" for a
 /// local volume, "unc:\\SERVER\SHARE" for a share or a mapped letter, "path:&lt;UPPER ROOT&gt;" when Windows can't tell.
 /// </summary>
 internal static class VolumeKeys
@@ -21,12 +21,13 @@ internal static class VolumeKeys
                 string letter = char.ToUpperInvariant(path[0]) + ":";
                 string rest = path.Length > 2 ? path[2..].Trim('\\') : "";
                 var kind = Drives.KindOf(letter + "\\");
-                if (kind == DriveKind.Network)
+                if (kind is DriveKind.Network or DriveKind.Unknown)
                 {
-                    // A mapped letter: the share's own key, so Z:\a and \\nas\jobs\a are the same document.
+                    // A mapped letter: the share's own key, so Z:\a and \\nas\jobs\a are the same document. Windows still
+                    // knows the share of a remembered letter that isn't there now (it wasn't reached at sign-in).
                     if (ContentNative.MappedTarget(letter) is { } target && TryUnc(Clean(target), out var mapped))
                         return (mapped.Key, Join(mapped.RelativePrefix, rest), letter + "\\");
-                    return Fallback(letter, rest);
+                    if (kind == DriveKind.Network) return Fallback(letter, rest);
                 }
                 string full = rest.Length == 0 ? letter + "\\" : letter + "\\" + rest;
                 string mount = ContentNative.VolumePathOf(full.EndsWith('\\') ? full : full + "\\") ?? letter + "\\";
@@ -77,10 +78,39 @@ internal static class VolumeKeys
 
     static (string, string, string) Fallback(string root, string below) => ("path:" + root.ToUpperInvariant(), below, root + "\\");
 
+    /// <summary>
+    /// What the key of a drive letter's entry in the store's volume table starts with ("letter:S:"): not a volume, but the
+    /// folder or share the letter showed last, kept as its display root.
+    /// </summary>
+    internal const string Letter = "letter:";
+
+    /// <summary>
+    /// The drive letters there are now, with the folder a SUBST one shows and the share a mapped one stands for
+    /// (<paramref name="shares"/>). Asks Windows about the letters only, never a drive or a server.
+    /// </summary>
+    internal static List<DriveEntry> Letters(bool shares)
+    {
+        var letters = new List<DriveEntry>();
+        try
+        {
+            uint mask = Drives.LetterMask();
+            for (int i = 0; i < 26; i++)
+            {
+                if ((mask & (1u << i)) == 0) continue;
+                string letter = (char)('A' + i) + ":";
+                var kind = Drives.KindOf(letter);
+                string? share = shares && kind == DriveKind.Network ? ContentNative.MappedTarget(letter) : null;
+                letters.Add(new DriveEntry(letter + "\\", kind, "", "", IsReady: true, share, Drives.SubstTargetOf(letter)));
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        return letters;
+    }
+
     static string Join(string a, string b) => a.Length == 0 ? b : b.Length == 0 ? a : a + "\\" + b;
 }
 
-/// <summary>One root as the follower knows it: its volume key resolved once, and its place in the scope.</summary>
+/// <summary>One root as the follower knows it: a name with the volume it stood for, and its place in the scope.</summary>
 internal sealed class RootInfo
 {
     /// <summary>The root entry's name in the index ("C:", "D:\Data", "\\server\share").</summary>
@@ -104,58 +134,81 @@ internal sealed class RootInfo
 }
 
 /// <summary>
-/// The roots the follower has seen, by name (stable across Compact and Clear), with their volume keys resolved once and
-/// cached: VolumeKeys calls Win32 only here, on the follower thread, outside the index lock. Slots never move, so folder
-/// memos can keep a slot number.
+/// The roots the follower has seen, with their volume keys resolved once per root entry of the index and cached:
+/// VolumeKeys calls Win32 only here, on the follower thread, outside the index lock. Per entry, not per name: a drive that
+/// comes back is a new entry, and by then its letter may be another drive's (the next USB stick, another share mapped to
+/// it). Slots, one for each name and volume, never move, so folder memos can keep a slot number; entries are ids of one
+/// index generation (<see cref="Remap"/>, <see cref="ForgetEntries"/>).
 /// </summary>
 internal sealed class RootTable
 {
     readonly List<RootInfo> _list = [];
     readonly Dictionary<string, int> _byName = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<int, int> _entries = [];
     RootSnapshot _snapshot = RootSnapshot.Empty;
-
-    /// <summary>Roots known.</summary>
-    public int Count => _list.Count;
 
     /// <summary>A root by slot.</summary>
     public RootInfo this[int slot] => _list[slot];
 
-    /// <summary>Every root known.</summary>
-    public IReadOnlyList<RootInfo> All => _list;
+    /// <summary>The slots the root names stand for now, one for each name (not the drives that had a letter before).</summary>
+    public IReadOnlyCollection<int> Slots => _byName.Values;
 
-    /// <summary>The slot of a root by its name; -1 when not resolved yet.</summary>
-    public int SlotOf(string name) => _byName.TryGetValue(name, out int slot) ? slot : -1;
+    /// <summary>The slot of a root entry of the index under the name it has now; -1 when not resolved yet.</summary>
+    public int SlotOf(int rootId, string name)
+        => _entries.TryGetValue(rootId, out int slot) && string.Equals(_list[slot].Name, name, StringComparison.OrdinalIgnoreCase) ? slot : -1;
+
+    /// <summary>Whether a root entry stood for the slot when last looked at: not once it goes by another name (a share by its letter).</summary>
+    public bool HasEntry(int slot) => _entries.ContainsValue(slot);
 
     /// <summary>
-    /// Resolves roots not known yet (Win32, outside the index lock): their volume keys, the store's volume indexes and the
-    /// scope verdicts. Returns whether any was added.
+    /// Resolves root entries not known yet (Win32, outside the index lock): their volume keys, the store's volume indexes and
+    /// the scope verdicts. Returns whether a name stands for a root it didn't stand for before.
     /// </summary>
-    public bool Add(IEnumerable<string> names, Func<string, (string Key, string RelativePrefix, string DisplayRoot)> resolve,
+    public bool Add(IEnumerable<KeyValuePair<int, string>> entries, Func<string, (string Key, string RelativePrefix, string DisplayRoot)> resolve,
         Func<string, string, ushort> volumeIndex, ContentScope scope)
     {
-        bool added = false;
-        foreach (var name in names)
+        bool changed = false;
+        foreach (var (id, name) in entries)
         {
-            if (_byName.ContainsKey(name)) continue;
+            if (SlotOf(id, name) >= 0) continue;
             var (key, prefix, display) = resolve(name);
-            var info = new RootInfo
+            int slot = _list.FindIndex(r => r.Key == key && r.Prefix == prefix && r.Display == display && string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (slot < 0)
             {
-                Name = name,
-                Key = key,
-                Prefix = prefix,
-                Display = display,
-                Network = key.StartsWith("unc:", StringComparison.OrdinalIgnoreCase) || IsNetworkLetter(display),
-            };
+                slot = _list.Count;
+                _list.Add(new RootInfo
+                {
+                    Name = name,
+                    Key = key,
+                    Prefix = prefix,
+                    Display = display,
+                    Network = key.StartsWith("unc:", StringComparison.OrdinalIgnoreCase) || IsNetworkLetter(display),
+                });
+            }
+            _entries[id] = slot;
+            if (_byName.TryGetValue(name, out int was) && was == slot) continue;
+            var info = _list[slot];
             info.Volume = volumeIndex(key, display);
             info.Verdict = scope.RootVerdict(key, prefix, display, out ulong state);
             info.State = state;
-            _byName[name] = _list.Count;
-            _list.Add(info);
-            added = true;
+            _byName[name] = slot;
+            changed = true;
         }
-        if (added) Publish();
-        return added;
+        if (changed) Publish();
+        return changed;
     }
+
+    /// <summary>The index was compacted: its root entries go by their new ids.</summary>
+    public void Remap(int[] remap)
+    {
+        var entries = _entries.ToArray();
+        _entries.Clear();
+        foreach (var (id, slot) in entries)
+            if ((uint)id < (uint)remap.Length && remap[id] >= 0) _entries[remap[id]] = slot;
+    }
+
+    /// <summary>The ids are of another generation now (a Clear): every root entry is resolved again.</summary>
+    public void ForgetEntries() => _entries.Clear();
 
     /// <summary>A mapped drive letter ("Z:\") whose share couldn't be named: still read on the network lane.</summary>
     static bool IsNetworkLetter(string display)
@@ -186,7 +239,7 @@ internal sealed class RootTable
     /// <summary>An immutable copy for other threads (path → key for GetStatus and GetSnippet, never calling Win32).</summary>
     public RootSnapshot Snapshot => Volatile.Read(ref _snapshot);
 
-    void Publish() => Volatile.Write(ref _snapshot, new RootSnapshot([.. _list.Select(r => (r.Name, r.Key, r.Prefix, r.Display, r.Volume))]));
+    void Publish() => Volatile.Write(ref _snapshot, new RootSnapshot([.. _byName.Values.Select(s => _list[s]).Select(r => (r.Name, r.Key, r.Prefix, r.Display, r.Volume))]));
 }
 
 /// <summary>The roots at one moment, longest name first, for turning a full path into a document key on any thread.</summary>
@@ -203,6 +256,9 @@ internal sealed class RootSnapshot
 
     /// <summary>Roots in the snapshot.</summary>
     public int Count => _roots.Length;
+
+    /// <summary>The roots' names ("C:", "D:\Data", "\\server\share").</summary>
+    public IEnumerable<string> Names => _roots.Select(r => r.Name);
 
     /// <summary>
     /// The volume key and volume-relative path of a full path through the root holding it (the longest root name that is a

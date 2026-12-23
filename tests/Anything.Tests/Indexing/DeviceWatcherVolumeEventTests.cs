@@ -155,5 +155,18 @@ public sealed unsafe class DeviceWatcherVolumeEventTests : IDisposable
         Assert.Equal(0, watch.Notify);
     }
 
+    [Fact]
+    public void A_drive_pulled_out_is_told_even_if_it_is_back_at_once()
+    {
+        int gone = 0;
+        var w = (DeviceWatcher.Watch)_watcher.WatchRemoval(_dir, () => { }, () => { }, () => gone++)!;
+        nint notify = w.Notify;
+        Send(notify, DBT_DEVICEREMOVECOMPLETE);
+        Assert.Equal(1, gone);
+        Assert.Equal(0, w.Notify);
+        Send(notify, DBT_DEVICEREMOVECOMPLETE);
+        Assert.Equal(1, gone);
+    }
+
     [DllImport("user32.dll")] static extern nint SendMessageW(nint hwnd, uint msg, nint wParam, nint lParam);
 }

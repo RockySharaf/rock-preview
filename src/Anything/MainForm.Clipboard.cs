@@ -155,7 +155,7 @@ internal sealed partial class MainForm
     /// </summary>
     void CopyAsPath()
     {
-        var paths = ExplorerShown ? _explorer.GetSelectedPaths(1_000_000) : SelectedPaths(1_000_000);
+        var paths = PathsToCopy();
         if (paths.Count > 0) FileOps.SetClipboardText(ClipboardRules.QuotedPaths(paths));
     }
 

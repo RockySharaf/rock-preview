@@ -20,6 +20,21 @@ public sealed class CommandBarRulesTests
         Assert.Equal((mode, size), CommandBarRules.Layouts[index]);
     }
 
+    [Theory]
+    [InlineData("Cut (Ctrl+X)", "Cut", "Ctrl+X")]
+    [InlineData("Rename (F2)", "Rename", "F2")]
+    [InlineData("Delete (Del)", "Delete", "Del")]
+    [InlineData("Close search (Esc)", "Close search", "Esc")]
+    [InlineData("Show or hide the preview pane (Alt+P)", "Show or hide the preview pane", "Alt+P")]
+    [InlineData("Settings (Ctrl+,). More commands under the arrow", "Settings", "Ctrl+,")]
+    [InlineData("Thumbnails of every file (all of them) in it (Ctrl+Shift+X)", "Thumbnails of every file (all of them) in it", "Ctrl+Shift+X")]
+    [InlineData("Share", "Share", null)]
+    [InlineData("Click to show every file (code, settings...); the arrow picks the kinds", "Click to show every file (code, settings...); the arrow picks the kinds", null)]
+    [InlineData("Not closed (Ctrl+", "Not closed (Ctrl+", null)]
+    [InlineData(null, "", null)]
+    public void AButtonsTooltipBecomesARowOfTheMoreMenu(string? tooltip, string name, string? keys)
+        => Assert.Equal((name, keys), CommandBarRules.MenuRow(tooltip));
+
     [Fact]
     public void ZoomedIconsCountAsTheLayoutTheyHaveReached()
     {

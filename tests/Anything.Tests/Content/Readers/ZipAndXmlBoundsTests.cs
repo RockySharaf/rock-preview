@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Xml;
 using Anything.Core.Content;
 using Anything.Core.Content.Extract;
 using Xunit.Abstractions;
@@ -271,6 +272,99 @@ public class ZipAndXmlBoundsTests(ITestOutputHelper output)
         var shape = new XmlShape();
         var utf16 = Encoding.Unicode.GetBytes(Nested(300));
         Assert.Throws<InvalidDataException>(() => { for (int i = 0; i < utf16.Length; i += 3) shape.Feed(utf16.AsSpan(i, Math.Min(3, utf16.Length - i))); });
+    }
+
+    static string Declaration(string encoding) => $"<?xml version=\"1.0\" encoding=\"{encoding}\"?>";
+
+    /// <summary>How deep XmlReader goes into a document before it ends or stops at a fault.</summary>
+    static int Depth(XmlReader reader)
+    {
+        int depth = 0;
+        using (reader)
+            try { while (reader.Read()) depth = Math.Max(depth, reader.Depth); }
+            catch (XmlException) { } // the test's documents end with their elements open
+        return depth;
+    }
+
+    [Theory]
+    [InlineData("EBCDIC")]
+    [InlineData("UTF-16 that goes on in UTF-8")]
+    [InlineData("UTF-32 little-endian")]
+    [InlineData("UTF-32 big-endian")]
+    [InlineData("UTF-32 without a mark")]
+    [InlineData("ASCII with a byte that reads as the ? of <?")]
+    [InlineData("ASCII with a byte that reads as the ? of ?>")]
+    [InlineData("a two-byte code page")]
+    public void Markup_the_shape_check_would_not_see_is_refused(string kind)
+    {
+        System.Text.Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string deep = "<r>" + string.Concat(Enumerable.Repeat("<a>", 2 * OfficeXml.MaxDepth));
+        var utf32 = new UTF32Encoding(bigEndian: false, byteOrderMark: true);
+        var utf32be = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+        byte[] xml = kind switch
+        {
+            "EBCDIC" => [.. Encoding.ASCII.GetBytes(Declaration("IBM037")), .. Encoding.GetEncoding("IBM037").GetBytes(deep)],
+            "UTF-16 that goes on in UTF-8" => [.. Encoding.Unicode.GetPreamble(), .. Encoding.Unicode.GetBytes(Declaration("utf-8")), .. Encoding.ASCII.GetBytes(deep)],
+            "UTF-32 little-endian" => [.. utf32.GetPreamble(), .. utf32.GetBytes(deep)],
+            "UTF-32 big-endian" => [.. utf32be.GetPreamble(), .. utf32be.GetBytes(deep)],
+            "UTF-32 without a mark" => utf32.GetBytes(deep),
+            "ASCII with a byte that reads as the ? of <?" => Encoding.Latin1.GetBytes(Declaration("us-ascii") + "<r><\u0080x \"?>" + deep[3..]),
+            "ASCII with a byte that reads as the ? of ?>" => Encoding.Latin1.GetBytes(Declaration("us-ascii") + "<r><?x \u0080>" + deep[3..]),
+            // 0x81 takes the first ']' with it, so XmlReader stays in the CDATA past what looks like its end.
+            _ => Encoding.Latin1.GetBytes(Declaration("shift_jis") + "<r><![CDATA[\u0081]]><x \"]]>" + deep[3..]),
+        };
+        // XmlReader alone follows it all the way down, so what the check doesn't refuse reaches the walkers.
+        Assert.True(Depth(XmlReader.Create(new MemoryStream(xml), new XmlReaderSettings { CheckCharacters = false })) > 2 * OfficeXml.MaxDepth - 2);
+        Assert.Throws<InvalidDataException>(() => Depth(OfficeXml.Create(new MemoryStream(xml))));
+        Assert.False(XmlShape.Allows(xml));
+    }
+
+    [Fact]
+    public void Xml_in_an_encoding_the_shape_check_follows_is_read()
+    {
+        System.Text.Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        static string Words(byte[] xml)
+        {
+            using var r = OfficeXml.Create(new MemoryStream(xml));
+            while (r.Read()) if (r.NodeType == XmlNodeType.Text) return r.Value;
+            return "";
+        }
+        foreach (var name in new[] { "UTF-8", "utf-8", "iso-8859-1", "windows-1252", "Windows-1250" })
+            Assert.Equal("café", Words(Encoding.GetEncoding(name).GetBytes(Declaration(name) + "<r>café</r>")));
+        Assert.Equal("Привет", Words(Encoding.GetEncoding(1251).GetBytes("<?xml version='1.0'  encoding = 'windows-1251' ?><r>Привет</r>")));
+        Assert.Equal("words", Words(Encoding.ASCII.GetBytes(Declaration("ASCII") + "<r>words</r>")));
+        Assert.Equal("café", Words(Encoding.UTF8.GetBytes("<r>café</r>")));
+        foreach (var utf16 in new[] { new UnicodeEncoding(false, true), new UnicodeEncoding(true, true) })
+            foreach (var declared in new[] { "", Declaration("UTF-16"), Declaration(utf16.WebName) })
+                Assert.Equal("café", Words([.. utf16.GetPreamble(), .. utf16.GetBytes(declared + "<r>café</r>")]));
+        // Another instruction may come first and be as long as it likes; only the XML declaration names an encoding.
+        Assert.Equal("words", Words(Encoding.UTF8.GetBytes("<?pi encoding=\"IBM037\"" + new string('x', 1 << 20) + "?><r>words</r>")));
+        Assert.Equal("words", Words(Encoding.UTF8.GetBytes(Declaration("utf-8") + "<?pi encoding=\"IBM037\"?><r>words</r>")));
+        Assert.False(XmlShape.Allows(Encoding.UTF8.GetBytes("<?xml version=\"1.0\"" + new string(' ', 5000) + "encoding=\"IBM037\"?><r/>")));
+    }
+
+    [Theory]
+    [InlineData(28591)]
+    [InlineData(874)]
+    [InlineData(1250)]
+    [InlineData(1251)]
+    [InlineData(1252)]
+    [InlineData(1253)]
+    [InlineData(1254)]
+    [InlineData(1255)]
+    [InlineData(1256)]
+    [InlineData(1257)]
+    [InlineData(1258)]
+    public void The_code_pages_read_have_their_markup_where_the_shape_check_looks(int page)
+    {
+        System.Text.Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var encoding = Encoding.GetEncoding(page);
+        for (int b = 0; b < 256; b++)
+        {
+            string s = encoding.GetString([(byte)b]);
+            if (b < 0x80) Assert.Equal(((char)b).ToString(), s);
+            else Assert.DoesNotContain(s, c => c < 0x80);
+        }
     }
 
     [Fact]

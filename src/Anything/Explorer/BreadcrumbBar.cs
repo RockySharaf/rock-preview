@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using Anything.Core;
 using Microsoft.Win32;
 
 namespace Anything.Explorer;
@@ -45,6 +46,7 @@ internal sealed class BreadcrumbBar : Control
 
     readonly TextBox _edit;
     List<Crumb> _crumbs = [];
+    readonly Dictionary<string, (List<Crumb> Crumbs, Crumb? Root)> _walked = new(StringComparer.OrdinalIgnoreCase); // places on other computers
     Crumb? _root;                       // namespace root (Desktop): never a segment, but its chevron lists the top level
     int[]? _widths;                     // measured text widths of _crumbs
     int _first;                         // first visible crumb; earlier ones live in the overflow menu
@@ -145,8 +147,20 @@ internal sealed class BreadcrumbBar : Control
         Crumb? root = null;
         if (!string.IsNullOrWhiteSpace(parsingName))
         {
-            try { root = Walk(parsingName, crumbs); }
-            catch (Exception) { crumbs.Clear(); root = null; }
+            // One on another computer is walked once, as it opens: that computer may be off by the time its tab shows
+            // again, and asking it for the folder and each one above would keep the window waiting.
+            bool remote = NetworkPlaces.IsOnNetwork(parsingName);
+            if (remote && _walked.TryGetValue(parsingName, out var before)) (crumbs, root) = before;
+            else
+            {
+                try { root = Walk(parsingName, crumbs); }
+                catch (Exception) { crumbs.Clear(); root = null; }
+                if (remote && crumbs.Count > 0)
+                {
+                    if (_walked.Count == 200) _walked.Clear(); // a few tabs' folders, not a history
+                    _walked[parsingName] = (crumbs, root);
+                }
+            }
             if (crumbs.Count == 0) crumbs.Add(new Crumb(parsingName, parsingName, -1, false));
         }
         _crumbs = crumbs;

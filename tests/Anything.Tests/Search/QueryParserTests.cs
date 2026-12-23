@@ -33,6 +33,24 @@ public class QueryParserTests
     [InlineData("foo!bar", "'foo!bar'")]
     public void Operators_and_grouping(string query, string expected) => Assert.Equal(expected, P(query));
 
+    /// <summary>A file's text pasted into the search box by mistake: the box takes 32,767 characters.</summary>
+    [Theory]
+    [InlineData("<")]
+    [InlineData("!")]
+    [InlineData("case:")]
+    [InlineData("file:")]
+    [InlineData("<!case:")]
+    public void Nesting_without_end_is_cut_off_instead_of_ending_the_app(string start)
+    {
+        string query = string.Concat(Enumerable.Repeat(start, 32_000 / start.Length)) + "a";
+        P(query); // out of stack here ends the process: no exception to catch
+        Assert.Null(new SearchEngine().Search(new FileIndex(), query, new SearchOptions(), SortKey.Name, false, CancellationToken.None).Error);
+    }
+
+    [Fact]
+    public void Deep_nesting_that_somebody_could_have_typed_is_followed()
+        => Assert.Equal("AND(NOT('a'),'b')", P(new string('<', 150) + "!a" + new string('>', 150) + " b"));
+
     [Theory]
     [InlineData("case:foo", "case:'foo'")]
     [InlineData("CASE:foo", "case:'foo'")]
@@ -157,5 +175,37 @@ public class QueryParserTests
         Assert.Equal("size", f.Name);
         Assert.Equal(CompareOp.GreaterOrEqual, f.Op);
         Assert.Equal("10kb", f.Value);
+    }
+
+    // rockpreview-cli content:"annual report" arrives as content:annual report: Windows takes the quotes away.
+    [Theory]
+    [InlineData("content:annual report", "content:\"annual report\"")]
+    [InlineData("!content:annual report", "!content:\"annual report\"")]
+    [InlineData("!old draft", "!\"old draft\"")]
+    [InlineData(@"parent:D:\My Photos", "parent:\"D:\\My Photos\"")]
+    [InlineData("size:>1 mb", "size:>\"1 mb\"")]
+    [InlineData("date-taken:last week", "date-taken:\"last week\"")]
+    [InlineData("file:my docs", "file:\"my docs\"")]
+    [InlineData("case:path:a b", "case:path:\"a b\"")]
+    [InlineData("foo bar", "\"foo bar\"")]
+    [InlineData(" ", "\" \"")] // names with a space
+    [InlineData(@"C:\My Folder", "\"C:\\My Folder\"")] // a drive isn't a name:
+    [InlineData("note: buy milk", "\"note: buy milk\"")] // nor is any other word
+    // Query text already: no space, or quotes of its own.
+    [InlineData("content:report", "content:report")]
+    [InlineData("!draft", "!draft")]
+    [InlineData("ext:jpg \"my photos\"", "ext:jpg \"my photos\"")]
+    [InlineData("file: ", "file: ")]
+    [InlineData("", "")]
+    public void A_command_line_s_argument_gets_its_quotes_back_around_the_value(string argument, string term)
+        => Assert.Equal(term, QueryParser.TermFromArgument(argument));
+
+    [Fact]
+    public void A_command_line_s_argument_searches_as_the_same_words_typed_with_quotes()
+    {
+        Assert.Equal("annual report", Assert.IsType<FunctionNode>(QueryParser.Parse(QueryParser.TermFromArgument("content:annual report"), new SearchOptions())).Value);
+        Assert.IsType<NotNode>(QueryParser.Parse(QueryParser.TermFromArgument("!old draft"), new SearchOptions()));
+        Assert.Equal(P("size:>\"1 mb\""), P(QueryParser.TermFromArgument("size:>1 mb")));
+        Assert.Equal("'foo bar'", P(QueryParser.TermFromArgument("foo bar")));
     }
 }

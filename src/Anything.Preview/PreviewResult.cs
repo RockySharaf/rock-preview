@@ -112,6 +112,15 @@ public sealed class PreviewResult : IDisposable
     public string? HandlerName { get; internal set; }
 
     /// <summary>
+    /// The handler may only run in a process of its own. RTF: the objects in a file are other programs' components, which
+    /// a handler inside Rock Preview would load into it.
+    /// </summary>
+    internal bool HandlerOutOfProcess { get; set; }
+
+    /// <summary>The file's contents are not on this PC, so it was not opened (<see cref="PreviewOptions.Download"/>).</summary>
+    internal bool OnlineOnly { get; set; }
+
+    /// <summary>
     /// The built-in text was shown instead of the file's own preview (a shell preview handler or a saved thumbnail) because
     /// <see cref="PreviewOptions.PreferBuiltInText"/> asked for text the matches can be highlighted in.
     /// </summary>
@@ -140,9 +149,12 @@ public sealed class PreviewResult : IDisposable
     /// <summary>Providers that were tried and failed before this one ("provider: message").</summary>
     public List<string> Diagnostics { get; } = new();
 
+    // Longest fact kept; many come from the file (a title, the names of its sheets).
+    private const int MaxMeta = 2000;
+
     public void AddMeta(string key, string? value)
     {
-        if (!string.IsNullOrWhiteSpace(value)) Metadata.Add(new(key, value));
+        if (!string.IsNullOrWhiteSpace(value)) Metadata.Add(new(key, Util.FileUtil.Shorten(value, MaxMeta)));
     }
 
     public string? GetMeta(string key)
@@ -202,4 +214,9 @@ public sealed class PreviewOptions
     public bool PreferBuiltInText { get; init; }
     /// <summary>The workbook sheet to show (xlsx, ods), matched by name; null or unknown = the first visible sheet.</summary>
     public string? Sheet { get; init; }
+    /// <summary>
+    /// Open a file that is online only (OneDrive's, for example) too, which downloads it. Otherwise it is shown without
+    /// being opened: Windows' own picture of it, or its icon and facts.
+    /// </summary>
+    public bool Download { get; init; }
 }

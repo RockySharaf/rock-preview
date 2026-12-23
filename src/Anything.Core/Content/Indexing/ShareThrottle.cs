@@ -1,3 +1,5 @@
+using Anything.Core.Content.Extract;
+
 namespace Anything.Core.Content.Indexing;
 
 /// <summary>
@@ -60,9 +62,9 @@ internal sealed class ShareThrottle(Func<long>? clockMs = null)
         if (bytes <= 0) return 0;
         long wait = Reserve(share, bytes, _clock());
         if (wait <= 0) return 0;
-        long started = Environment.TickCount64;
+        long started = ReaderNative.AwakeMs(); // the clock of the reader's time limit
         ct.WaitHandle.WaitOne((int)Math.Min(wait, MaxWaitMs));
         ct.ThrowIfCancellationRequested();
-        return Environment.TickCount64 - started;
+        return ReaderNative.AwakeMs() - started;
     }
 }

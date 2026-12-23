@@ -19,9 +19,10 @@ internal sealed class ContentScope
     readonly HashSet<ulong> _blocked = [];
     readonly ExclusionFilter? _nameRules;
     readonly ExclusionFilter? _pathRules;
+    readonly List<string> _paths = []; // the rules behind _pathRules
     readonly HashSet<string>? _extras;
 
-    ContentScope(ContentSettings settings, bool allRoots)
+    ContentScope(ContentSettings settings, bool allRoots, Func<string, IReadOnlyList<string>> namesOf)
     {
         Mode = settings.Mode;
         Kinds = settings.Kinds;
@@ -30,7 +31,6 @@ internal sealed class ContentScope
         var extras = ContentTypes.ExtraSet(settings.ExtraTextExtensions);
         _extras = extras.Count > 0 ? extras : null;
         var names = new List<string>();
-        var paths = new List<string>();
         foreach (var raw in settings.ExcludeFolders)
         {
             string f = raw?.Trim().Trim('"') ?? "";
@@ -38,10 +38,10 @@ internal sealed class ContentScope
             bool path = f.Contains('\\') || f.Contains('/');
             bool wild = f.IndexOfAny(['*', '?']) >= 0;
             if (!path) names.Add(f);
-            else if (wild) paths.Add(f);
+            else if (wild) _paths.AddRange(FolderNames.OfRule(f, namesOf));
         }
         if (names.Count > 0) _nameRules = new ExclusionFilter(new IndexSettings { ExcludeFolders = names });
-        if (paths.Count > 0) _pathRules = new ExclusionFilter(new IndexSettings { ExcludeFolders = paths });
+        if (_paths.Count > 0) _pathRules = new ExclusionFilter(new IndexSettings { ExcludeFolders = _paths });
     }
 
     /// <summary>The mode the scope was built for (pictures only in DocumentsAndPictures).</summary>
@@ -64,12 +64,14 @@ internal sealed class ContentScope
     /// <summary>
     /// The scope for these settings. <paramref name="resolve"/> turns a folder path into its volume key and the path below
     /// the volume (the follower resolves through its cached roots; tests pass their own). Include folders that can't be
-    /// resolved are left out; so are exclusions.
+    /// resolved are left out; so are exclusions. <paramref name="namesOf"/>: every name a folder goes by, its own first
+    /// (<see cref="FolderNames"/>); a folder is searched inside, or left out, under each. Null: only the one it is written with.
     /// </summary>
     public static ContentScope Build(ContentSettings settings, bool allRootsInScope, IEnumerable<string> extraDeniedPaths,
-        Func<string, (string Key, string Prefix)?> resolve)
+        Func<string, (string Key, string Prefix)?> resolve, Func<string, IReadOnlyList<string>>? namesOf = null)
     {
-        var scope = new ContentScope(settings, allRootsInScope);
+        namesOf ??= f => [f];
+        var scope = new ContentScope(settings, allRootsInScope, namesOf);
         ulong fp = 14695981039346656037UL;
         void Mix(ulong v) { fp = (fp ^ v) * 1099511628211UL; fp = (fp ^ (v >> 32)) * 1099511628211UL; }
         Mix((ulong)settings.Mode);
@@ -77,7 +79,7 @@ internal sealed class ContentScope
         Mix(allRootsInScope ? 1UL : 0UL);
         if (scope.NetworkDrives) Mix(0x4E4554UL); // only when on: a store's scope from before the switch existed stays the same
         if (!allRootsInScope)
-            foreach (var folder in settings.EffectiveFolders())
+            foreach (var folder in settings.EffectiveFolders().SelectMany(namesOf))
             {
                 if (resolve(folder) is not { } r) continue;
                 ulong state = ContentKeys.Start(r.Key);
@@ -93,8 +95,9 @@ internal sealed class ContentScope
         {
             string f = path?.Trim().Trim('"') ?? "";
             if (f.Length == 0 || f.IndexOfAny(['*', '?']) >= 0 || !(f.Contains('\\') || f.Contains('/'))) continue;
-            if (ContentSettings.Normalize(f) is not { } n || resolve(n) is not { } r) continue;
-            scope._blocked.Add(ContentKeys.Of(r.Key, r.Prefix));
+            if (ContentSettings.Normalize(f) is not { } n) continue;
+            foreach (var name in namesOf(n))
+                if (resolve(name) is { } r) scope._blocked.Add(ContentKeys.Of(r.Key, r.Prefix));
         }
         foreach (var s in scope._include.Order()) Mix(s);
         Mix(0xA5A5);
@@ -102,6 +105,7 @@ internal sealed class ContentScope
         foreach (var e in (scope._extras ?? []).Order(StringComparer.OrdinalIgnoreCase)) Mix(ContentKeys.NameHash(e));
         foreach (var e in settings.ExcludeFolders.Where(x => !string.IsNullOrWhiteSpace(x)).Order(StringComparer.OrdinalIgnoreCase))
             Mix(ContentKeys.NameHash(e.Trim()));
+        foreach (var rule in scope._paths) Mix(ContentKeys.NameHash(rule));
         scope.Fingerprint = fp;
         return scope;
     }
@@ -215,8 +219,8 @@ internal sealed class FolderWalker
     ContentScope _scope = null!;
     RootTable _roots = null!;
 
-    /// <summary>Root names met that the root table doesn't hold yet.</summary>
-    public HashSet<string> UnknownRoots { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Root entries met that the root table doesn't hold yet, with their names.</summary>
+    public Dictionary<int, string> UnknownRoots { get; } = [];
 
     /// <summary>Folders remembered as inside or above the scope (memory check).</summary>
     public int Remembered => _known.Count;
@@ -249,13 +253,13 @@ internal sealed class FolderWalker
             int parent = _index.Parent(cur);
             if (parent == FileIndex.NoParent)
             {
-                string name = _index.Name(cur);
-                int slot = _roots.SlotOf(name);
+                string rootName = _index.Name(cur);
+                int slot = _roots.SlotOf(cur, rootName);
                 if (slot < 0)
                 {
                     // Not resolved yet: remembered as out until the follower resolves it and resets the walker, so the
                     // rest of the pass doesn't walk up to it again for every file.
-                    if (name.Length > 0) UnknownRoots.Add(name);
+                    if (rootName.Length > 0) UnknownRoots[cur] = rootName;
                     SetOut(cur);
                     MarkOut();
                     return false;

@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Anything.Core;
+using Anything.Interop;
 
 namespace Anything;
 
@@ -9,93 +11,95 @@ internal enum ExportFormat { Efu = 0, Csv = 1, Txt = 2 }
 /// <summary>File > Export: Everything file lists (.efu), CSV of the visible columns, or plain text full paths.</summary>
 internal static class ResultExporter
 {
+    /// <summary>So many rows are read from the index, checked and written at a time.</summary>
+    const int Chunk = 1000;
+
     /// <summary>
-    /// <see cref="Export"/> with the Matching text column of a CSV: each file's line from the text index (for the query the
-    /// results came from) is looked up off the UI thread, a thousand rows at a time, so a long export doesn't freeze the
-    /// window. Everything read from the name index by id (names, paths, sizes, dates) is taken first, on the caller's
-    /// thread as before, and checked against <paramref name="generation"/> (the results' FileIndex.Generation): a Compact
-    /// renumbers ids, and later chunks would otherwise describe other files. After that only paths are used.
-    /// <paramref name="contentText"/> reads the index: it is only called off the UI thread. Null when the results didn't
-    /// look inside files. The CSV then holds document text.
+    /// Writes the results to <paramref name="path"/> on a thread of its own, a thousand rows at a time: there can be
+    /// millions. The file there is replaced once the new one is complete (<see cref="WholeFile"/>). Ids mean the same files
+    /// only while the index has the <paramref name="generation"/> the results came from (a Compact on another thread
+    /// renumbers them), so each thousand is checked before it is written. <paramref name="contentText"/> gives the Matching
+    /// text column of a CSV, each file's line from the text index; null when the results didn't look inside files. The CSV
+    /// then holds document text. <paramref name="progress"/> hears how many results are done, a few times a second. Exit
+    /// waits until it has ended (stopped then, it still tidies up after itself), automatic updates until it is done.
+    /// Returns how many rows were written.
     /// </summary>
-    public static async Task ExportAsync(string path, ExportFormat format, FileIndex index, int[] ids, IReadOnlyList<ColumnDef> columns,
-        Func<string, string>? contentText, long? generation = null)
+    public static Task<int> ExportAsync(string path, ExportFormat format, FileIndex index, int[] ids, IReadOnlyList<ColumnDef> columns,
+        Func<string, string>? contentText, long generation, IProgress<int>? progress, CancellationToken cancel)
     {
-        if (format != ExportFormat.Csv || contentText is null || !columns.Any(c => c.Key == "content"))
+        var hold = ShellProcessReference.Hold();
+        return Task.Factory.StartNew(() =>
         {
-            Export(path, format, index, ids, columns);
-            return;
+            using (hold)
+            {
+                int written = 0;
+                WholeFile.Write(path, file => written = Write(file, format, index, ids, columns, contentText, generation, progress, cancel), cancel);
+                return written;
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    static int Write(Stream file, ExportFormat format, FileIndex index, int[] ids, IReadOnlyList<ColumnDef> columns,
+        Func<string, string>? contentText, long generation, IProgress<int>? progress, CancellationToken cancel)
+    {
+        using var w = new StreamWriter(file, new UTF8Encoding(true));
+        // Same layout Everything writes: FILETIME integers for dates, decimal attribute flags.
+        if (format == ExportFormat.Efu) w.WriteLine("Filename,Size,Date Modified,Date Created,Attributes");
+        else if (format == ExportFormat.Csv) w.WriteLine(string.Join(',', columns.Select(c => Quote(c.Title))));
+        var disk = new DiskAccessDates();
+        var rows = new List<(string Path, string?[] Cells)>(Chunk);
+        int written = 0;
+        long told = Environment.TickCount64;
+        for (int at = 0; at < ids.Length; at += Chunk)
+        {
+            rows.Clear();
+            try
+            {
+                foreach (int id in ids.AsSpan(at, Math.Min(Chunk, ids.Length - at)))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (index.IsAlive(id)) rows.Add(Read(format, index, id, columns, disk));
+                }
+            }
+            catch (Exception e) when (e is IndexOutOfRangeException or NullReferenceException or ArgumentException && !index.StillAt(generation)) { }
+            // Checked after they were read: these may be other files by now.
+            if (!index.StillAt(generation)) throw new InvalidOperationException("The results changed while they were exported. Export them again.");
+            foreach (var (path, cells) in rows)
+            {
+                cancel.ThrowIfCancellationRequested();
+                for (int i = 0; i < cells.Length; i++)
+                {
+                    if (i > 0) w.Write(',');
+                    w.Write(cells[i] ?? Quote(contentText != null && path.Length > 0 ? contentText(path) : ""));
+                }
+                w.WriteLine();
+            }
+            written += rows.Count;
+            if (Environment.TickCount64 - told < 200) continue;
+            told = Environment.TickCount64;
+            progress?.Report(Math.Min(at + Chunk, ids.Length));
         }
-        long gen = generation ?? index.Generation;
-        var rows = new List<(string Path, string?[] Cells)>(ids.Length);
-        foreach (int id in ids)
+        return written;
+    }
+
+    /// <summary>One result as the cells of its line; a CSV's Matching text cell is null, looked up as the line is written.</summary>
+    static (string Path, string?[] Cells) Read(ExportFormat format, FileIndex index, int id, IReadOnlyList<ColumnDef> columns, DiskAccessDates disk)
+    {
+        if (format == ExportFormat.Csv)
         {
-            if (!index.IsAlive(id)) continue;
             var row = Row.Build(index, id);
-            rows.Add((row.FullPath, CsvCells(index, id, row, columns)));
+            return (row.FullPath, CsvCells(index, id, row, columns, disk));
         }
-        // Checked after the rows were read: a Compact may run on another thread at any time.
-        if (index.Generation != gen) throw new InvalidOperationException("The results changed while they were exported. Export them again.");
-        const int Chunk = 1000;
-        using var w = new StreamWriter(path, false, new UTF8Encoding(true));
-        w.WriteLine(string.Join(',', columns.Select(c => Quote(c.Title))));
-        for (int at = 0; at < rows.Count; at += Chunk)
-        {
-            var paths = rows.GetRange(at, Math.Min(Chunk, rows.Count - at)).Select(r => r.Path).ToArray();
-            var lines = await Task.Run(() => paths.Select(p => p.Length > 0 ? contentText(p) : "").ToArray());
-            for (int i = 0; i < lines.Length; i++) w.WriteLine(Join(rows[at + i].Cells, lines[i]));
-        }
+        string path = index.GetFullPath(id);
+        if (format != ExportFormat.Efu) return (path, [path]);
+        long size = index.IsDirectory(id) ? -1 : index.Size(id);
+        return (path, [Quote(path), Number(size, size >= 0), Number(index.Modified(id)), Number(index.Created(id)),
+            ((int)index.Attributes(id)).ToString(CultureInfo.InvariantCulture)]);
+
+        static string Number(long value, bool? known = null) => known ?? value > 0 ? value.ToString(CultureInfo.InvariantCulture) : "";
     }
 
-    /// <summary>Writes the export on the caller's thread; a Matching text column stays empty (<see cref="ExportAsync"/> fills it).</summary>
-    public static void Export(string path, ExportFormat format, FileIndex index, int[] ids, IReadOnlyList<ColumnDef> columns)
-    {
-        using var w = new StreamWriter(path, false, new UTF8Encoding(true));
-        switch (format)
-        {
-            case ExportFormat.Efu:
-                // Same layout Everything writes: FILETIME integers for dates, decimal attribute flags.
-                w.WriteLine("Filename,Size,Date Modified,Date Created,Attributes");
-                foreach (int id in ids)
-                {
-                    if (!index.IsAlive(id)) continue;
-                    bool dir = index.IsDirectory(id);
-                    long size = index.Size(id);
-                    long dm = index.Modified(id), dc = index.Created(id);
-                    w.Write(Quote(index.GetFullPath(id)));
-                    w.Write(',');
-                    if (!dir && size >= 0) w.Write(size.ToString(CultureInfo.InvariantCulture));
-                    w.Write(',');
-                    if (dm > 0) w.Write(dm.ToString(CultureInfo.InvariantCulture));
-                    w.Write(',');
-                    if (dc > 0) w.Write(dc.ToString(CultureInfo.InvariantCulture));
-                    w.Write(',');
-                    w.WriteLine(((int)index.Attributes(id)).ToString(CultureInfo.InvariantCulture));
-                }
-                break;
-
-            case ExportFormat.Csv:
-                w.WriteLine(string.Join(',', columns.Select(c => Quote(c.Title))));
-                foreach (int id in ids)
-                {
-                    if (!index.IsAlive(id)) continue;
-                    w.WriteLine(CsvLine(index, id, Row.Build(index, id), columns, ""));
-                }
-                break;
-
-            default:
-                foreach (int id in ids)
-                    if (index.IsAlive(id)) w.WriteLine(index.GetFullPath(id));
-                break;
-        }
-    }
-
-    /// <summary>One CSV row of the visible columns; <paramref name="content"/> is its Matching text.</summary>
-    static string CsvLine(FileIndex index, int id, Row row, IReadOnlyList<ColumnDef> columns, string content)
-        => Join(CsvCells(index, id, row, columns), content);
-
-    /// <summary>The CSV cells of a row, read from the index by id now; the Matching text cell is null (filled by <see cref="Join"/>).</summary>
-    static string?[] CsvCells(FileIndex index, int id, Row row, IReadOnlyList<ColumnDef> columns)
+    static string?[] CsvCells(FileIndex index, int id, Row row, IReadOnlyList<ColumnDef> columns, DiskAccessDates disk)
     {
         var cells = new string?[columns.Count];
         for (int i = 0; i < cells.Length; i++)
@@ -105,7 +109,7 @@ internal static class ResultExporter
                 "size" => row.Size < 0 ? "" : row.Size.ToString(CultureInfo.InvariantCulture),
                 "date_modified" => IsoDate(index.Modified(id)),
                 "date_created" => IsoDate(index.Created(id)),
-                "date_accessed" => IsoDate(AccessedOf(index, id, row)),
+                "date_accessed" => IsoDate(index.Accessed(id) is not 0 and var indexed ? indexed : disk.Read(row.FullPath)),
                 "date_recently_changed" => IsoDate(row.RecentChange),
                 "run_count" => row.RunCount > 0 ? row.RunCount.ToString(CultureInfo.InvariantCulture) : "",
                 "date_run" => IsoDate(row.LastRun),
@@ -115,15 +119,26 @@ internal static class ResultExporter
         return cells;
     }
 
-    /// <summary>A CSV line from its cells, with <paramref name="content"/> as the Matching text.</summary>
-    static string Join(string?[] cells, string content) => string.Join(',', cells.Select(c => c ?? Quote(content)));
-
-    /// <summary>Date accessed from the index, or read from the disk now when it isn't indexed (an export waits for it).</summary>
-    static long AccessedOf(FileIndex index, int id, Row row)
+    /// <summary>
+    /// Dates accessed that aren't indexed, read from the disk now (an export waits for them). A share that took seconds to
+    /// say nothing isn't asked again: its dates stay empty, rather than every file on it taking as long.
+    /// </summary>
+    sealed class DiskAccessDates
     {
-        if (index.Accessed(id) is not 0 and var indexed) return indexed;
-        try { return File.GetLastAccessTimeUtc(row.FullPath).ToFileTimeUtc(); } // 1601 (0) when it is gone
-        catch (Exception) { return 0; }
+        static readonly TimeSpan TooLong = TimeSpan.FromSeconds(5);
+        readonly HashSet<string> _silent = new(StringComparer.OrdinalIgnoreCase);
+
+        public long Read(string path)
+        {
+            string root = Path.GetPathRoot(path) ?? "";
+            if (_silent.Contains(root)) return 0;
+            var took = Stopwatch.StartNew();
+            long date = 0;
+            try { date = File.GetLastAccessTimeUtc(path).ToFileTimeUtc(); } // 1601 (0) when it is gone
+            catch (Exception) { }
+            if (date <= 0 && took.Elapsed >= TooLong) _silent.Add(root);
+            return date;
+        }
     }
 
     static string IsoDate(long ft)

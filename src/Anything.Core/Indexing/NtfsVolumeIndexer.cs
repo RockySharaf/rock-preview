@@ -11,7 +11,10 @@ namespace Anything.Core.Indexing;
 /// </summary>
 internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
 {
-    const int ErrorInvalidParameter = 87;
+    const int ErrorInvalidParameter = 87, ErrorBrokenPipe = 109;
+    /// <summary>Between two tries when the journal can't be read (settable for tests), and how many may fail in a row.</summary>
+    internal int ReadAgainMs = 5000;
+    const int MaxFailedReads = 4;
 
     IVolumeSource? _volume; // null once released or disposed; changed under _gate
     readonly bool _viaService;
@@ -20,7 +23,12 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
     long _nextUsn;
     bool _hasJournal;
     readonly StrongBox<long> _progress = new();
-    readonly HashSet<long> _dirty = [];
+    // Records whose size and dates are to be read again. One whose path wasn't there (a rename or move of it, or of a
+    // folder above it, that the journal still has to tell about) is tried again once the journal was read to its end
+    // since (_caughtUp differs from At), a few times.
+    readonly Dictionary<long, (int Tries, int At)> _dirty = [];
+    const int MaxDirtyTries = 3;
+    int _caughtUp;
     readonly Dictionary<long, (long Parent, string Name)> _pendingOld = [];
     readonly List<int> _ids = [];
     // Recent changes seen in one batch of journal records, recorded together (Date Recently Changed).
@@ -39,7 +47,9 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
     volatile uint _nativeThreadId;
     Timer? _flushTimer;
     int _flushing;
-    long _lastScanTicks;
+    long _lastScanTicks; // when the last scan ended, finished or failed
+    int _failedScans; // in a row
+    int _lostJournals; // scans in a row that no journal could be followed after
 
     public NtfsVolumeIndexer(IIndexerHost host, string drive, IVolumeSource source) : base(host, drive)
     {
@@ -130,6 +140,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                 if (old >= 0 && old != rootId) Index.Remove(old);
                 Interlocked.Exchange(ref _progress.Value, count);
                 _lastScanTicks = Environment.TickCount64;
+                _failedScans = 0;
                 LastScanUtc = DateTime.UtcNow.ToFileTimeUtc();
                 Status = RootStatus.Ready;
                 Detail = null;
@@ -140,7 +151,12 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         {
             // Back to what the index still holds (the previous scan, or nothing yet); the manager retries.
             Status = RootId >= 0 ? RootStatus.Ready : RootStatus.Waiting;
-            if (ex is not OperationCanceledException) Detail = ex.Message;
+            if (ex is not OperationCanceledException)
+            {
+                Detail = ex.Message;
+                _lastScanTicks = Environment.TickCount64;
+                _failedScans++;
+            }
             throw;
         }
     }
@@ -172,7 +188,11 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         lock (_gate)
         {
             // Released for an eject: a monitor now would reopen the drive (or use its closed handle).
-            if (Released || !_hasJournal || _volume == null || _thread != null || RootId < 0) return;
+            if (Released || _volume == null || _thread != null) return;
+            // The manager has just set when to try a failed scan again: one that fails every time gets later and later.
+            if (_failedScans > 0 && RetryAtTicks != 0) RetryAtTicks = Math.Max(RetryAtTicks, Environment.TickCount64 + RetryDelay(_failedScans));
+            if (RootId < 0) return;
+            if (!_hasJournal) { RescanLater(); return; }
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             _thread = new Thread(() => MonitorLoop(token)) { IsBackground = true, Name = "Rock Preview USN monitor " + RootName };
@@ -271,6 +291,29 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         volume?.Dispose();
     }
 
+    /// <summary>A minute, then twice as long each time, up to an hour.</summary>
+    static long RetryDelay(int times) => Math.Min(3_600_000, 60_000L << Math.Clamp(times - 1, 0, 6));
+
+    /// <summary>
+    /// The journal no longer has the records from where it was read, or the volume lost it: the drive has to be scanned
+    /// again. At once when it was followed for a minute or more; when that was right after a scan, only later: a drive
+    /// that changes faster than its journal holds would be scanned without end.
+    /// </summary>
+    void JournalLost()
+    {
+        _hasJournal = false;
+        if (_lastScanTicks != 0 && Environment.TickCount64 - _lastScanTicks < 60_000) { RescanLater(); return; }
+        _lostJournals = 0;
+        Host.RequestRescan(this, "USN journal out of date");
+    }
+
+    /// <summary>No journal to follow: says so, and has the manager scan the drive again in a while.</summary>
+    void RescanLater()
+    {
+        if (RetryAtTicks == 0) RetryAtTicks = Environment.TickCount64 + RetryDelay(++_lostJournals);
+        Detail ??= "New changes don't show: Windows' list of changes on this drive can't be read. The drive is read again in a while.";
+    }
+
     void MonitorLoop(CancellationToken ct)
     {
         _nativeThreadId = Native.GetCurrentThreadId();
@@ -283,6 +326,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                 _recentLoaded = true;
                 LoadRecentChanges(buf, Size, ct);
             }
+            int failed = 0;
             while (!ct.IsCancellationRequested)
             {
                 long start; ulong jid;
@@ -297,19 +341,25 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                     if (err is Native.ERROR_JOURNAL_ENTRY_DELETED or Native.ERROR_JOURNAL_NOT_ACTIVE
                         or Native.ERROR_JOURNAL_DELETE_IN_PROGRESS or ErrorInvalidParameter)
                     {
-                        _hasJournal = false;
-                        // A journal that fails right after a fresh scan would loop rescans forever: stop monitoring instead.
-                        if (_lastScanTicks != 0 && Environment.TickCount64 - _lastScanTicks < 60_000) return;
-                        Host.RequestRescan(this, "USN journal out of date");
+                        JournalLost();
                         return;
                     }
                     if (err == Native.ERROR_OPERATION_ABORTED) continue;
-                    ct.WaitHandle.WaitOne(5000); // volume temporarily unavailable: retry
+                    // Not to be had for a moment. Or for good: a disk that was unplugged and is back (or reset itself as the
+                    // PC woke up) answers only when it is opened anew, and Windows doesn't always tell of it. (A service that
+                    // stopped is asked for again at each read.)
+                    if (++failed >= MaxFailedReads && err != ErrorBrokenPipe)
+                    {
+                        Host.DriveLost(this);
+                        return;
+                    }
+                    ct.WaitHandle.WaitOne(ReadAgainMs);
                     continue;
                 }
+                failed = 0;
                 if (ret < 8) { ct.WaitHandle.WaitOne(250); continue; }
                 long next = *(long*)buf;
-                bool changed = false;
+                bool changed = false, end = ret == 8 || next == start;
                 lock (Sync)
                 {
                     var span = new ReadOnlySpan<byte>(buf + 8, ret - 8);
@@ -318,12 +368,15 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                         if (!UsnRecordParser.TryParse(span, out var r, out int len) || len <= 0) break;
                         if (r.Name != null)
                         {
-                            try { changed |= Apply(r); }
+                            try { changed |= Apply(r, ct); }
                             catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                            // Told to stop: a folder it was adding is out again (TryAdd), so the journal is read from here next time.
+                            if (ct.IsCancellationRequested) { next = r.Usn; break; }
                         }
                         span = span[len..];
                     }
                     _nextUsn = next;
+                    if (end) _caughtUp++;
                     if (_recent.Count > 0)
                     {
                         Index.SetRecentChanges(_recent);
@@ -332,7 +385,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                     }
                 }
                 if (changed) Host.MarkChanged();
-                if (ret == 8 || next == start) ct.WaitHandle.WaitOne(250);
+                if (end) ct.WaitHandle.WaitOne(250);
             }
         }
         // The volume was closed for an eject (or the token disposed) while a read was under way: nothing left to watch.
@@ -395,9 +448,9 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
     }
 
     /// <summary>Applies one journal record (called with <see cref="RootIndexer.Sync"/> held). Returns true if the index changed.</summary>
-    bool Apply(in UsnRecord r)
+    bool Apply(in UsnRecord r, CancellationToken ct)
     {
-        bool changed = ApplyChange(r);
+        bool changed = ApplyChange(r, ct);
         // Date Recently Changed: whatever the journal says changed, at the journal's time (catching up at startup too).
         // Only the link the record names: another hard link of the file isn't listed as changed (as in Everything).
         if (Index.RecordsRecentChanges && (r.Reason & RecentReasons) != 0 && (r.Reason & UsnReason.FileDelete) == 0)
@@ -408,7 +461,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         return changed;
     }
 
-    bool ApplyChange(in UsnRecord r)
+    bool ApplyChange(in UsnRecord r, CancellationToken ct)
     {
         long rec = r.Record;
         if (rec < VolumeRecords.FirstUserRecord) return false; // metafiles and the root itself
@@ -424,7 +477,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
             _map.RemoveAll(rec);
             return true;
         }
-        if ((reason & UsnReason.RenameNewName) != 0) return ApplyRename(r);
+        if ((reason & UsnReason.RenameNewName) != 0) return ApplyRename(r, ct);
         if ((reason & UsnReason.RenameOldName) != 0)
         {
             _pendingOld[rec] = (r.ParentRecord, r.Name);
@@ -433,8 +486,8 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         if ((reason & UsnReason.HardLinkChange) != 0) return ApplyHardLink(r);
 
         int existing = FindLink(rec, r.ParentRecord, r.Name);
-        if (existing < 0) return TryAdd(r, enumerateChildren: (reason & UsnReason.FileCreate) == 0);
-        if ((reason & UsnReason.MetadataChanged) != 0) _dirty.Add(rec);
+        if (existing < 0) return TryAdd(r, enumerateChildren: (reason & UsnReason.FileCreate) == 0, ct);
+        if ((reason & UsnReason.MetadataChanged) != 0) _dirty[rec] = default;
         return false;
     }
 
@@ -459,7 +512,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         return parentId >= 0 && Index.IsAlive(parentId) && Index.IsDirectory(parentId) ? parentId : -1;
     }
 
-    bool TryAdd(in UsnRecord r, bool enumerateChildren)
+    bool TryAdd(in UsnRecord r, bool enumerateChildren, CancellationToken ct)
     {
         int parentId = LiveParent(r.ParentRecord);
         if (parentId < 0) return false; // parent unknown or excluded
@@ -469,17 +522,26 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         if (Filter.Excludes(r.Name, attrs, isDir ? path : null)) return false;
         bool created = (r.Reason & UsnReason.FileCreate) != 0;
         int id = Index.Add(r.Name, parentId, attrs, isDir ? -1 : 0, r.TimeStamp, created ? r.TimeStamp : 0, r.TimeStamp);
-        _map.Add(r.Record, id);
-        _dirty.Add(r.Record); // fetch real size/dates on the next flush
-        if (isDir && enumerateChildren && (attrs & FileAttributes.ReparsePoint) == 0) AddChildren(path, id);
+        _map.Add(r.Record, id, Index);
+        _dirty[r.Record] = default; // fetch real size/dates on the next flush
+        if (!isDir || !enumerateChildren) return true;
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        {
+            if (!FolderScanner.IsLinkAt(path, attrs)) CloudFolderMovedIn();
+        }
+        else if (!AddChildren(path, id, ct))
+        {
+            Index.Remove(id); // half of it would stay half
+            _map.RemoveId(r.Record, id);
+        }
         return true;
     }
 
-    bool ApplyRename(in UsnRecord r)
+    bool ApplyRename(in UsnRecord r, CancellationToken ct)
     {
         long rec = r.Record;
         int id = _pendingOld.Remove(rec, out var old) ? FindLink(rec, old.Parent, old.Name) : FindLink(rec, r.ParentRecord, r.Name);
-        if (id < 0 || id == RootId) return TryAdd(r, enumerateChildren: true); // moved in from an unindexed/excluded place
+        if (id < 0 || id == RootId) return TryAdd(r, enumerateChildren: true, ct); // moved in from an unindexed/excluded place
         int newParent = LiveParent(r.ParentRecord);
         bool isDir = Index.IsDirectory(id);
         if (newParent < 0 || (isDir && IsSelfOrAncestor(id, newParent))
@@ -490,6 +552,8 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
             return true;
         }
         Index.Rename(id, r.Name, newParent);
+        // Written just before (saved under a temporary name, a download done), its size may still be to read, from here now.
+        _dirty[rec] = default;
         return true;
     }
 
@@ -511,7 +575,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         {
             if (Filter.Excludes(r.Name, attrs, null)) return false;
             int id = Index.Add(r.Name, parentId, attrs, size, mod, created, accessed);
-            _map.Add(r.Record, id);
+            _map.Add(r.Record, id, Index);
             return true;
         }
         if (!onDisk && existing >= 0)
@@ -523,8 +587,17 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         return false;
     }
 
-    /// <summary>Adds the contents of a folder that moved into the indexed area, with file ids for future journal records.</summary>
-    void AddChildren(string dirPath, int dirId)
+    /// <summary>
+    /// A folder a cloud service syncs (OneDrive) came from a place that isn't indexed. Opening it can make the service fetch
+    /// the list of what is in it, or hang when it isn't running; the drive's file table has it all without asking anyone.
+    /// </summary>
+    void CloudFolderMovedIn() => Host.RequestRescan(this, "a cloud folder was moved here");
+
+    /// <summary>
+    /// Adds the contents of a folder that moved into the indexed area, with file ids for future journal records. False when
+    /// it was told to stop before the end: a big folder takes a while, and an eject or the end of the app doesn't wait.
+    /// </summary>
+    bool AddChildren(string dirPath, int dirId, CancellationToken ct)
     {
         const int Size = 64 * 1024;
         byte* buf = (byte*)NativeMemory.AlignedAlloc(Size, 8);
@@ -532,6 +605,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
         {
             var stack = new Stack<(string Path, int Id)>();
             stack.Push((dirPath, dirId));
+            bool inCloud = false;
             while (stack.Count > 0)
             {
                 var (path, id) = stack.Pop();
@@ -543,6 +617,7 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                     int off = 0;
                     while (true)
                     {
+                        if (ct.IsCancellationRequested) return false;
                         byte* e = buf + off;
                         int nextOfs = *(int*)e;
                         var attrs = (FileAttributes)(*(uint*)(e + 56));
@@ -557,8 +632,10 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                             {
                                 // FILE_ID_BOTH_DIR_INFO: created at 8, accessed at 16, written at 24, size at 40.
                                 int cid = Index.Add(name, id, attrs, isDir ? -1 : *(long*)(e + 40), *(long*)(e + 24), *(long*)(e + 8), *(long*)(e + 16));
-                                _map.Add(frn, cid);
+                                _map.Add(frn, cid, Index);
                                 if (isDir && (attrs & FileAttributes.ReparsePoint) == 0) stack.Push((childPath, cid));
+                                // The tag is where other entries have the size of their extended attributes.
+                                else if (isDir && !FolderScanner.IsLink(attrs, *(uint*)(e + 64))) inCloud = true;
                             }
                         }
                         if (nextOfs == 0) break;
@@ -566,6 +643,9 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                     }
                 }
             }
+            if (ct.IsCancellationRequested) return false; // stopping also breaks off a listing that hangs
+            if (inCloud) CloudFolderMovedIn();
+            return true;
         }
         finally { NativeMemory.AlignedFree(buf); }
     }
@@ -584,15 +664,21 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                 if (_dirty.Count == 0) return;
                 int budget = 20000;
                 var done = new List<long>();
-                foreach (long rec in _dirty)
+                var missing = new List<(long Rec, int Tries)>();
+                foreach (var (rec, tried) in _dirty)
                 {
+                    if (tried.Tries > 0 && tried.At == _caughtUp) continue;
                     if (--budget < 0) break;
-                    done.Add(rec);
+                    bool gone = false;
                     _map.GetAll(rec, _ids);
                     foreach (int id in _ids)
                     {
                         if (id == RootId || !Index.IsAlive(id)) continue;
-                        if (!Native.TryGetMetadata(Index.GetFullPath(id), out var attrs, out long size, out long mod, out long created, out long accessed)) continue;
+                        if (!Native.TryGetMetadata(Index.GetFullPath(id), out var attrs, out long size, out long mod, out long created, out long accessed, out int error))
+                        {
+                            gone |= error is Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND;
+                            continue;
+                        }
                         if (Filter.ExcludesAttributes(attrs))
                         {
                             Index.Remove(id);
@@ -601,8 +687,11 @@ internal sealed unsafe class NtfsVolumeIndexer : RootIndexer
                         else Index.Update(id, attrs, size, mod, created, accessed);
                         changed = true;
                     }
+                    if (gone && tried.Tries + 1 < MaxDirtyTries) missing.Add((rec, tried.Tries + 1));
+                    else done.Add(rec);
                 }
                 foreach (long rec in done) _dirty.Remove(rec);
+                foreach (var (rec, tries) in missing) _dirty[rec] = (tries, _caughtUp);
             }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { }

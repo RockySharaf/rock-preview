@@ -54,11 +54,12 @@ internal sealed unsafe class DeviceWatcher : IDisposable
     internal nint Window => _hwnd;
 
     /// <summary>A registration for one drive: closes its own handle when the drive is ejected.</summary>
-    internal sealed class Watch(DeviceWatcher owner, string root, Action release, Action ejectFailed) : IDisposable
+    internal sealed class Watch(DeviceWatcher owner, string root, Action release, Action ejectFailed, Action? gone) : IDisposable
     {
         public readonly string Root = root;
         public readonly Action Release = release;
         public readonly Action EjectFailed = ejectFailed;
+        public readonly Action? Gone = gone;
         public SafeFileHandle? Handle;
         public nint Notify;
         /// <summary>Set once Release has run (on the watcher's thread only), so a lock followed by an eject releases once.</summary>
@@ -76,14 +77,16 @@ internal sealed unsafe class DeviceWatcher : IDisposable
     /// <summary>
     /// Calls <paramref name="release"/> (on the watcher's thread, before Windows checks for open handles) when the drive
     /// of <paramref name="root"/> is about to be ejected, or its volume locked or dismounted, and
-    /// <paramref name="ejectFailed"/> if that is then cancelled (or, for a lock, over). Null when the drive can't be watched.
+    /// <paramref name="ejectFailed"/> if that is then cancelled (or, for a lock, over). <paramref name="gone"/> once it has
+    /// been taken out, ejected first or not: every handle on it is dead, and so is this watch, even if the drive is back at
+    /// once. Null when the drive can't be watched.
     /// </summary>
-    public IDisposable? WatchRemoval(string root, Action release, Action ejectFailed)
+    public IDisposable? WatchRemoval(string root, Action release, Action ejectFailed, Action? gone = null)
     {
         if (_hwnd == 0) return null;
         var h = Native.CreateFile(Native.LongPath(root), 0, Native.FILE_SHARE_ALL, 0, Native.OPEN_EXISTING, Native.FILE_FLAG_BACKUP_SEMANTICS, 0);
         if (h.IsInvalid) { h.Dispose(); return null; }
-        var watch = new Watch(this, root, release, ejectFailed) { Handle = h };
+        var watch = new Watch(this, root, release, ejectFailed, gone) { Handle = h };
         var gc = GCHandle.Alloc(watch);
         try
         {
@@ -193,6 +196,7 @@ internal sealed unsafe class DeviceWatcher : IDisposable
                 break;
             case DBT_DEVICEREMOVEPENDING or DBT_DEVICEREMOVECOMPLETE:
                 Unwatch(watch);
+                try { watch.Gone?.Invoke(); } catch (Exception) { }
                 VolumesChanged?.Invoke();
                 break;
             case DBT_CUSTOMEVENT when hdr->dbch_size >= EventGuidEnd:

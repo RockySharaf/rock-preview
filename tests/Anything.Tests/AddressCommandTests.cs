@@ -23,6 +23,20 @@ public sealed class AddressCommandTests
         Assert.Equal(Folder, run.Value.WorkingFolder);
     }
 
+    [Theory]
+    [InlineData("C:/Windows/Web", @"C:\Windows\Web")]
+    [InlineData("  \"d:/My files/2026\"", "  \"d:\\My files\\2026\"")]
+    [InlineData("//server/share/x", @"\\server\share\x")]
+    [InlineData(@"C:\Windows", @"C:\Windows")]
+    [InlineData("https://example.com/a/b", "https://example.com/a/b")]
+    [InlineData("C:/Tools/x.exe /all", "C:/Tools/x.exe /all")]
+    [InlineData("notepad docs/a.txt", "notepad docs/a.txt")]
+    [InlineData("shell:Downloads", "shell:Downloads")]
+    [InlineData("C:", "C:")]
+    [InlineData("", "")]
+    public void A_path_with_forward_slashes_is_a_path_all_the_same(string typed, string path)
+        => Assert.Equal(path, AddressCommand.Backslashes(typed));
+
     [Fact]
     public void Nothing_typed_is_nothing_to_run()
     {

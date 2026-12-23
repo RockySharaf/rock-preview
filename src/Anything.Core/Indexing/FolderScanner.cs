@@ -11,6 +11,8 @@ public sealed class ScannedDirectory(string fullPath)
     public List<ScannedEntry> Entries { get; } = [];
     /// <summary>Index id of this folder when scanning progressively (set before the folder is scanned).</summary>
     public int IndexId { get; set; } = -1;
+    /// <summary>In a cloud service's folder (OneDrive, say): listed without having the service fetch what isn't on this PC.</summary>
+    internal bool InCloud { get; init; }
 }
 
 public struct ScannedEntry
@@ -21,7 +23,7 @@ public struct ScannedEntry
     public long Modified;
     public long Created;
     public long Accessed;
-    /// <summary>Non-null for folders that were recursed into (reparse points are listed but not followed).</summary>
+    /// <summary>Non-null for folders that were recursed into (links are listed but not followed).</summary>
     public ScannedDirectory? Directory;
 }
 
@@ -49,7 +51,8 @@ public sealed class RootUnavailableException : IOException
 
 /// <summary>
 /// Recursive directory scanner built on FindFirstFileExW (FindExInfoBasic + large fetch), parallelized across
-/// subfolders with a bounded number of worker threads. Does not follow reparse points; ignores inaccessible folders.
+/// subfolders with a bounded number of worker threads. Does not follow links (<see cref="IsLink"/>); ignores inaccessible
+/// folders.
 /// </summary>
 public static unsafe class FolderScanner
 {
@@ -82,6 +85,47 @@ public static unsafe class FolderScanner
     }
 
     /// <summary>
+    /// Whether a folder that couldn't be listed may well be readable a moment later: another program has it to itself, say, or
+    /// memory was short. Not when it isn't there, isn't a folder any more or may not be read by this account.
+    /// </summary>
+    internal static bool IsPassing(int error) =>
+        error is not (0 or Native.ERROR_FILE_NOT_FOUND or Native.ERROR_PATH_NOT_FOUND or Native.ERROR_ACCESS_DENIED or Native.ERROR_DIRECTORY);
+
+    /// <summary>What a cloud service's files and folders carry: offline, fetched when opened, fetched when read.</summary>
+    const FileAttributes CloudBits = (FileAttributes)(0x1000 | 0x40000 | 0x400000);
+
+    /// <summary>
+    /// Whether a folder in a listing is a link to another place (a junction, a symbolic link, a mounted volume), which is
+    /// listed but not followed. OneDrive and other cloud services mark the folders they sync as reparse points too, but
+    /// those are the folders themselves: taken for links, everything in them was missing.
+    /// </summary>
+    internal static bool IsLink(FileAttributes attributes, uint tag) => (attributes & FileAttributes.ReparsePoint) != 0 && !IsCloudTag(tag);
+
+    /// <summary>IO_REPARSE_TAG_CLOUD to _CLOUD_F (Windows' cloud files), and IO_REPARSE_TAG_ONEDRIVE (OneDrive before them).</summary>
+    static bool IsCloudTag(uint tag) => (tag & 0xFFFF0FFF) == 0x9000001A || tag == 0x80000021;
+
+    /// <summary><see cref="IsLink"/> for one folder whose attributes were read by its path, which doesn't tell the tag.</summary>
+    internal static bool IsLinkAt(string path, FileAttributes attributes)
+    {
+        if ((attributes & FileAttributes.ReparsePoint) == 0) return false;
+        Win32FindData data;
+        nint h = Native.FindFirstFileEx(Native.LongPath(path), Native.FindExInfoBasic, &data, 0, 0, 0);
+        if (h == Native.InvalidHandle) return true;
+        Native.FindClose(h);
+        return IsLink((FileAttributes)data.FileAttributes, data.Reserved0);
+    }
+
+    /// <summary>The name a file or folder has in its folder: a change can be told under its short name (PROGRA~1). Null when it isn't there.</summary>
+    internal static string? NameOnDisk(string path)
+    {
+        Win32FindData data;
+        nint h = Native.FindFirstFileEx(Native.LongPath(path), Native.FindExInfoBasic, &data, 0, 0, 0);
+        if (h == Native.InvalidHandle) return null;
+        Native.FindClose(h);
+        return new string(data.FileName);
+    }
+
+    /// <summary>
     /// Waits for <see cref="ProbeRoot"/> on another thread, so a cancelled caller returns at once instead of waiting out
     /// a network timeout (half a minute on an unreachable server); the probe itself finishes in the background.
     /// </summary>
@@ -107,17 +151,19 @@ public static unsafe class FolderScanner
     sealed class RootCheck(string root)
     {
         readonly object _gate = new();
-        long _checkedAt = long.MinValue;
+        bool _checked;
+        long _checkedAt;
         int _error;
 
         public int Error()
         {
             lock (_gate)
             {
-                if (Environment.TickCount64 - _checkedAt > 5000)
+                if (!_checked || Environment.TickCount64 - _checkedAt > 5000)
                 {
                     _error = ProbeRoot(root);
                     _checkedAt = Environment.TickCount64;
+                    _checked = true;
                 }
                 return _error;
             }
@@ -133,10 +179,11 @@ public static unsafe class FolderScanner
     /// <remarks>
     /// Throws <see cref="RootUnavailableException"/> when the root itself can't be listed, and, with
     /// <paramref name="failOnBrokenConnection"/>, when the drive or network goes away partway (a half-read share must
-    /// not replace the full copy in the index). Unreadable subfolders are otherwise skipped.
+    /// not replace the full copy in the index). Unreadable subfolders are otherwise skipped; <paramref name="unread"/> gets
+    /// those that may well be readable a moment later (<see cref="IsPassing"/>).
     /// </remarks>
     public static ScannedDirectory Scan(string rootPath, ExclusionFilter filter, CancellationToken ct, StrongBox<long>? counter = null,
-        Action<ScannedDirectory>? onScanned = null, int rootIndexId = -1, bool failOnBrokenConnection = false)
+        Action<ScannedDirectory>? onScanned = null, int rootIndexId = -1, bool failOnBrokenConnection = false, ConcurrentQueue<string>? unread = null)
     {
         var root = new ScannedDirectory(rootPath.Length == 2 && rootPath[1] == ':' ? rootPath : rootPath.TrimEnd('\\')) { IndexId = rootIndexId };
         // Before any worker starts: a root that can't be listed must not look like an empty folder.
@@ -144,16 +191,52 @@ public static unsafe class FolderScanner
         using (Drives.QuietErrors()) rootError = ProbeRoot(root.FullPath, ct);
         ct.ThrowIfCancellationRequested();
         if (rootError != 0) throw new RootUnavailableException(root.FullPath, rootError);
-        var check = failOnBrokenConnection ? new RootCheck(root.FullPath) : null;
-        var queue = new ConcurrentQueue<ScannedDirectory>();
+        ReadOn([root], filter, ct, counter, onScanned, failOnBrokenConnection ? new RootCheck(root.FullPath) : null, unread);
+        return root;
+    }
+
+    /// <summary>
+    /// Reads a folder that has just appeared (made, unpacked, moved in) with everything in it. A small one, as nearly all
+    /// are, on this thread: starting eight threads for each of the thousands of folders a package install makes took far
+    /// longer than reading them. Not for a share, whose answers can take long: <see cref="Scan"/> can be stopped meanwhile.
+    /// One that can't be listed is empty (<paramref name="unread"/>: as for <see cref="Scan"/>).
+    /// </summary>
+    internal static ScannedDirectory ScanNew(string path, bool inCloud, ExclusionFilter filter, CancellationToken ct, ConcurrentQueue<string>? unread = null)
+    {
+        const int Few = 32;
+        var root = new ScannedDirectory(path.TrimEnd('\\')) { InCloud = inCloud };
+        var left = new Queue<ScannedDirectory>();
+        left.Enqueue(root);
+        using (Drives.QuietErrors())
+        {
+            for (int read = 0; read < Few && left.TryDequeue(out var dir); read++)
+            {
+                ct.ThrowIfCancellationRequested();
+                ScanOne(dir, filter, ct, null, left.Enqueue, null, null, unread);
+            }
+        }
+        if (left.Count > 0) ReadOn(left, filter, ct, null, null, null, unread);
+        return root;
+    }
+
+    /// <summary>What is directly in one folder, by the scan's rules. 0 when the listing was complete, else the Win32 error.</summary>
+    internal static int ListFolder(string path, bool inCloud, ExclusionFilter filter, CancellationToken ct, List<ScannedEntry> into) =>
+        List(new ScannedDirectory(path) { InCloud = inCloud }, filter, ct, null, into);
+
+    /// <summary>Whether a folder with these attributes is a cloud service's (or its entries may be fetched when it is listed).</summary>
+    internal static bool IsInCloud(FileAttributes attributes) => (attributes & CloudBits) != 0;
+
+    /// <summary>Reads the folders in <paramref name="start"/> and everything below them, on several threads.</summary>
+    static void ReadOn(IReadOnlyCollection<ScannedDirectory> start, ExclusionFilter filter, CancellationToken ct, StrongBox<long>? counter,
+        Action<ScannedDirectory>? onScanned, RootCheck? check, ConcurrentQueue<string>? unread)
+    {
+        var queue = new ConcurrentQueue<ScannedDirectory>(start);
         // Not disposed: after a cancel, workers still blocked in a slow network call may touch it when they wake up.
-        var available = new SemaphoreSlim(0);
-        int pending = 1;
+        var available = new SemaphoreSlim(start.Count);
+        int pending = start.Count;
         int finished = 0;
         int workers = MaxParallelism;
         var done = new CountdownEvent(workers);
-        queue.Enqueue(root);
-        available.Release();
         Exception? failure = null;
 
         void Worker()
@@ -173,7 +256,7 @@ public static unsafe class FolderScanner
                             Interlocked.Increment(ref pending);
                             queue.Enqueue(sub);
                             available.Release();
-                        }, onScanned, check);
+                        }, onScanned, check, unread);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (RootUnavailableException) { throw; }
@@ -205,7 +288,6 @@ public static unsafe class FolderScanner
         }
         ct.ThrowIfCancellationRequested();
         if (failure != null) throw failure;
-        return root;
     }
 
     /// <summary>0 when <paramref name="path"/> can be listed (an empty drive counts), else the Win32 error.</summary>
@@ -225,7 +307,7 @@ public static unsafe class FolderScanner
     /// incomplete), else just this folder is skipped as unreadable (a broken DFS link, one folder timing out).
     /// </summary>
     static void ScanOne(ScannedDirectory dir, ExclusionFilter filter, CancellationToken ct, StrongBox<long>? counter,
-        Action<ScannedDirectory> enqueue, Action<ScannedDirectory>? onScanned, RootCheck? check)
+        Action<ScannedDirectory> enqueue, Action<ScannedDirectory>? onScanned, RootCheck? check, ConcurrentQueue<string>? unread)
     {
         var entries = new List<ScannedEntry>();
         int error = List(dir, filter, ct, counter, entries);
@@ -241,6 +323,7 @@ public static unsafe class FolderScanner
                 if (rootError != 0 && IsOfflineError(rootError)) throw new RootUnavailableException(dir.FullPath, rootError, offline: true);
             }
         }
+        if (IsPassing(error)) unread?.Enqueue(dir.FullPath);
         if (error != 0 && entries.Count == 0) return;
         // Progressive scans queue subfolders only after onScanned has given them index ids.
         dir.Entries.AddRange(entries);
@@ -254,12 +337,8 @@ public static unsafe class FolderScanner
     static int List(ScannedDirectory dir, ExclusionFilter filter, CancellationToken ct, StrongBox<long>? counter, List<ScannedEntry> into)
     {
         Win32FindData data;
-        nint h = Native.FindFirstFileEx(Native.LongPath(dir.FullPath + "\\*"), Native.FindExInfoBasic, &data, 0, 0, Native.FIND_FIRST_EX_LARGE_FETCH);
-        if (h == Native.InvalidHandle)
-        {
-            int error = Marshal.GetLastPInvokeError();
-            return error == Native.ERROR_FILE_NOT_FOUND ? 0 : error; // FILE_NOT_FOUND: an empty folder (or drive root)
-        }
+        nint h = OpenListing(dir.FullPath, dir.InCloud, &data, out int error);
+        if (h == Native.InvalidHandle) return error == Native.ERROR_FILE_NOT_FOUND ? 0 : error; // FILE_NOT_FOUND: an empty folder (or drive root)
         int found = 0;
         try
         {
@@ -272,6 +351,10 @@ public static unsafe class FolderScanner
                 bool isDir = (attrs & FileAttributes.Directory) != 0;
                 string? fullPath = isDir ? dir.FullPath + "\\" + name : null;
                 if (!filter.IsEmpty && filter.Excludes(name, attrs, fullPath)) continue;
+                bool follow = isDir && !IsLink(attrs, data.Reserved0);
+                // A cloud service's folder: without the mark, as Windows shows it to programs that open it. In the index a
+                // folder that is a reparse point is a link, with nothing below it.
+                if (follow) attrs &= ~FileAttributes.ReparsePoint;
                 var entry = new ScannedEntry
                 {
                     Name = name,
@@ -281,7 +364,7 @@ public static unsafe class FolderScanner
                     Created = data.CreationTime,
                     Accessed = data.LastAccessTime,
                 };
-                if (isDir && (attrs & FileAttributes.ReparsePoint) == 0) entry.Directory = new ScannedDirectory(fullPath!);
+                if (follow) entry.Directory = new ScannedDirectory(fullPath!) { InCloud = dir.InCloud || IsInCloud(attrs) || IsCloudTag(data.Reserved0) };
                 into.Add(entry);
                 if ((++found & 1023) == 0) ct.ThrowIfCancellationRequested();
             }
@@ -294,6 +377,29 @@ public static unsafe class FolderScanner
             Native.FindClose(h);
             if (counter != null) Interlocked.Add(ref counter.Value, found);
         }
+    }
+
+    /// <summary>
+    /// Starts listing a folder (<see cref="Native.InvalidHandle"/> with the error when it can't be). One in a cloud
+    /// service's folder is listed as it is on this PC: fetching what isn't would download it.
+    /// </summary>
+    internal static nint OpenListing(string folder, bool inCloud, Win32FindData* data, out int error)
+    {
+        string pattern = Native.LongPath(folder + "\\*");
+        nint h = Native.InvalidHandle;
+        error = Native.ERROR_INVALID_PARAMETER;
+        if (inCloud)
+        {
+            h = Native.FindFirstFileEx(pattern, Native.FindExInfoBasic, data, 0, 0, Native.FIND_FIRST_EX_LARGE_FETCH | Native.FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY);
+            error = h == Native.InvalidHandle ? Marshal.GetLastPInvokeError() : 0;
+        }
+        // Everywhere else, and where a file system doesn't know that flag.
+        if (h == Native.InvalidHandle && error == Native.ERROR_INVALID_PARAMETER)
+        {
+            h = Native.FindFirstFileEx(pattern, Native.FindExInfoBasic, data, 0, 0, Native.FIND_FIRST_EX_LARGE_FETCH);
+            error = h == Native.InvalidHandle ? Marshal.GetLastPInvokeError() : 0;
+        }
+        return h;
     }
 
     /// <summary>

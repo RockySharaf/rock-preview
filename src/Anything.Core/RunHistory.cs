@@ -133,14 +133,26 @@ public sealed class RunHistory
 
     // ---- Run History.csv --------------------------------------------------------------------------
 
-    /// <summary>Replaces the history with the file's (missing or unreadable: empty). Everything's file reads too.</summary>
+    // The file whose history couldn't be read, and why: nothing is saved over it.
+    string? _unread;
+
+    /// <summary>Why the file last loaded couldn't be read, else null: <see cref="Save"/> then leaves that file as it is.</summary>
+    public string? LoadProblem { get; private set; }
+
+    /// <summary>
+    /// Replaces the history with the file's (missing: empty). Everything's file reads too. One that is there but can't be
+    /// read gives what its copy holds, and is never saved over (<see cref="LoadProblem"/>).
+    /// </summary>
     public void Load(string file)
     {
-        var read = Read(file);
+        var read = SafeTextFile.Read(file);
+        var entries = Parse(read.Text.Split('\n'));
         lock (_gate)
         {
+            LoadProblem = read.Problem;
+            _unread = read.State == TextFileState.Unreadable ? Path.GetFullPath(file) : null;
             _byPath.Clear();
-            foreach (var (path, e) in read) _byPath[path] = e;
+            foreach (var (path, e) in entries) _byPath[path] = e;
             _changes++;
             _savedChanges = _changes;
             _resolveAll = true;
@@ -171,13 +183,14 @@ public sealed class RunHistory
         return changed;
     }
 
-    /// <summary>Writes the history (to a temporary file moved into place).</summary>
+    /// <summary>Writes the history (<see cref="SafeTextFile.Write"/>), unless <paramref name="file"/> is one that couldn't be read.</summary>
     public void Save(string file)
     {
         List<(string Path, Entry Entry)> entries;
         long changes;
         lock (_gate)
         {
+            if (_unread != null && string.Equals(_unread, Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase)) return;
             entries = [.. _byPath.Select(p => (p.Key, p.Value))];
             changes = _changes;
         }
@@ -187,19 +200,19 @@ public sealed class RunHistory
             sb.Append('"').Append(path.Replace("\"", "\"\"")).Append("\",")
               .Append(e.Count.ToString(CultureInfo.InvariantCulture)).Append(',')
               .Append(e.LastRun.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file))!);
-        string tmp = file + ".tmp";
-        File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-        File.Move(tmp, file, overwrite: true);
+        SafeTextFile.Write(file, sb.ToString());
         lock (_gate) _savedChanges = Math.Max(_savedChanges, changes);
     }
 
     static List<(string Path, Entry Entry)> Read(string file)
     {
+        try { return Parse(File.Exists(file) ? File.ReadAllLines(file, Encoding.UTF8) : []); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    static List<(string Path, Entry Entry)> Parse(string[] lines)
+    {
         var list = new List<(string, Entry)>();
-        string[] lines;
-        try { lines = File.Exists(file) ? File.ReadAllLines(file, Encoding.UTF8) : []; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return list; }
         foreach (var line in lines)
             if (TryParse(line, out var path, out var e)) list.Add((path, e));
         return list;

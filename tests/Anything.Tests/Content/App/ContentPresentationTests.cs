@@ -291,6 +291,8 @@ public sealed class ContentPresentationTests
         Assert.Equal("Inside files: 12,400 of 340,000 read so far", ContentPresentation.StatusBar(Status(ContentPhase.Reading), true));
         Assert.Equal("Inside files paused (on battery)", ContentPresentation.StatusBar(Status(ContentPhase.Paused, reason: "on battery"), false));
         Assert.Equal("Inside files paused (on battery)", ContentPresentation.StatusBar(Status(ContentPhase.Paused, reason: "Paused while on battery: reading resumes later."), false));
+        Assert.Equal("Inside files paused (a drive can't be reached)",
+            ContentPresentation.StatusBar(Status(ContentPhase.Paused, reason: @"a drive can't be reached (\\office-server\Accounting)"), false));
         Assert.Equal("Inside files paused (on battery): 12,400 of 340,000 read so far",
             ContentPresentation.StatusBar(Status(ContentPhase.Paused, reason: "on battery"), true));
         Assert.Equal("Inside files paused",

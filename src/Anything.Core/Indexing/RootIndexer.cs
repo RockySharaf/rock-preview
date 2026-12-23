@@ -11,6 +11,11 @@ internal interface IIndexerHost
     void MarkChanged();
     /// <summary>Asks for a background rescan of a root (journal wrap, watcher overflow...).</summary>
     void RequestRescan(RootIndexer root, string reason);
+    /// <summary>
+    /// A root's drive doesn't answer any more: to be opened anew, or dropped if it is gone. Its thread ends and may not be
+    /// waited for from here.
+    /// </summary>
+    void DriveLost(RootIndexer root) { }
     void ReportProgress(RootIndexer root, long objects);
     /// <summary>NTFS roots read the whole change journal at startup for recent changes (Settings › Indexing).</summary>
     bool RecentChangesFromJournal => false;

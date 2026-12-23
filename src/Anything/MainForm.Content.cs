@@ -61,20 +61,6 @@ internal sealed partial class MainForm
         const int ReflectedNotify = 0x2000 + 0x004E, GetInfoTipW = -158; // WM_REFLECT + WM_NOTIFY, LVN_GETINFOTIPW
         readonly ListView _list;
 
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        struct NmLvGetInfoTip
-        {
-            public nint HwndFrom;
-            public nuint IdFrom;
-            public int Code;
-            public uint Flags;
-            public nint Text;
-            public int TextMax;
-            public int Item;
-            public int SubItem;
-            public nint LParam;
-        }
-
         public NoLabelTips(ListView list)
         {
             _list = list;
@@ -87,8 +73,8 @@ internal sealed partial class MainForm
         {
             base.WndProc(ref m);
             if (m.Msg != ReflectedNotify || m.LParam == 0) return;
-            var tip = System.Runtime.InteropServices.Marshal.PtrToStructure<NmLvGetInfoTip>(m.LParam);
-            if (tip.Code != GetInfoTipW || tip.Text == 0 || tip.TextMax <= 0) return;
+            var tip = System.Runtime.InteropServices.Marshal.PtrToStructure<InfoTipNotice>(m.LParam);
+            if (tip.Header.Code != GetInfoTipW || tip.Text == 0 || tip.TextMax <= 0) return;
             int count = _list.VirtualMode ? _list.VirtualListSize : _list.Items.Count;
             try
             {
@@ -555,6 +541,18 @@ internal sealed partial class MainForm
         _previewSeq++;
         _previewMatchKey = null;
         _preview.Clear();
+    }
+
+    /// <summary>
+    /// The window went out of sight (closed to the background, the hotkey): a song would play on with no window to stop
+    /// it, and the file would stay open, in the way of moving or deleting it. The preview comes back with the window.
+    /// </summary>
+    void ReleasePreview()
+    {
+        _previewTimer.Stop();
+        _previewSeq++;
+        _previewMatchKey = null;
+        _preview.ReleaseFile();
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -11,10 +12,11 @@ using Anything.Preview.Util;
 namespace Anything.Preview;
 
 /// <summary>
-/// Text detection (BOM, UTF-16 heuristics, UTF-8 validity, control-byte ratio) and decoding. A plain preview checks UTF-8
-/// on the first 64 KB, as it always did, and 8-bit text falls back to the PC's ANSI code page (GetACP). Showing a search
-/// match, the encoding is decided as the text reader in Core decides it (<see cref="TextDecoding.Detect"/> over the
-/// same first 4 MB), so the preview shows the words the index found and numbers its lines the same way.
+/// Text detection (BOM, UTF-16 heuristics, UTF-8 validity, control-byte ratio) and decoding. Whether a file is text is
+/// told from its first 64 KB, UTF-8 from all the text shown; other 8-bit text falls back to the PC's ANSI code page
+/// (GetACP). Showing a search match, the encoding is decided as the text reader in Core decides it
+/// (<see cref="TextDecoding.Detect"/> over the same first 4 MB), so the preview shows the words the index found and
+/// numbers its lines the same way.
 /// </summary>
 internal static class TextPreview
 {
@@ -37,8 +39,12 @@ internal static class TextPreview
         ".m3u", ".m3u8", ".pls", ".cue", ".url", ".desktop", ".ipynb", ".geojson", ".kml", ".gpx", ".wkt", ".sol", ".razor", ".cshtml",
     };
 
+    /// <summary>How much of a file is looked at to tell text from anything else.</summary>
+    private const int SniffBytes = 64 * 1024;
+
     /// <summary>Sniffs <paramref name="head"/> (first bytes of the file) and decides whether it is text.</summary>
-    public static bool LooksLikeText(byte[] head, out Encoding? encoding)
+    /// <param name="whole">The bytes are the whole file: a character that is incomplete at their end wasn't cut off there.</param>
+    public static bool LooksLikeText(byte[] head, out Encoding? encoding, bool whole = false)
     {
         encoding = null;
         if (head.Length == 0) { encoding = new UTF8Encoding(false); return true; }
@@ -47,7 +53,7 @@ internal static class TextPreview
         if (head.Length >= 2 && head[0] == 0xFF && head[1] == 0xFE) { encoding = new UnicodeEncoding(false, true); return true; }
         if (head.Length >= 2 && head[0] == 0xFE && head[1] == 0xFF) { encoding = new UnicodeEncoding(true, true); return true; }
 
-        int n = Math.Min(head.Length, 64 * 1024);
+        int n = Math.Min(head.Length, SniffBytes);
         // BOM-less UTF-16: lots of zero bytes in alternating positions.
         if (n >= 16)
         {
@@ -65,15 +71,16 @@ internal static class TextPreview
             if (b < 0x20 && b is not (9 or 10 or 12 or 13 or 27 or 11 or 8)) control++;
         }
         if (control > n / 100 + 1) return false;
-        if (IsValidUtf8(head.AsSpan(0, n))) { encoding = new UTF8Encoding(false); return true; }
+        if (IsValidUtf8(head.AsSpan(0, n), cut: !whole || n < head.Length)) { encoding = new UTF8Encoding(false); return true; }
         // Legacy 8-bit text: high bytes but almost no control characters, in the PC's ANSI code page.
         encoding = TextDecoding.Ansi();
         return true;
     }
 
-    /// <summary>Valid UTF-8, allowing one character cut off at the end of the sample.</summary>
-    private static bool IsValidUtf8(ReadOnlySpan<byte> s)
+    /// <summary>Valid UTF-8, allowing one character cut off at the end of the sample (<paramref name="cut"/>: more bytes follow it).</summary>
+    private static bool IsValidUtf8(ReadOnlySpan<byte> s, bool cut)
     {
+        if (!cut) return Utf8.IsValid(s);
         // Leave out a trailing sequence that the sample cut short (at most 3 bytes).
         int end = s.Length;
         for (int back = 1; back <= 3 && back <= s.Length; back++)
@@ -92,13 +99,39 @@ internal static class TextPreview
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     }
 
-    public static (string? Text, string? EncodingName) Decode(byte[] bytes) => Decode(bytes, null);
-
-    /// <param name="known">The encoding already decided (as the index decides it); null = detect it from the bytes.</param>
-    private static (string? Text, string? EncodingName) Decode(byte[] bytes, Encoding? known)
+    /// <summary>The encoding of all the bytes at hand; null when they aren't text.</summary>
+    private static Encoding? Detect(byte[] bytes, bool whole)
     {
-        var enc = known;
-        if (enc == null && (!LooksLikeText(bytes, out enc) || enc == null)) return (null, null);
+        if (!LooksLikeText(bytes, out var enc, whole)) return null;
+        // Only the first 64 KB were looked at so far.
+        return enc is UTF8Encoding && enc.GetPreamble().Length == 0 && bytes.Length > SniffBytes ? Utf8OrAnsi(bytes, whole) : enc;
+    }
+
+    /// <summary>
+    /// Text that starts as UTF-8, read to its end: a long file in an old 8-bit code page can be plain ASCII for its first
+    /// 64 KB and have its first accented letter after that. Bytes that aren't UTF-8 make it 8-bit text, unless more of its
+    /// characters are proper UTF-8 ones: then it is UTF-8 with a few damaged bytes, and only those show as "�".
+    /// </summary>
+    private static Encoding Utf8OrAnsi(ReadOnlySpan<byte> bytes, bool whole)
+    {
+        if (IsValidUtf8(bytes, cut: !whole)) return new UTF8Encoding(false);
+        int good = 0, bad = 0;
+        for (int at; (at = bytes.IndexOfAnyExceptInRange((byte)0, (byte)0x7F)) >= 0;)
+        {
+            bytes = bytes[at..];
+            if (Rune.DecodeFromUtf8(bytes, out _, out int used) == OperationStatus.Done) good++;
+            else bad++;
+            bytes = bytes[used..];
+        }
+        return good > bad ? new UTF8Encoding(false) : TextDecoding.Ansi();
+    }
+
+    /// <param name="whole">The bytes are the whole file, not its first part.</param>
+    public static (string? Text, string? EncodingName) Decode(byte[] bytes, bool whole = false) =>
+        Detect(bytes, whole) is { } enc ? Decode(bytes, enc) : (null, null);
+
+    private static (string? Text, string? EncodingName) Decode(byte[] bytes, Encoding enc)
+    {
         int skip = enc.GetPreamble().Length;
         if (skip > 0 && !bytes.AsSpan().StartsWith(enc.GetPreamble())) skip = 0;
         // Trim a possibly split trailing multibyte char.
@@ -113,10 +146,8 @@ internal static class TextPreview
     /// HTML: a byte order mark decides first, then the charset the page declares in its first 1,024 bytes
     /// (&lt;meta charset&gt;), then the usual detection, as the HTML text reader in Core does.
     /// </summary>
-    private static (string? Text, string? EncodingName) DecodeHtml(byte[] bytes, Encoding? known)
+    private static (string? Text, string? EncodingName) DecodeHtml(byte[] bytes, Encoding enc)
     {
-        var enc = known;
-        if (enc == null && (!LooksLikeText(bytes, out enc) || enc == null)) return (null, null);
         bool bom = enc.GetPreamble() is { Length: > 0 } pre && bytes.AsSpan().StartsWith(pre);
         if (bom || TextDecoding.HtmlCharset(bytes) is not { } declared || declared.CodePage == enc.CodePage) return Decode(bytes, enc);
         string text = declared.GetString(bytes);
@@ -153,17 +184,19 @@ internal static class TextPreview
             bytes = FileUtil.ReadHead(path, maxBytes);
             if (keepLayout) asIndexed = TextDecoding.Detect(bytes.AsSpan(0, Math.Min(bytes.Length, TextWindow.DetectBytes)));
         }
-        if (!force && !LooksLikeText(bytes.Length > 65536 ? bytes[..65536] : bytes, out _)) return null;
+        if (!force && !LooksLikeText(bytes, out _)) return null;
+        bool truncated = len > bytes.Length;
         // asIndexed is null without a match, or when the index's rule finds the file binary (a NUL past the first
-        // 64 KB, so the index has no words of it): then the preview decides as it always did.
-        var (text, encName) = HtmlExtensions.Contains(ext) ? DecodeHtml(bytes, asIndexed) : Decode(bytes, asIndexed);
+        // 64 KB, so the index has no words of it): then the preview decides on its own.
+        string? text = null, encName = null;
+        if ((asIndexed ?? Detect(bytes, whole: !truncated)) is { } enc)
+            (text, encName) = HtmlExtensions.Contains(ext) ? DecodeHtml(bytes, enc) : Decode(bytes, enc);
         if (text == null)
         {
             if (!force) return null;
             text = Encoding.Latin1.GetString(bytes);
             encName = "binary (shown as Latin-1)";
         }
-        bool truncated = len > bytes.Length;
         string format = ext.TrimStart('.').ToUpperInvariant() + " text";
         bool layoutKept = false;
         if (ext.Equals(".json", StringComparison.OrdinalIgnoreCase) && !truncated)
@@ -202,15 +235,36 @@ internal static class TextPreview
         try
         {
             using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
-            using var ms = new MemoryStream();
-            using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+            var pretty = new CappedBuffer(MaxPrettyBytes);
+            using (var w = new Utf8JsonWriter(pretty, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
                 doc.WriteTo(w);
+            string result = Encoding.UTF8.GetString(pretty.Written);
             format = "JSON (pretty-printed)";
-            return Encoding.UTF8.GetString(ms.ToArray());
+            return result;
         }
         catch
         {
             return text;
         }
+    }
+
+    // Every value gets a line of its own, set in by its depth: a megabyte of "1,1,1" deep down would become more than a hundred.
+    private const int MaxPrettyBytes = 16 << 20;
+
+    /// <summary>A buffer that ends the writing when it is full.</summary>
+    private sealed class CappedBuffer(int max) : IBufferWriter<byte>
+    {
+        private readonly ArrayBufferWriter<byte> _buffer = new();
+
+        public ReadOnlySpan<byte> Written => _buffer.WrittenSpan;
+
+        public void Advance(int count)
+        {
+            _buffer.Advance(count);
+            if (_buffer.WrittenCount > max) throw new InvalidDataException();
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer.GetMemory(sizeHint);
+        public Span<byte> GetSpan(int sizeHint = 0) => _buffer.GetSpan(sizeHint);
     }
 }

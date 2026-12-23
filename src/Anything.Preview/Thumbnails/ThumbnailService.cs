@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using Anything.Core.Content.Extract;
 using Anything.Core.Content.Indexing;
 using Anything.Core.Thumbs;
 using Anything.Preview.Interop;
@@ -827,7 +828,7 @@ internal sealed class ThumbnailService : IDisposable
         {
             bool busy;
             // Warming Windows' cache is never waited for: nobody asked for it.
-            lock (_gate) busy = _workers.Any(x => !x.Abandoned && x.Current is { WarmOnly: false } && Environment.TickCount64 - x.StartedAt < 2000);
+            lock (_gate) busy = _workers.Any(x => !x.Abandoned && x.Current is { WarmOnly: false } && ReaderNative.AwakeMs() - x.StartedAt < 2000);
             if (!busy) break;
             Thread.Sleep(10);
         }
@@ -1274,7 +1275,7 @@ internal sealed class ThumbnailService : IDisposable
             return;
         }
         try { Thread.CurrentThread.Priority = w.Priority == ThumbPriority.Visible ? ThreadPriority.Normal : ThreadPriority.BelowNormal; } catch { }
-        Volatile.Write(ref me.StartedAt, Environment.TickCount64);
+        Volatile.Write(ref me.StartedAt, ReaderNative.AwakeMs());
         me.Current = w;
         if (me.Lane != LaneKind.Decode) _watch.Set();
         if (w.WarmOnly)
@@ -2074,7 +2075,7 @@ internal sealed class ThumbnailService : IDisposable
             bool watching;
             lock (_gate)
             {
-                long now = Environment.TickCount64;
+                long now = ReaderNative.AwakeMs(); // the time the PC sleeps isn't the job's: nothing would be left after a night
                 watching = _workers.Any(x => x.Lane != LaneKind.Decode && !x.Abandoned && x.Current != null);
                 // Each overdue worker with the job it runs and when that run began, read once: GiveUp gives up only that
                 // run, never a job the worker took after it.

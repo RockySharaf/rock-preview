@@ -20,7 +20,8 @@ internal static class IndexService
     const string DisplayName = "Rock Preview Service";
     const string Description = "Lets Rock Preview index your NTFS drives instantly without running as administrator. " +
                                "Reads file names, sizes and dates only, for the users who installed it.";
-    const string ParametersKey = @"SYSTEM\CurrentControlSet\Services\" + ServiceName + @"\Parameters";
+    const string ServiceKey = @"SYSTEM\CurrentControlSet\Services\" + ServiceName;
+    const string ParametersKey = ServiceKey + @"\Parameters";
     const string AllowedUsersValue = "AllowedUsers";
     const string VersionValue = "Version";
 
@@ -29,12 +30,18 @@ internal static class IndexService
     /// (<see cref="NeedsUpdate"/>), which takes administrator. 2: frees memory after a scan. 3: the new name in Windows'
     /// Services list. 4: reads USB drives formatted NTFS too, lets go of a drive when asked (so it can be safely removed
     /// at once) and never waits on a busy change journal. 5: sends each file's date accessed too (protocol 2; older apps
-    /// still get protocol 1).
+    /// still get protocol 1). 6: serves no pipe another program made first, and unpacks into its own folder.
     /// </summary>
-    public const int ServiceVersion = 5;
+    public const int ServiceVersion = 6;
 
     public static string InstallFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Rock Preview Service");
     public static string InstalledExe => Path.Combine(InstallFolder, "RockPreviewService.exe");
+
+    /// <summary>
+    /// Where the service's program unpacks the DLLs it carries when it starts: in its own folder, where only administrators
+    /// can put files, and not in a temp folder as .NET does by itself.
+    /// </summary>
+    static string UnpackFolder => Path.Combine(InstallFolder, ".net");
 
     // ---- status (any user) -----------------------------------------------------------------------
 
@@ -87,10 +94,13 @@ internal static class IndexService
 
     /// <summary>
     /// Installs or updates the service (copies this exe into Program Files, registers and starts it) and allows
-    /// <paramref name="user"/> to use it. Needs administrator.
+    /// <paramref name="user"/> to use it. Always the program that runs, held meanwhile: what becomes SYSTEM is what Windows
+    /// gave administrator rights to, not a file somebody put in its place. Needs administrator.
     /// </summary>
-    public static void Install(string sourceExe, SecurityIdentifier user)
+    public static void Install(SecurityIdentifier user)
     {
+        using var held = Anything.Core.OwnProgram.Hold();
+        string sourceExe = Environment.ProcessPath!;
         IntPtr scm = OpenSCManager(null, null, SC_MANAGER_ALL_ACCESS);
         if (scm == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Can't open the service manager.");
         try
@@ -105,6 +115,8 @@ internal static class IndexService
             }
 
             Directory.CreateDirectory(InstallFolder);
+            try { if (Directory.Exists(UnpackFolder)) Directory.Delete(UnpackFolder, recursive: true); } // the old one's
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             if (!string.Equals(Path.GetFullPath(sourceExe), Path.GetFullPath(InstalledExe), StringComparison.OrdinalIgnoreCase))
             {
                 try { CopyWithRetry(sourceExe, InstalledExe); }
@@ -127,6 +139,8 @@ internal static class IndexService
                 ChangeServiceConfig2(svc, SERVICE_CONFIG_DESCRIPTION, ref description);
                 SetRestartOnFailure(svc);
                 AllowUser(user);
+                using (var service = Registry.LocalMachine.CreateSubKey(ServiceKey)) // Windows starts it with these variables
+                    service.SetValue("Environment", new[] { "DOTNET_BUNDLE_EXTRACT_BASE_DIR=" + UnpackFolder }, RegistryValueKind.MultiString);
                 using (var parameters = Registry.LocalMachine.CreateSubKey(ParametersKey))
                     parameters.SetValue(VersionValue, ServiceVersion, RegistryValueKind.DWord);
                 if (!StartService(svc, 0, IntPtr.Zero) && Marshal.GetLastWin32Error() != ERROR_SERVICE_ALREADY_RUNNING)

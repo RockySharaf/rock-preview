@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Windows.Media.Imaging;
+using Anything.Core.Thumbs;
 using WpfPixelFormats = System.Windows.Media.PixelFormats;
 using WpfPixelFormat = System.Windows.Media.PixelFormat;
 
@@ -70,7 +71,10 @@ internal static class BitmapUtil
         return bmp;
     }
 
-    /// <summary>Decodes an in-memory image (any WIC format, GDI+ fallback) scaled to fit <paramref name="box"/>.</summary>
+    /// <summary>
+    /// Decodes an in-memory image (any WIC format, GDI+ fallback) scaled to fit <paramref name="box"/>. These are the small
+    /// pictures saved inside other files: one that claims to be over 400 megapixels gives null, undecoded.
+    /// </summary>
     public static Bitmap? Decode(byte[] data, Size box, out Size sourceSize, out bool hasAlpha)
     {
         sourceSize = Size.Empty;
@@ -79,11 +83,13 @@ internal static class BitmapUtil
         try
         {
             using var ms = new MemoryStream(data, writable: false);
-            var dec = BitmapDecoder.Create(ms, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.PreservePixelFormat,
-                BitmapCacheOption.OnLoad);
+            // DelayCreation and no cache: the size is known, and checked, before a pixel is decoded.
+            var dec = BitmapDecoder.Create(ms, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.PreservePixelFormat |
+                                               BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
             if (dec.Frames.Count == 0) return null;
             BitmapSource frame = dec.Frames[0];
             sourceSize = new Size(frame.PixelWidth, frame.PixelHeight);
+            if (ThumbKinds.AdmitDecode(sourceSize.Width, sourceSize.Height) == DecodeAdmission.Refused) return null;
             hasAlpha = FormatHasAlpha(frame.Format) || PaletteHasAlpha(frame);
             int orientation = WicImage.ReadOrientation(dec.Frames[0]);
             var scaled = ScaleToFit(frame, OrientBox(box, orientation));
@@ -100,6 +106,7 @@ internal static class BitmapUtil
             using var ms = new MemoryStream(data, writable: false);
             using var img = System.Drawing.Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
             sourceSize = img.Size;
+            if (img is Bitmap && ThumbKinds.AdmitDecode(img.Width, img.Height) == DecodeAdmission.Refused) return null;
             hasAlpha = System.Drawing.Image.IsAlphaPixelFormat(img.PixelFormat);
             var fit = FitSize(img.Size, box);
             return Resize(img, fit);
@@ -179,12 +186,13 @@ internal static class BitmapUtil
         int paletteEntries = bitCount <= 8 ? (clrUsed > 0 ? clrUsed : 1 << bitCount) : clrUsed;
         int entrySize = hdrSize == 12 ? 3 : 4;
         int masks = (compression == 3 && hdrSize == 40) ? 12 : 0; // BI_BITFIELDS
-        int offBits = 14 + (int)hdrSize + masks + paletteEntries * entrySize;
+        long offBits = 14 + hdrSize + masks + (long)paletteEntries * entrySize;
+        if (paletteEntries < 0 || offBits > 14 + dib.Length) return null; // the pixels would start after the end
         var bmp = new byte[14 + dib.Length];
         bmp[0] = (byte)'B';
         bmp[1] = (byte)'M';
         BitConverter.TryWriteBytes(bmp.AsSpan(2), bmp.Length);
-        BitConverter.TryWriteBytes(bmp.AsSpan(10), offBits);
+        BitConverter.TryWriteBytes(bmp.AsSpan(10), (int)offBits);
         dib.CopyTo(bmp.AsSpan(14));
         return bmp;
     }

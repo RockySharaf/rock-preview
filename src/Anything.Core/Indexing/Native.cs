@@ -22,6 +22,8 @@ internal static unsafe partial class Native
     public const int ERROR_ACCESS_DENIED = 5;
     public const int ERROR_NO_MORE_FILES = 18;
     public const int ERROR_HANDLE_EOF = 38;
+    public const int ERROR_INVALID_PARAMETER = 87;
+    public const int ERROR_DIRECTORY = 267;
     public const int ERROR_OPERATION_ABORTED = 995;
     public const int ERROR_JOURNAL_DELETE_IN_PROGRESS = 1178;
     public const int ERROR_JOURNAL_NOT_ACTIVE = 1179;
@@ -29,6 +31,8 @@ internal static unsafe partial class Native
 
     public const int FindExInfoBasic = 1;
     public const uint FIND_FIRST_EX_LARGE_FETCH = 2;
+    /// <summary>A cloud service's folder is listed as it is on this PC, without having the service fetch the rest.</summary>
+    public const uint FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY = 4;
     public const int FileIdBothDirectoryInfo = 0x0A;
     public const uint THREAD_TERMINATE = 0x0001;
 

@@ -264,7 +264,9 @@ internal static class IoErrors
 /// o:gfxdata, hundreds of KB in one attribute. Comments, CDATA, processing instructions and quoted attribute values are
 /// followed, so the '&lt;', '&gt;' and '/' inside them don't count. Bytes are read as 8-bit units (UTF-8 and other
 /// ASCII-compatible encodings), or as UTF-16 in either byte order (a byte order mark, or a zero byte beside the first
-/// character).
+/// character). XmlReader reads on in whatever encoding the XML declaration names, so a document that declares one read
+/// any other way (EBCDIC, UTF-32, two-byte code pages, UTF-8 in a UTF-16 document) is refused as well: its markup would
+/// pass here unseen.
 /// </summary>
 internal sealed class XmlShape
 {
@@ -272,17 +274,25 @@ internal sealed class XmlShape
     public const int MaxTagChars = 4 << 20;
     /// <summary>Most attributes (namespace declarations included) in one tag; real Office tags have tens.</summary>
     public const int MaxAttributes = 4096;
+    /// <summary>Longest XML declaration, in characters; real ones have about 55.</summary>
+    const int MaxDeclarationChars = 1024;
+
+    // The Windows code pages below resolve only once this is registered, for XmlReader too.
+    static XmlShape() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
     enum State : byte { Text, Open, Bang, Tag, Quote, Declaration, DeclarationQuote, Comment, CData, Instruction }
 
     int _unitSize; // 0 = not decided yet, 1 = bytes, 2 = UTF-16
     bool _bigEndian;
+    bool _ascii; // declared as ASCII: XmlReader reads every byte above 0x7F as '?', so "<\x80" opens an instruction
     int _carry = -1; // a byte waiting for the next: the first byte while undecided, or half a UTF-16 unit
     State _state;
     char _quote, _previous;
     bool _endTag;
     int _run, _depth, _attributes;
     long _tagChars;
+    // The document's first "<?...", while it is read: only that can be its XML declaration. Null past it.
+    StringBuilder? _declaration = new();
 
     /// <summary>Whether a whole document (an XMP packet) stays within the limits.</summary>
     public static bool Allows(ReadOnlySpan<byte> xml)
@@ -362,7 +372,8 @@ internal sealed class XmlShape
                     break;
             }
             i += stop;
-            Unit((char)bytes[i++]);
+            byte b = bytes[i++];
+            Unit(_ascii && b > 0x7F ? '?' : (char)b);
         }
     }
 
@@ -374,8 +385,11 @@ internal sealed class XmlShape
                 if (u == '<') { _state = State.Open; _tagChars = 1; _attributes = 0; }
                 return;
             case State.Open:
-                if (u == '!') { _state = State.Bang; return; }
+                // Never in XML: UTF-32 (or UTF-16 read byte by byte), whose markup this doesn't follow.
+                if (u == '\0') throw new InvalidDataException("The XML's encoding isn't one that is read.");
                 if (u == '?') { _state = State.Instruction; _run = 0; return; }
+                _declaration = null;
+                if (u == '!') { _state = State.Bang; return; }
                 _state = State.Tag;
                 _endTag = u == '/';
                 _previous = '<';
@@ -412,10 +426,51 @@ internal sealed class XmlShape
                 else _run = 0;
                 return;
             case State.Instruction:
-                if (u == '>' && _run == 1) _state = State.Text;
-                else _run = u == '?' ? 1 : 0;
+                if (u == '>' && _run == 1)
+                {
+                    _state = State.Text;
+                    if (_declaration is { } first) Declared(first.ToString());
+                    _declaration = null;
+                    return;
+                }
+                _run = u == '?' ? 1 : 0;
+                if (_declaration == null) return;
+                _declaration.Append(u);
+                if (_declaration.Length < MaxDeclarationChars) return;
+                Declared(_declaration.ToString()); // refuses a declaration this long; any other instruction may be
+                _declaration = null;
                 return;
         }
+    }
+
+    /// <summary>The document's first instruction: when it is the XML declaration, InvalidDataException unless the encoding it names is read here as XmlReader reads it.</summary>
+    void Declared(string text)
+    {
+        if (!text.StartsWith("xml", StringComparison.Ordinal) || text.Length < 4 || !char.IsWhiteSpace(text[3])) return;
+        if (text.Length >= MaxDeclarationChars) throw new InvalidDataException("The XML declaration is too long.");
+        int at = text.IndexOf("encoding", StringComparison.Ordinal);
+        if (at < 0) return; // UTF-8, or UTF-16 by its first bytes: as read here
+        var rest = text.AsSpan(at + "encoding".Length).TrimStart();
+        if (rest.StartsWith("=")) rest = rest[1..].TrimStart();
+        int end = rest.Length > 1 && rest[0] is '"' or '\'' ? rest[1..].IndexOf(rest[0]) : -1;
+        if (end < 0 || !Follows(rest.Slice(1, end).ToString())) throw new InvalidDataException("The XML's encoding isn't one that is read.");
+    }
+
+    /// <summary>
+    /// Whether the markup of a document in this encoding is what is seen here: UTF-8, ASCII, Latin-1 and the one-byte Windows
+    /// code pages in 8-bit units, UTF-16 of the same byte order in 16-bit ones.
+    /// </summary>
+    bool Follows(string encoding)
+    {
+        // The names for which XmlReader keeps the byte order it found.
+        if (_unitSize == 2 && (encoding.Equals("utf-16", StringComparison.OrdinalIgnoreCase) || encoding.Equals("ucs-2", StringComparison.OrdinalIgnoreCase)
+            || encoding.Equals("iso-10646-ucs-2", StringComparison.OrdinalIgnoreCase))) return true;
+        int page;
+        try { page = Encoding.GetEncoding(encoding).CodePage; }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException) { return false; }
+        if (_unitSize == 2) return page == (_bigEndian ? 1201 : 1200);
+        _ascii = page == 20127;
+        return page is 65001 or 20127 or 28591 or 874 or (>= 1250 and <= 1258);
     }
 
     /// <summary>
@@ -542,19 +597,6 @@ internal static class OfficeXml
         CloseInput = true,
         NameTable = new CappedNameTable(),
     });
-
-    /// <summary>
-    /// A whole part loaded as a tree for the preview's renderers, through the same structural guards as <see cref="Create"/>
-    /// (nesting, tag length, names, DTDs; a refused part throws InvalidDataException), whitespace between elements left out
-    /// as XDocument.Load leaves it. No character cap: a real workbook's shared strings or a long document can be far past
-    /// the indexer's 64M, and the preview loaded them whole before. XElement.Value and the renderers' own walks recurse once
-    /// per level, so every tree the preview builds must come through here.
-    /// </summary>
-    public static System.Xml.Linq.XDocument LoadTree(Stream stream)
-    {
-        using var r = Create(stream, ignoreWhitespace: true, maxCharacters: 0);
-        return System.Xml.Linq.XDocument.Load(r, System.Xml.Linq.LoadOptions.None);
-    }
 
     /// <summary>Text, CDATA and whitespace nodes: the ones whose characters are content inside a text element.</summary>
     public static bool IsText(XmlNodeType type) => type is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace;

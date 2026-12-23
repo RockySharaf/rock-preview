@@ -753,7 +753,7 @@ public sealed class FolderListingTests : IDisposable
         var found = All();
         Assert.Equal(4, found.Length);
         var pathCache = Field(engine, "_paths");
-        var sortCache = Field(engine, "_order");
+        var sortCache = Assert.Single((List<SortOrderCache>)Field(engine, "_orders"));
         var sortOrder = Field(sortCache, "_order");
         long version = manager.Index.Version, generation = manager.Index.Generation;
 
@@ -781,7 +781,7 @@ public sealed class FolderListingTests : IDisposable
         Assert.Equal(found, All());
         // The same caches, not built again.
         Assert.Same(pathCache, Field(engine, "_paths"));
-        Assert.Same(sortCache, Field(engine, "_order"));
+        Assert.Same(sortCache, Assert.Single((List<SortOrderCache>)Field(engine, "_orders")));
         Assert.Same(sortOrder, Field(sortCache, "_order"));
     }
 

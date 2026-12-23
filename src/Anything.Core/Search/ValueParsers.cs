@@ -104,7 +104,8 @@ internal static class ValueParsers
 
     // ---------------- sizes ----------------
 
-    static readonly Regex SizeRx = new(@"^\s*(\d+(?:\.\d+)?|\.\d+)\s*([a-z]*)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // [0-9], not \d, in these: \d takes the digits of every script, and the number parsers below only these.
+    static readonly Regex SizeRx = new(@"^\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*([a-z]*)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static ValueRange? ParseSize(string s)
     {
@@ -140,15 +141,15 @@ internal static class ValueParsers
     // ---------------- dates ----------------
 
     static readonly Regex IsoRx = new(
-        @"^(?<y>\d{4})(?:[-/.](?<m>\d{1,2})(?:[-/.](?<d>\d{1,2})(?:[Tt _](?<h>\d{1,2})(?::(?<mi>\d{2})(?::(?<s>\d{2}))?)?)?)?)?$",
+        @"^(?<y>[0-9]{4})(?:[-/.](?<m>[0-9]{1,2})(?:[-/.](?<d>[0-9]{1,2})(?:[Tt _](?<h>[0-9]{1,2})(?::(?<mi>[0-9]{2})(?::(?<s>[0-9]{2}))?)?)?)?)?$",
         RegexOptions.CultureInvariant);
 
     static readonly Regex LocalRx = new(
-        @"^(?<a>\d{1,2})[-/.](?<b>\d{1,2})[-/.](?<y>\d{4}|\d{2})(?:[Tt _](?<h>\d{1,2})(?::(?<mi>\d{2})(?::(?<s>\d{2}))?)?)?$",
+        @"^(?<a>[0-9]{1,2})[-/.](?<b>[0-9]{1,2})[-/.](?<y>[0-9]{4}|[0-9]{2})(?:[Tt _](?<h>[0-9]{1,2})(?::(?<mi>[0-9]{2})(?::(?<s>[0-9]{2}))?)?)?$",
         RegexOptions.CultureInvariant);
 
     static readonly Regex RelativeRx = new(
-        @"^(?<dir>last|past|prev|previous|next|coming)(?<n>\d+)(?<unit>years?|months?|weeks?|days?|hours?|minutes?|mins?|seconds?|secs?)$",
+        @"^(?<dir>last|past|prev|previous|next|coming)(?<n>[0-9]+)(?<unit>years?|months?|weeks?|days?|hours?|minutes?|mins?|seconds?|secs?)$",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     static readonly string[] MonthNames =
@@ -266,9 +267,9 @@ internal static class ValueParsers
 
     static Period? FromParts(Match m, int y, Group month, Group day)
     {
+        if (y is < 1 or > 9998) return null; // a DateTime can't hold where the last year ends
         if (!month.Success)
         {
-            if (y < 1 || y > 9998) return null;
             var ys = new DateTime(y, 1, 1);
             return new Period(ys, ys.AddYears(1));
         }

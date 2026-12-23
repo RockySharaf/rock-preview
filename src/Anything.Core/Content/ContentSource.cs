@@ -45,6 +45,12 @@ public abstract class ContentSource
     internal abstract bool CatchingUp { get; }
 
     /// <summary>
+    /// Windows wants a root's drive back (Safely Remove, a volume lock) and the name index has let go of it: files being read
+    /// there are closed before this returns, 2 seconds at most.
+    /// </summary>
+    internal virtual void LetGo(string rootName) { }
+
+    /// <summary>
     /// Takes a reference on the view published in <paramref name="slot"/>: reads it, tries to add a reference, and reads
     /// again when the writer released that view meanwhile. Null when nothing is published.
     /// </summary>

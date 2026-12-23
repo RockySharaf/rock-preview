@@ -80,7 +80,8 @@ internal sealed partial class MainForm
             (int, string)? focused = null;
             int fi = FocusedIndex();
             if (fi >= 0 && fi < _ids.Length && _list.IsItemSelected(fi) && index.IsAlive(_ids[fi])) focused = (_ids[fi], index.GetFullPath(_ids[fi]));
-            return SearchPageRules.PickRemembered(focused, opened != null ? Selected(index) : [], opened);
+            var picked = SearchPageRules.PickRemembered(focused, opened != null ? Selected(index) : [], opened);
+            return ResultsStillCurrent ? picked : (-1, null);
         }
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException) { return (-1, null); }
 
@@ -131,15 +132,14 @@ internal sealed partial class MainForm
         {
             // As the Thumbnails button sets it up, but with what the page had: Home's recent files are read again (the
             // list changes), and the orders "every file in" goes back to when it is left are its own.
-            List<string>? recent = page.ZapRecent ? ReadRecentFiles() : null;
-            _zapRoots = recent != null ? [] : page.ZapRoots.ToList();
-            _tab.ZapRecent = recent;
+            _zapRoots = page.ZapRecent ? [] : page.ZapRoots.ToList();
             _zapLabel = page.ZapLabel;
             _sortBeforeZap = page.SortBeforeZap;
             _sortFromFolder = page.SortFromFolder;
             _zapActive = true;
             _zapThumbs = page.ZapThumbs;
-            if (recent == null) ChooseZapSource(_zapRoots); // the index, or the disk (read in the background)
+            if (page.ZapRecent) ReadRecentFiles();
+            else ChooseZapSource(_zapRoots); // the index, or the disk (read in the background)
         }
         UpdateSortIndicator();
         SyncMenus();
@@ -205,8 +205,9 @@ internal sealed partial class MainForm
             bool sameNumbering = page.ItemFromMainIndex && ReferenceEquals(index, _app.IndexManager.Index) && _resultGeneration == page.ItemGeneration;
             try { found = SearchPageRules.FindResult(_ids, page, sameNumbering, index.Name, index.GetFullPath); }
             catch (IndexOutOfRangeException) { found = -1; }
+            if (!ResultsStillCurrent) found = -1;
         }
-        bool reading = _listing is { State: ListingState.Reading };
+        bool reading = _listing is { State: ListingState.Reading } || _tab.ReadingRecent;
         bool userSelected = !pending.First && _list.SelectedIndices.Count > 0;
         switch (SearchPageRules.DecideSelect(sameSearch, found, reading, userSelected))
         {

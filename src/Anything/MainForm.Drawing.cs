@@ -14,7 +14,7 @@ internal sealed partial class MainForm
     /// </summary>
     static (Color Back, Color Border, Color Fore) SelectionColors(bool active, bool focusedRow)
     {
-        if (Application.IsDarkModeEnabled)
+        if (ExplorerTheme.Dark)
             return !active ? (Color.FromArgb(0x3C, 0x3C, 0x3C), Color.FromArgb(0x3C, 0x3C, 0x3C), Color.Gainsboro)
                 : focusedRow ? (Color.FromArgb(0x50, 0x50, 0x50), Color.FromArgb(0xC3, 0xC3, 0xC3), Color.White)
                 : (Color.FromArgb(0x62, 0x62, 0x62), Color.FromArgb(0x60, 0xCD, 0xFF), Color.White);
@@ -79,7 +79,7 @@ internal sealed partial class MainForm
     /// <summary>Light mode: native themed header. Dark mode: WinForms skips header text coloring for owner-drawn lists, so draw it.</summary>
     void OnDrawColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
     {
-        if (!Application.IsDarkModeEnabled)
+        if (!ExplorerTheme.Dark)
         {
             e.DrawDefault = true;
             return;

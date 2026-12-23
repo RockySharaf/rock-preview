@@ -1,73 +1,63 @@
 using System.Text;
-using System.Xml;
-using System.Xml.Linq;
 using Anything.Core.Content.Extract;
+using Anything.Preview;
 
 namespace Anything.Tests.Content.Readers;
 
 /// <summary>
-/// The preview's Office renderers (OfficePreview.LoadPart) load parts into XDocument trees through OfficeXml.LoadTree: a
-/// part nested deeper than the guard allows is refused before any tree walk (XElement.Value recurses once per level and
-/// would overflow the stack), while real parts load as XDocument.Load loaded them (whitespace between elements left out,
-/// and no cap on the part's size).
+/// The preview's Office renderers (OfficePreview) read parts through the indexer's XML guards: a part nested deeper than
+/// the guard allows is refused before any tree walk (XElement.Value recurses once per level and would overflow the stack),
+/// while real parts read as XDocument.Load reads them (whitespace between elements left out).
 /// </summary>
-public class PreviewXmlGuardTests
+public sealed class PreviewXmlGuardTests : IDisposable
 {
-    static XDocument Load(string xml) => OfficeXml.LoadTree(new MemoryStream(Encoding.UTF8.GetBytes(xml)));
+    readonly Preview.TempFolder _dir = new();
+
+    public void Dispose() => _dir.Dispose();
+
+    List<string> Paragraphs(string body)
+    {
+        string path = _dir.File("letter.docx", OfficeFixtures.Docx(body: $"<w:document xmlns:w=\"{OfficeFixtures.W}\">{body}</w:document>"));
+        using var r = OfficePreview.RenderDocx(path, CancellationToken.None);
+        return r!.Document!.Select(b => b.Text).ToList();
+    }
+
+    static string Nested(string element, int levels, string inside)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < levels; i++) sb.Append('<').Append(element).Append('>');
+        sb.Append(inside);
+        for (int i = 0; i < levels; i++) sb.Append("</").Append(element).Append('>');
+        return sb.ToString();
+    }
 
     [Fact]
     public void A_part_nested_fifty_thousand_deep_is_refused_before_it_is_walked()
-    {
-        var sb = new StringBuilder("<w:document xmlns:w=\"urn:w\"><w:p><w:r><w:t>");
-        for (int i = 0; i < 50_000; i++) sb.Append("<w:t>");
-        sb.Append('x');
-        for (int i = 0; i < 50_000; i++) sb.Append("</w:t>");
-        sb.Append("</w:t></w:r></w:p></w:document>");
-        Assert.Throws<InvalidDataException>(() => Load(sb.ToString()));
-    }
+        => Assert.Throws<InvalidDataException>(() => Paragraphs($"<w:p><w:r>{Nested("w:t", 50_000, "x")}</w:r></w:p>"));
 
     [Fact]
     public void A_part_at_the_depth_limit_still_loads()
-    {
-        int depth = OfficeXml.MaxDepth - 2;
-        var xml = string.Concat(Enumerable.Repeat("<a>", depth)) + "deep" + string.Concat(Enumerable.Repeat("</a>", depth));
-        Assert.Equal("deep", Load(xml).Root!.Value);
-    }
+        => Assert.Equal(["deep"], Paragraphs($"<w:p><w:r>{Nested("w:sdt", OfficeXml.MaxDepth - 5, "<w:t>deep</w:t>")}</w:r></w:p>"));
 
     [Fact]
-    public void Whitespace_between_elements_is_left_out_as_XDocument_Load_left_it()
-    {
-        const string xml = "<r xmlns:w=\"urn:w\">\n  <w:p>\n    <w:t>One</w:t>\n    <w:t xml:space=\"preserve\"> two </w:t>\n  </w:p>\n</r>";
-        var guarded = Load(xml);
-        var plain = XDocument.Parse(xml, LoadOptions.None);
-        Assert.Equal(plain.Root!.Value, guarded.Root!.Value);
-        Assert.Equal("One two ", guarded.Root.Value);
-        Assert.Equal(plain.ToString(), guarded.ToString());
-    }
+    public void Whitespace_between_elements_is_left_out_as_XDocument_Load_leaves_it()
+        => Assert.Equal(["One two "], Paragraphs("\n  <w:p>\n    <w:t>One</w:t>\n    <w:t xml:space=\"preserve\"> two </w:t>\n  </w:p>\n"));
 
     [Fact]
-    public void A_part_past_the_indexers_64M_characters_still_loads_for_the_preview()
+    public void A_part_past_the_indexers_64M_characters_is_still_read_by_the_preview()
     {
-        // Shared strings of a large data export: one big string past 64M characters (the indexer's cap) in a valid part.
-        const int chars = (64 << 20) + 1024;
-        var head = Encoding.UTF8.GetBytes("<sst xmlns=\"urn:s\"><si><t>");
-        var tail = Encoding.UTF8.GetBytes("</t></si><si><t>last</t></si></sst>");
-        var bytes = new byte[head.Length + chars + tail.Length];
-        head.CopyTo(bytes, 0);
-        bytes.AsSpan(head.Length, chars).Fill((byte)'x');
-        tail.CopyTo(bytes, head.Length + chars);
-
-        var doc = OfficeXml.LoadTree(new MemoryStream(bytes));
-        XNamespace s = "urn:s";
-        var items = doc.Root!.Elements(s + "si").ToList();
-        Assert.Equal(2, items.Count);
-        Assert.Equal(chars, items[0].Value.Length);
-        Assert.Equal("last", items[1].Value);
-        // The indexer's reader keeps its cap.
-        Assert.Throws<XmlException>(() =>
-        {
-            using var r = OfficeXml.Create(new MemoryStream(bytes));
-            while (r.Read()) { }
-        });
+        // Shared strings of a large data export: one string past 64M characters (the indexer's cap) before the one shown.
+        const string names = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        string path = _dir.File("export.xlsx", Preview.PreviewFixtures.Zip(
+            ("xl/workbook.xml", w => w.Write($"<workbook xmlns=\"{names}\"><sheets><sheet name=\"S\"/></sheets></workbook>")),
+            ("xl/worksheets/sheet1.xml", w => w.Write($"<worksheet xmlns=\"{names}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>")),
+            ("xl/sharedStrings.xml", w =>
+            {
+                w.Write($"<sst xmlns=\"{names}\"><si><t>");
+                for (int i = 0; i <= 64 << 10; i++) w.Write(new string('x', 1024));
+                w.Write("</t></si><si><t>last</t></si></sst>");
+            })));
+        using var r = OfficePreview.RenderXlsx(path, CancellationToken.None);
+        Assert.Equal(["last"], Assert.Single(r!.Table!.Rows));
     }
 }

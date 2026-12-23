@@ -258,7 +258,7 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
     }
 
     /// <summary>The root of the volume that holds <paramref name="path"/> ("C:\", "C:\Mount\USB\"), or null.</summary>
-    static unsafe string? VolumeOf(string path)
+    internal static unsafe string? VolumeOf(string path)
     {
         const int size = 1024;
         char* buffer = stackalloc char[size];
@@ -707,20 +707,19 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
         ArgumentNullException.ThrowIfNull(filter);
         string root = RootIndexer.NormalizeRootName(folder);
         var rules = filter.WithoutAncestorsOf(root);
-        var queue = new Queue<string>();
-        queue.Enqueue(root);
+        var queue = new Queue<(string Path, bool InCloud)>();
+        queue.Enqueue((root, false));
         using var quiet = Drives.QuietErrors(); // no "Insert a disk" box for an emptied card reader
         int seen = 0;
         for (int visited = 0; queue.Count > 0 && visited < Math.Max(1, maxFolders); visited++)
         {
             ct.ThrowIfCancellationRequested();
-            string dir = queue.Dequeue();
+            var (dir, inCloud) = queue.Dequeue();
             Win32FindData data;
-            nint h = Native.FindFirstFileEx(Native.LongPath(dir + "\\*"), Native.FindExInfoBasic, &data, 0, 0, Native.FIND_FIRST_EX_LARGE_FETCH);
+            nint h = FolderScanner.OpenListing(dir, inCloud, &data, out int error);
             if (h == Native.InvalidHandle)
             {
                 // FILE_NOT_FOUND: an empty folder (or drive root). A subfolder that can't be read is skipped.
-                int error = Marshal.GetLastPInvokeError();
                 if (visited == 0 && error is not (Native.ERROR_FILE_NOT_FOUND or Native.ERROR_NO_MORE_FILES)) return null;
                 continue;
             }
@@ -742,7 +741,8 @@ public sealed partial class FolderListing : IDisposable, IIndexerHost
                         continue;
                     }
                     // Queued only while it will be looked in: this one, those queued and the next stay within the limit.
-                    if (deep && (attrs & FileAttributes.ReparsePoint) == 0 && visited + queue.Count + 1 < maxFolders) queue.Enqueue(path!);
+                    if (deep && !FolderScanner.IsLink(attrs, data.Reserved0) && visited + queue.Count + 1 < maxFolders)
+                        queue.Enqueue((path!, inCloud || FolderScanner.IsInCloud(attrs) || (attrs & FileAttributes.ReparsePoint) != 0));
                 }
                 while (Native.FindNextFile(h, &data));
             }

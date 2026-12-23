@@ -8,6 +8,8 @@ internal sealed class CommandLine
     public string? Path { get; set; }
     /// <summary>-select / File Explorer's /select,: open this item's folder with the item selected (wins over Path).</summary>
     public string? Select { get; set; }
+    /// <summary>-rshare: open RShare with these files and folders on the phone's list (none: just open it); null = not given.</summary>
+    public IReadOnlyList<string>? RShare { get; set; }
     public bool Startup { get; set; }
     public bool NewWindow { get; set; }
     public bool Admin { get; set; }
@@ -32,6 +34,11 @@ internal sealed class CommandLine
                 if (select is not null) c.Select = FullPath(select);
                 continue;
             }
+            if (Anything.Core.Phone.PhoneCommand.TryRead(args, ref i, out var share))
+            {
+                c.RShare = [.. share.Select(path => FullPath(path.Replace('/', '\\')))]; // typed with slashes, it is on the disk all the same
+                continue;
+            }
             string key = a.TrimStart('-', '/').ToLowerInvariant();
             if (a.Length == 0 || (a[0] != '-' && a[0] != '/'))
             {
@@ -47,7 +54,7 @@ internal sealed class CommandLine
                     break;
                 case "path":
                 case "browse":
-                    if (i + 1 < args.Count) c.Path = RepairQuotedPath(args[++i]);
+                    if (i + 1 < args.Count) c.Path = Anything.Core.AddressCommand.Backslashes(RepairQuotedPath(args[++i]));
                     break;
                 case "explorer": c.Explorer = true; break;
                 case "startup": c.Startup = true; break;
@@ -76,6 +83,7 @@ internal sealed class CommandLine
         if (NewWindow) l.Add("-newwindow");
         if (Explorer) l.Add("-explorer");
         if (Exit) l.Add("-exit");
+        if (RShare is not null) { l.Add(Anything.Core.Phone.PhoneCommand.Switch); l.AddRange(RShare); }
         if (includeAdmin && Admin) l.Add("-admin");
         return l;
     }

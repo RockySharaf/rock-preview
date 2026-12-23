@@ -76,6 +76,53 @@ public class PriorityTests
         Assert.False(q.TryDequeueNetwork(s => s == "unc:fast", out _, out _, out _));
         Assert.True(q.HasNetwork("unc:slow"));
     }
+
+    [Fact]
+    public void The_queue_knows_how_many_files_wait_on_each_share()
+    {
+        var q = new WorkQueue();
+        q.Enqueue(1, WorkQueue.Priority(WorkQueue.Newest, 1), null);
+        for (int i = 10; i < 15; i++) q.Enqueue(i, WorkQueue.Priority(WorkQueue.Newest, i), "unc:a");
+        q.Enqueue(20, WorkQueue.Priority(WorkQueue.Newest, 1), "unc:b");
+        q.Enqueue(12, WorkQueue.Priority(WorkQueue.Opened, 1), "unc:a"); // queued already: moved up, counted once
+        Assert.Equal((1, 6, 7), (q.LocalCount, q.NetworkCount, q.Count));
+        Assert.Equal(5, q.NetworkCountOn(s => s == "unc:a"));
+        Assert.Equal(["unc:a", "unc:b"], q.Shares);
+
+        Assert.True(q.Remove(20));
+        Assert.False(q.Remove(20));
+        Assert.False(q.HasNetwork("unc:b")); // its last file left, though its place in line is still there
+        Assert.Equal(["unc:a"], q.Shares);
+        Assert.False(q.TryDequeueNetwork(s => s == "unc:b", out _, out _, out _));
+        Assert.True(q.TryDequeueNetwork(_ => true, out int first, out _, out _));
+        Assert.Equal((12, 4), (first, q.NetworkCount));
+
+        var remap = Enumerable.Range(0, 30).Select(i => i == 11 ? -1 : i > 11 ? i - 1 : i).ToArray();
+        q.Remap(remap);
+        Assert.Equal((1, 3), (q.LocalCount, q.NetworkCountOn(s => s == "unc:a")));
+        Assert.False(q.Contains(11)); // removed; 12, read above, would have become it
+        var left = new List<int>();
+        while (q.TryDequeueNetwork(_ => true, out int id, out _, out _)) left.Add(id);
+        Assert.Equal([13, 12, 10], left);
+        q.Clear();
+        Assert.Equal(0, q.Count);
+        Assert.Empty(q.Shares);
+    }
+
+    [Fact]
+    public void Ids_are_taken_in_portions_and_follow_a_compact()
+    {
+        var ids = new IdSet();
+        foreach (int id in new[] { 5, 700, 64, 63, 5, -1 }) ids.Add(id);
+        Assert.Equal(4, ids.Count);
+        ids.Remap([.. Enumerable.Range(0, 701).Select(i => i == 64 ? -1 : i * 2)]);
+        Assert.Equal(3, ids.Count);
+        Assert.Equal([10, 126], ids.Take(2));
+        Assert.True(ids.Contains(1400));
+        Assert.Equal([1400], ids.Take(100));
+        Assert.Equal(0, ids.Count);
+        Assert.False(ids.Remove(1400));
+    }
 }
 
 public class PauseTests

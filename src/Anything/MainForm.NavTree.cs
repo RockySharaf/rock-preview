@@ -92,7 +92,7 @@ internal sealed partial class MainForm
             t.RefreshRoots();
         }
         LayoutNavParts();
-        SyncNavTree();
+        SyncNavTree(_explorer.CurrentIdList);
     }
 
     /// <summary>Quick access as tall as its rows (up to half the pane), or folded under its header.</summary>
@@ -126,7 +126,7 @@ internal sealed partial class MainForm
     /// </summary>
     (NavigationTree Tree, long Ticks)? _navClick;
 
-    partial void SyncNavTreeCore(string location)
+    partial void SyncNavTreeCore(string location, byte[]? idList)
     {
         if (_navClick is { } click && Environment.TickCount64 - click.Ticks < 5000)
         {
@@ -139,8 +139,8 @@ internal sealed partial class MainForm
         // Already highlighted in one part (it was clicked there): the other part lets go of its own.
         if (Same(_pinTree.SelectedParsingName)) { _tree.ClearHighlight(); return; }
         if (Same(_tree.SelectedParsingName)) { _pinTree.ClearHighlight(); return; }
-        _tree.SelectFolder(location);
-        _pinTree.SelectFolder(location);
+        _tree.SelectFolder(location, idList);
+        _pinTree.SelectFolder(location, idList);
     }
 
     /// <summary>"Quick access" above its part of the pane, with a chevron: a click folds it away or brings it back.</summary>

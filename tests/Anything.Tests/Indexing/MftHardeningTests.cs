@@ -242,11 +242,26 @@ public sealed class MftHardeningTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(attrLength.AsSpan(first + 4), 0xFFFF_FFF0);
         Assert.True(MftRecordParser.Parse(attrLength, 20, r));
         Assert.Empty(r.FileNames);
+        BinaryPrimitives.WriteUInt32LittleEndian(attrLength.AsSpan(first + 4), 0x7FFF_FFF0); // past int.MaxValue with its offset
+        Assert.True(MftRecordParser.Parse(attrLength, 20, r));
+        Assert.Empty(r.FileNames);
 
         var valueLength = Record(1024, InUse, 0, FileName(5, "a.txt", FileNameNamespace.Win32));
         BinaryPrimitives.WriteUInt32LittleEndian(valueLength.AsSpan(first + 0x10), 0x7FFF_FFFF);
         Assert.True(MftRecordParser.Parse(valueLength, 20, r));
         Assert.Empty(r.FileNames);
+        BinaryPrimitives.WriteUInt32LittleEndian(valueLength.AsSpan(first + 0x10), 0xFFFF_FFF0); // negative as an int
+        Assert.True(MftRecordParser.Parse(valueLength, 20, r));
+        Assert.Empty(r.FileNames);
+
+        var shortData = new byte[16]; // a $DATA attribute that ends before its size
+        BinaryPrimitives.WriteUInt32LittleEndian(shortData, MftRecordParser.AttrData);
+        BinaryPrimitives.WriteUInt32LittleEndian(shortData.AsSpan(4), 16);
+        var dataHeader = Record(1024, InUse, 0, FileName(5, "a.txt", FileNameNamespace.Win32), shortData);
+        BinaryPrimitives.WriteUInt32LittleEndian(dataHeader.AsSpan(0x18), (uint)(first + FileName(5, "a.txt", FileNameNamespace.Win32).Length + 16));
+        Assert.True(MftRecordParser.Parse(dataHeader, 20, r));
+        Assert.Equal("a.txt", Assert.Single(r.FileNames).Name);
+        Assert.False(r.HasData);
 
         var nameLength = Record(1024, InUse, 0, FileName(5, "a.txt", FileNameNamespace.Win32));
         int valueOfs = BinaryPrimitives.ReadUInt16LittleEndian(nameLength.AsSpan(first + 0x14));

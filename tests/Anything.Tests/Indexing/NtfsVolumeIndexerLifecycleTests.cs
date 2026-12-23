@@ -13,16 +13,20 @@ namespace Anything.Tests.Indexing;
 /// </summary>
 public sealed class NtfsVolumeIndexerLifecycleTests
 {
-    sealed class Host : IIndexerHost
+    internal sealed class Host : IIndexerHost
     {
+        public int Rescans, Lost;
+        /// <summary>Called each time a name is about to be looked up in the exclusions.</summary>
+        public Action? FilterAsked;
         public FileIndex Index { get; } = new();
-        public ExclusionFilter Filter => ExclusionFilter.None;
+        public ExclusionFilter Filter { get { FilterAsked?.Invoke(); return ExclusionFilter.None; } }
         public void MarkChanged() { }
-        public void RequestRescan(RootIndexer root, string reason) { }
+        public void RequestRescan(RootIndexer root, string reason) => Interlocked.Increment(ref Rescans);
+        public void DriveLost(RootIndexer root) => Interlocked.Increment(ref Lost);
         public void ReportProgress(RootIndexer root, long objects) { }
     }
 
-    sealed unsafe class FakeVolume(string kind = "local") : IVolumeSource
+    internal sealed unsafe class FakeVolume(string kind = "local") : IVolumeSource
     {
         public Func<CancellationToken, VolumeRecords> Records = _ => Sample();
         public bool ThrowDisposedOnJournalRead;
@@ -31,14 +35,20 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         /// <summary>Journal records the next read returns (then <see cref="PendingNextUsn"/>), and where reads started.</summary>
         public byte[]? PendingJournal;
         public long PendingNextUsn;
+        /// <summary>Asked first at every read (its number): the records to return, null for the rest of this method.</summary>
+        public Func<int, byte[]?>? Journal;
+        public volatile int JournalError;
+        /// <summary>Asked at every read (its number), when set: the error it gives, 0 for none.</summary>
+        public Func<int, int>? JournalErrors;
+        public volatile bool NoJournal;
         public readonly List<(ulong JournalId, long Start)> JournalStarts = [];
 
         public string Kind => kind;
 
         public bool TryQueryJournal(bool create, out UsnJournalInfo info)
         {
-            info = new UsnJournalInfo(7, 0, 100, 0, long.MaxValue, 1 << 20, 1 << 16);
-            return true;
+            info = NoJournal ? default : new UsnJournalInfo(7, 0, 100, 0, long.MaxValue, 1 << 20, 1 << 16);
+            return !NoJournal;
         }
 
         public VolumeRecords ReadRecords(long highUsn, CancellationToken ct, Action<int> progress, out string method)
@@ -50,13 +60,14 @@ public sealed class NtfsVolumeIndexerLifecycleTests
 
         public int ReadJournal(ulong journalId, long start, byte* buffer, int size)
         {
-            Interlocked.Increment(ref JournalReads);
+            int read = Interlocked.Increment(ref JournalReads);
             if (ThrowDisposedOnJournalRead || Disposed) throw new ObjectDisposedException("volume");
             lock (JournalStarts) JournalStarts.Add((journalId, start));
-            var pending = Interlocked.Exchange(ref PendingJournal, null);
+            if ((JournalErrors?.Invoke(read) ?? JournalError) is var error and not 0) return -error;
+            var pending = Journal?.Invoke(read) ?? Interlocked.Exchange(ref PendingJournal, null);
             if (pending != null)
             {
-                *(long*)buffer = PendingNextUsn;
+                *(long*)buffer = Journal != null ? start + 1 : PendingNextUsn;
                 pending.CopyTo(new Span<byte>(buffer + 8, size - 8));
                 return 8 + pending.Length;
             }
@@ -207,7 +218,265 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         Assert.False(source.Disposed);
     }
 
-    static byte[] UsnRecordBytes(long record, long parent, long usn, string name, UsnReason reason)
+    [Fact]
+    public void A_journal_lost_right_after_a_scan_brings_a_rescan_later_not_none()
+    {
+        var host = new Host();
+        var volume = new FakeVolume { JournalError = Native.ERROR_JOURNAL_ENTRY_DELETED };
+        using var root = new NtfsVolumeIndexer(host, "T:", volume);
+
+        long Minutes()
+        {
+            // As the manager does: scan, then forget the last retry, then follow the journal.
+            root.Scan(CancellationToken.None);
+            Assert.Null(root.Detail);
+            root.RetryAtTicks = 0;
+            long from = Environment.TickCount64;
+            root.StartMonitoring();
+            Assert.True(WaitFor(() => root.RetryAtTicks != 0), "the drive would never be read again");
+            Assert.NotNull(root.Detail); // Settings says why new files don't show
+            return (long)Math.Round((root.RetryAtTicks - from) / 60_000.0);
+        }
+
+        // Later and later: a drive that changes faster than its journal holds isn't scanned without end.
+        Assert.Equal([1, 2, 4, 8, 16, 32, 60, 60], Enumerable.Range(0, 8).Select(_ => Minutes()));
+        Assert.Equal(0, host.Rescans);
+
+        volume.JournalError = 0;
+        root.Scan(CancellationToken.None);
+        root.RetryAtTicks = 0;
+        volume.PendingNextUsn = 180;
+        volume.PendingJournal = UsnRecordBytes(30, VolumeRecords.RootRecord, 100, "b.txt", UsnReason.FileCreate | UsnReason.Close);
+        root.StartMonitoring();
+        Assert.True(WaitFor(() => Paths(host.Index).Contains(@"T:\b.txt")), "the journal isn't followed again");
+        Assert.Equal(0, root.RetryAtTicks);
+        Assert.Null(root.Detail);
+    }
+
+    [Fact]
+    public void A_drive_without_a_journal_at_its_scan_is_read_again()
+    {
+        var host = new Host();
+        var volume = new FakeVolume { NoJournal = true };
+        using var root = new NtfsVolumeIndexer(host, "T:", volume);
+        root.Scan(CancellationToken.None);
+        root.StartMonitoring();
+        Assert.InRange(root.RetryAtTicks - Environment.TickCount64, 30_000, 60_000);
+        Assert.NotNull(root.Detail);
+        Assert.Equal(RootStatus.Ready, root.Status); // what the scan found is searchable
+    }
+
+    [Fact]
+    public void A_journal_lost_after_it_was_followed_for_a_while_brings_a_rescan_at_once()
+    {
+        var host = new Host();
+        int id = host.Index.AddRoot("T:");
+        using var root = new NtfsVolumeIndexer(host, "T:", new FakeVolume { JournalError = Native.ERROR_JOURNAL_ENTRY_DELETED });
+        Assert.True(root.AttachLoaded(new LoadedRoot { RootId = id, Path = "T:", Kind = RootKind.Ntfs, Ids = [id], Frns = [VolumeRecords.RootRecord], JournalId = 7, NextUsn = 100 }));
+        root.StartMonitoring();
+        Assert.True(WaitFor(() => Volatile.Read(ref host.Rescans) == 1));
+        Assert.Equal(0, root.RetryAtTicks);
+    }
+
+    // ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_FILE_INVALID, ERROR_NO_SUCH_DEVICE
+    [Theory]
+    [InlineData(1167)]
+    [InlineData(31)]
+    [InlineData(1006)]
+    [InlineData(433)]
+    public void A_drive_that_stopped_answering_is_given_back_to_be_opened_anew(int error)
+    {
+        var host = new Host();
+        var volume = new FakeVolume { JournalErrors = read => read > 2 ? error : 0 };
+        using var root = new NtfsVolumeIndexer(host, "T:", volume) { ReadAgainMs = 1 };
+        root.Scan(CancellationToken.None);
+        root.StartMonitoring();
+        Assert.True(WaitFor(() => Volatile.Read(ref host.Lost) == 1), "nobody was told, and its new files would never show");
+        Thread.Sleep(100);
+        Assert.Equal((1, 6, 0), (host.Lost, volume.JournalReads, host.Rescans)); // told once, and not asked any more
+        Assert.Equal(RootStatus.Ready, root.Status); // what is known of it stays searchable until then
+    }
+
+    [Theory]
+    [InlineData(1167, false)] // it answers again before the fourth try
+    [InlineData(109, true)]   // the service stopped: every read asks for it again
+    public void A_drive_that_is_only_away_for_a_moment_is_followed_on(int error, bool always)
+    {
+        var host = new Host();
+        var volume = new FakeVolume { JournalErrors = read => always ? read < 40 ? error : 0 : read % 4 != 0 && read < 40 ? error : 0 };
+        using var root = new NtfsVolumeIndexer(host, "T:", volume) { ReadAgainMs = 1 };
+        root.Scan(CancellationToken.None);
+        root.StartMonitoring();
+        Assert.True(WaitFor(() => Volatile.Read(ref volume.JournalReads) > 41));
+        Assert.Equal((0, 0), (host.Lost, host.Rescans));
+    }
+
+    [Fact]
+    public void A_scan_that_fails_every_time_is_tried_less_and_less_often()
+    {
+        var volume = new FakeVolume { Records = _ => throw new InvalidDataException("invalid link count") };
+        using var root = new NtfsVolumeIndexer(new Host(), "T:", volume);
+        var minutes = new List<long>();
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.Throws<InvalidDataException>(() => root.Scan(CancellationToken.None));
+            long from = Environment.TickCount64;
+            root.RetryAtTicks = from + 120_000; // the manager's
+            root.StartMonitoring();
+            minutes.Add((long)Math.Round((root.RetryAtTicks - from) / 60_000.0));
+        }
+        Assert.Equal([2, 2, 4, 8, 16, 32, 60, 60], minutes);
+    }
+
+    [Fact]
+    public void A_folder_that_left_the_index_and_came_back_takes_new_and_renamed_files_again()
+    {
+        const long Gone = 900; // a folder that isn't indexed, like the Recycle Bin
+        string dir = Directory.CreateTempSubdirectory("rp-back-").FullName;
+        try
+        {
+            Write(Path.Combine(dir, "Proj", "src", "a.txt"));
+            var host = new Host();
+            var volume = new FakeVolume { Records = _ => { var r = new VolumeRecords(); r.EnsureRoot(); return r; } };
+            using var root = new NtfsVolumeIndexer(host, dir, volume);
+            root.Scan(CancellationToken.None);
+            const FileAttributes Folder = FileAttributes.Directory;
+            byte[] Move(long from, string old, long to, string name) =>
+            [
+                .. UsnRecordBytes(50, from, 100, old, UsnReason.RenameOldName, Folder),
+                .. UsnRecordBytes(50, to, 101, name, UsnReason.RenameNewName | UsnReason.Close, Folder),
+            ];
+            long src = -1, a = -1;
+            volume.Journal = read =>
+            {
+                switch (read)
+                {
+                    case 1: return Move(Gone, "$R1", VolumeRecords.RootRecord, "Proj");
+                    case 2:
+                        // The records Windows really gave what is in the folder, as the first return read them.
+                        var records = root.BuildIdToFrn(host.Index.Count)!;
+                        for (int id = 0; id < host.Index.Count; id++)
+                            if (host.Index.Name(id) == "src") src = records[id];
+                            else if (host.Index.Name(id) == "a.txt") a = records[id];
+                        return Move(VolumeRecords.RootRecord, "Proj", Gone, "$R1");
+                    case 3: return Move(Gone, "$R1", VolumeRecords.RootRecord, "Proj");
+                    case 4:
+                        return
+                        [
+                            .. UsnRecordBytes(1L << 24, src, 104, "new.txt", UsnReason.FileCreate | UsnReason.Close),
+                            .. UsnRecordBytes(a, src, 105, "a.txt", UsnReason.RenameOldName),
+                            .. UsnRecordBytes(a, src, 106, "b.txt", UsnReason.RenameNewName | UsnReason.Close),
+                        ];
+                    default: return null;
+                }
+            };
+            root.StartMonitoring();
+            Assert.True(WaitFor(() => Volatile.Read(ref volume.JournalReads) > 5));
+            Assert.Equal(Expected(dir, "Proj", @"Proj\src", @"Proj\src\b.txt", @"Proj\src\new.txt"), Paths(host.Index));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void An_eject_doesnt_wait_for_a_big_folder_that_was_moved_in_and_the_folder_is_added_whole_later()
+    {
+        string dir = Directory.CreateTempSubdirectory("rp-stop-").FullName;
+        try
+        {
+            var files = Enumerable.Range(10, 40).Select(i => $@"Moved\{i}.txt").ToArray();
+            foreach (string f in files) Write(Path.Combine(dir, f));
+            var movedOut = UsnRecordBytes(50, 900, 140, "$R1", UsnReason.RenameOldName, FileAttributes.Directory);
+            var movedIn = UsnRecordBytes(50, VolumeRecords.RootRecord, 150, "Moved", UsnReason.RenameNewName | UsnReason.Close, FileAttributes.Directory);
+            var host = new Host();
+            var volume = new FakeVolume
+            {
+                Records = _ => { var r = new VolumeRecords(); r.EnsureRoot(); return r; },
+                Journal = read => read == 1 ? [.. movedOut, .. movedIn] : null,
+            };
+            using var root = new NtfsVolumeIndexer(host, dir, volume);
+            root.Scan(CancellationToken.None);
+            int asked = 0;
+            Thread? stop = null;
+            host.FilterAsked = () =>
+            {
+                if (++asked != 5) return;
+                stop = new Thread(root.StopMonitoring); // Windows asks for the drive while the folder is being added
+                stop.Start();
+                Thread.Sleep(500);
+            };
+            root.StartMonitoring();
+            Assert.True(WaitFor(() => Volatile.Read(ref stop) != null));
+            Assert.True(stop!.Join(10_000));
+            Assert.Equal(5, asked);
+            Assert.Equal(Expected(dir), Paths(host.Index)); // nothing rather than a part of it
+            Assert.Equal((7UL, 150L), root.JournalPosition);
+
+            // The eject didn't happen: the journal is read on from the record it stopped at.
+            host.FilterAsked = null;
+            byte[]? rest = movedIn;
+            volume.Journal = _ => Interlocked.Exchange(ref rest, null);
+            root.StartMonitoring();
+            Assert.True(WaitFor(() => host.Index.LiveCount == files.Length + 2), $"{host.Index.LiveCount} entries");
+            Assert.Equal(Expected(dir, ["Moved", .. files]), Paths(host.Index));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    /// <summary>
+    /// Sizes are read by path a moment after a change, while the journal may still have to tell of a rename (Word saves
+    /// under a temporary name; catching up at startup can take a while).
+    /// </summary>
+    [Theory]
+    [InlineData(false)] // the file itself
+    [InlineData(true)] // the folder it is in
+    public void A_file_written_just_before_a_rename_gets_its_size(bool folder)
+    {
+        string dir = Directory.CreateTempSubdirectory("rp-size-").FullName;
+        try
+        {
+            string now = folder ? @"New name\x.txt" : "report.docx";
+            Write(Path.Combine(dir, now), "12345");
+            var host = new Host();
+            var volume = new FakeVolume
+            {
+                Records = _ =>
+                {
+                    var r = new VolumeRecords();
+                    r.EnsureRoot();
+                    if (folder) r.SetFromUsn(40, VolumeRecords.RootRecord, "Old name", FileAttributes.Directory);
+                    return r;
+                },
+                Journal = read =>
+                {
+                    if (read == 1)
+                        return folder ? UsnRecordBytes(41, 40, 100, "x.txt", UsnReason.FileCreate | UsnReason.Close)
+                            : UsnRecordBytes(41, VolumeRecords.RootRecord, 100, "~WRD0004.tmp", UsnReason.FileCreate | UsnReason.Close);
+                    if (read != 2) return null;
+                    Thread.Sleep(900); // the size is looked for under the old name meanwhile
+                    return folder
+                        ?
+                        [
+                            .. UsnRecordBytes(40, VolumeRecords.RootRecord, 101, "Old name", UsnReason.RenameOldName, FileAttributes.Directory),
+                            .. UsnRecordBytes(40, VolumeRecords.RootRecord, 102, "New name", UsnReason.RenameNewName | UsnReason.Close, FileAttributes.Directory),
+                        ]
+                        :
+                        [
+                            .. UsnRecordBytes(41, VolumeRecords.RootRecord, 101, "~WRD0004.tmp", UsnReason.RenameOldName),
+                            .. UsnRecordBytes(41, VolumeRecords.RootRecord, 102, "report.docx", UsnReason.RenameNewName | UsnReason.Close),
+                        ];
+                },
+            };
+            using var root = new NtfsVolumeIndexer(host, dir, volume);
+            root.Scan(CancellationToken.None);
+            root.StartMonitoring();
+            int Id() => Enumerable.Range(0, host.Index.Count).FirstOrDefault(i => host.Index.IsAlive(i) && host.Index.GetFullPath(i).EndsWith(@"\" + now), -1);
+            Assert.True(WaitFor(() => Id() >= 0), "the rename was never applied");
+            Assert.True(WaitFor(() => host.Index.Size(Id()) == 5), $"{host.Index.Size(Id())} bytes");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    internal static byte[] UsnRecordBytes(long record, long parent, long usn, string name, UsnReason reason, FileAttributes attributes = FileAttributes.Archive)
     {
         int len = (0x3C + name.Length * 2 + 7) & ~7;
         var b = new byte[len];
@@ -218,7 +487,7 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         BitConverter.GetBytes(usn).CopyTo(b, 24);
         BitConverter.GetBytes(0L).CopyTo(b, 32);
         BitConverter.GetBytes((uint)reason).CopyTo(b, 40);
-        BitConverter.GetBytes((uint)FileAttributes.Archive).CopyTo(b, 52);
+        BitConverter.GetBytes((uint)attributes).CopyTo(b, 52);
         BitConverter.GetBytes((ushort)(name.Length * 2)).CopyTo(b, 56);
         BitConverter.GetBytes((ushort)0x3C).CopyTo(b, 58);
         System.Text.Encoding.Unicode.GetBytes(name).CopyTo(b, 0x3C);

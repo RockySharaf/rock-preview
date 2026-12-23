@@ -12,6 +12,9 @@ internal sealed class SortOrderCache(SortKey key)
 {
     public SortKey Key { get; } = key;
 
+    /// <summary>When a search last used it (TickCount64), for the engine to let unused orders go.</summary>
+    public long LastUsed { get; set; }
+
     // The index the order was built from: one engine can search several, and ids mean nothing in another one,
     // even one at the same generation and change log position. Weak, so a closed tab's index isn't kept alive by it.
     WeakReference<FileIndex>? _index;

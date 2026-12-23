@@ -211,6 +211,55 @@ public class SortOrderCacheTests
     }
 
     [Fact]
+    public void Two_windows_sorted_differently_keep_an_order_each_through_every_change()
+    {
+        var index = BuildIndex(8);
+        var engine = new SearchEngine { SortCacheThreshold = 0 };
+        var rnd = new Random(9);
+        for (int round = 0; round < 12; round++)
+        {
+            foreach (var (key, desc) in new[] { (SortKey.DateModified, true), (SortKey.Name, false) })
+            {
+                Assert.Equal(Classic(index, "", key, desc), engine.Search(index, "", new SearchOptions(), key, desc, CancellationToken.None).Ids);
+                Assert.Equal(key, engine.PresortedKey);
+            }
+            Assert.Equal([SortKey.Name, SortKey.DateModified], engine.PresortedKeys); // neither pushed the other out
+            index.Add($"new{round}.txt", index.Parent(index.Count - 1), FileAttributes.Archive, 1, rnd.Next(1, 1000), 1, 1);
+        }
+        // The last few keys only: an order costs memory.
+        engine.Search(index, "", new SearchOptions(), SortKey.Size, false, CancellationToken.None);
+        engine.Search(index, "", new SearchOptions(), SortKey.Name, false, CancellationToken.None);
+        engine.Search(index, "", new SearchOptions(), SortKey.Extension, false, CancellationToken.None);
+        Assert.Equal([SortKey.Extension, SortKey.Name, SortKey.Size], engine.PresortedKeys);
+    }
+
+    [Fact]
+    public void Orders_no_search_uses_any_more_are_let_go_but_never_the_latest()
+    {
+        var index = BuildIndex(10);
+        var engine = new SearchEngine { SortCacheThreshold = 0, OrderIdleMs = 50 };
+        engine.Search(index, "", new SearchOptions(), SortKey.Size, false, CancellationToken.None);
+        engine.Search(index, "", new SearchOptions(), SortKey.Name, false, CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => engine.PresortedKeys.Length == 1, 30_000), "the unused order was kept");
+        Assert.Equal(SortKey.Name, engine.PresortedKey);
+        Assert.Equal(Classic(index, "", SortKey.Size, true), engine.Search(index, "", new SearchOptions(), SortKey.Size, true, CancellationToken.None).Ids);
+    }
+
+    [Fact]
+    public void Sorting_a_short_result_stops_when_the_search_is_cancelled()
+    {
+        // Date accessed read from the disk for each of thousands of results takes minutes on a share: a new search must end it.
+        var index = BuildIndex(11);
+        int[] ids = Enumerable.Range(0, 500).Where(index.IsAlive).ToArray();
+        foreach (var key in Keys)
+        {
+            var ctx = new SearchContext(index, new FolderPathCache(index), DateTime.Now) { NeedRuns = true };
+            ctx.Prepare(CancellationToken.None);
+            Assert.ThrowsAny<OperationCanceledException>(() => ResultSorter.Sort(index, ctx, (int[])ids.Clone(), key, false, new CancellationToken(true)));
+        }
+    }
+
+    [Fact]
     public void A_new_sort_key_with_many_results_builds_the_order_so_later_searches_only_filter_it()
     {
         // Sorting a big result directly on every keystroke and refresh would cost more than building the order once.

@@ -54,10 +54,21 @@ public sealed class FileIndex
     public long Version => Interlocked.Read(ref _version);
 
     /// <summary>
-    /// Incremented by <see cref="Compact"/>, which renumbers ids. Ids obtained under an older generation must not be
-    /// used to read entries; views re-query instead.
+    /// Incremented by <see cref="Compact"/>, which renumbers ids, before it moves the first entry. Ids obtained under an
+    /// older generation must not be used to read entries; views re-query instead.
     /// </summary>
     public long Generation => Interlocked.Read(ref _generation);
+
+    /// <summary>
+    /// Whether ids from <paramref name="generation"/> meant the same entries all the while until now. For whoever reads
+    /// entries without <see cref="Lock"/>, asked after the reading: a <see cref="Compact"/> can start in the middle of it,
+    /// and what was read since may belong to other files.
+    /// </summary>
+    public bool StillAt(long generation)
+    {
+        Interlocked.MemoryBarrier(); // none of those reads may happen after the look at the generation
+        return Generation == generation;
+    }
 
     /// <summary>
     /// Incremented when a folder is renamed or moved, which changes the path of everything below it without touching
@@ -279,8 +290,10 @@ public sealed class FileIndex
         _parent[id] = parent;
     }
 
-    // Grow by 50% (not 100%) once large: big indexes would otherwise carry up to 2x unused capacity.
-    void Grow() => Resize(_names.Length < 1 << 20 ? _names.Length * 2 : _names.Length + _names.Length / 2);
+    // Less the larger it is: with 8 million files, half as much again would be 170 MB of room for nothing.
+    void Grow() => Resize(GrownFrom(_names.Length));
+
+    internal static int GrownFrom(int length) => length < 1 << 20 ? length * 2 : length + (length < 1 << 22 ? length / 2 : length / 8);
 
     /// <summary>Marks an entry and (if it is a folder) all of its descendants as removed.</summary>
     public void Remove(int id)
@@ -289,50 +302,131 @@ public sealed class FileIndex
         try
         {
             if (!IsAliveNoCheck(id)) return;
-            int parent = _parent[id];
-            if ((uint)parent < (uint)_count && _kids[parent] > 0) _kids[parent]--;
-            if (_folderSizes) AddToAncestors(parent, -FolderSizeShare(id));
-            if ((_attrs[id] & FileAttributes.Directory) == 0 || _kids[id] == 0)
-            {
-                // A file, or a folder with nothing in it: just this entry.
-                _alive[id] = false;
-                _names[id] = null!; // release the name now; the slot itself is reclaimed by Compact
-                _liveCount--;
-                Touch(id);
-                _recent?.TryRemove(id, out _);
-            }
-            else
-            {
-                // One linear pass: resolve each entry's ancestry once, memoizing per slot
-                // (0 = unknown, 1 = inside the removed subtree, 2 = outside).
-                var state = new byte[_count];
-                state[id] = 1;
-                var chain = new List<int>(64);
-                for (int i = 0; i < _count; i++)
-                {
-                    if (state[i] != 0) continue;
-                    chain.Clear();
-                    int cur = i;
-                    byte verdict = 2;
-                    while (cur != NoParent && (uint)cur < (uint)_count)
-                    {
-                        if (state[cur] != 0) { verdict = state[cur]; break; }
-                        chain.Add(cur);
-                        if (chain.Count > 4096) break; // corrupt parent cycle: treat as outside
-                        cur = _parent[cur];
-                    }
-                    foreach (int c in chain) state[c] = verdict;
-                }
-                for (int i = 0; i < _count; i++)
-                    if (state[i] == 1 && _alive[i]) { _alive[i] = false; _names[i] = null!; _liveCount--; Touch(i); }
-                if (_recent is { IsEmpty: false } recent)
-                    foreach (int key in recent.Keys)
-                        if (!IsAliveNoCheck(key)) recent.TryRemove(key, out _);
-            }
+            if (IsLeaf(id)) RemoveLeaf(id);
+            else RemoveTrees([id]);
             Interlocked.Increment(ref _version);
         }
         finally { Lock.ExitWriteLock(); }
         RaiseChanged();
+    }
+
+    /// <summary>
+    /// Removes many entries, with everything below the folders among them, in one pass over the index at most: a folder
+    /// with something in it costs <see cref="Remove(int)"/> a pass of its own.
+    /// </summary>
+    internal void Remove(IReadOnlyCollection<int> ids)
+    {
+        if (ids.Count == 0) return;
+        Lock.EnterWriteLock();
+        try
+        {
+            bool any = false;
+            HashSet<int>? trees = null;
+            foreach (int id in ids)
+            {
+                if (!IsAliveNoCheck(id)) continue;
+                any = true;
+                if (IsLeaf(id)) RemoveLeaf(id);
+                else (trees ??= []).Add(id);
+            }
+            if (trees != null) RemoveTrees(trees);
+            if (!any) return;
+            Interlocked.Increment(ref _version);
+        }
+        finally { Lock.ExitWriteLock(); }
+        RaiseChanged();
+    }
+
+    /// <summary>A file, or a folder with nothing in it.</summary>
+    bool IsLeaf(int id) => (_attrs[id] & FileAttributes.Directory) == 0 || _kids[id] == 0;
+
+    /// <summary>Takes an entry out of its parent's count and of the sizes of the folders above it (caller holds the write lock).</summary>
+    void Detach(int id)
+    {
+        int parent = _parent[id];
+        if ((uint)parent < (uint)_count && _kids[parent] > 0) _kids[parent]--;
+        if (_folderSizes) AddToAncestors(parent, -FolderSizeShare(id));
+    }
+
+    void RemoveLeaf(int id)
+    {
+        Detach(id);
+        _alive[id] = false;
+        _names[id] = null!; // release the name now; the slot itself is reclaimed by Compact
+        _liveCount--;
+        Touch(id);
+        _recent?.TryRemove(id, out _);
+    }
+
+    void RemoveTrees(IReadOnlyCollection<int> tops)
+    {
+        // One linear pass: resolve each entry's ancestry once, memoizing per slot
+        // (0 = unknown, 1 = inside a removed subtree, 2 = outside).
+        var state = new byte[_count];
+        foreach (int top in tops) state[top] = 1;
+        foreach (int top in tops)
+        {
+            // One below another of them goes with it, and is in that one's size already.
+            bool below = false;
+            for (int cur = _parent[top], guard = 0; (uint)cur < (uint)_count && guard < 4096; cur = _parent[cur], guard++)
+                if (state[cur] == 1) { below = true; break; }
+            if (!below) Detach(top);
+        }
+        var chain = new List<int>(64);
+        for (int i = 0; i < _count; i++)
+        {
+            if (state[i] != 0) continue;
+            chain.Clear();
+            int cur = i;
+            byte verdict = 2;
+            while (cur != NoParent && (uint)cur < (uint)_count)
+            {
+                if (state[cur] != 0) { verdict = state[cur]; break; }
+                chain.Add(cur);
+                if (chain.Count > 4096) break; // corrupt parent cycle: treat as outside
+                cur = _parent[cur];
+            }
+            foreach (int c in chain) state[c] = verdict;
+        }
+        for (int i = 0; i < _count; i++)
+            if (state[i] == 1 && _alive[i]) { _alive[i] = false; _names[i] = null!; _liveCount--; Touch(i); }
+        if (_recent is { IsEmpty: false } recent)
+            foreach (int key in recent.Keys)
+                if (!IsAliveNoCheck(key)) recent.TryRemove(key, out _);
+    }
+
+    /// <summary>How many live entries are directly inside a folder.</summary>
+    internal int ChildCount(int id) => IsAliveNoCheck(id) ? _kids[id] : 0;
+
+    /// <summary>
+    /// The live entries directly inside each of these folders, in the order asked. The index keeps no lists of children, so
+    /// this is one pass over it however many folders are asked for: ask for many at once.
+    /// </summary>
+    internal List<int>[] ChildrenOf(IReadOnlyList<int> folders)
+    {
+        var lists = new List<int>[folders.Count];
+        Lock.EnterReadLock();
+        try
+        {
+            int n = _count;
+            var asked = new ulong[(n >> 6) + 1]; // most entries are in none of them: a bit each says so
+            var slots = new Dictionary<int, int>(folders.Count);
+            for (int f = 0; f < folders.Count; f++)
+            {
+                int id = folders[f];
+                bool there = IsAliveNoCheck(id) && _kids[id] > 0;
+                lists[f] = there ? new List<int>(_kids[id]) : [];
+                if (there && slots.TryAdd(id, f)) asked[id >> 6] |= 1UL << (id & 63);
+            }
+            if (slots.Count == 0) return lists;
+            for (int i = 0; i < n; i++)
+            {
+                int p = _parent[i];
+                if ((uint)p < (uint)n && (asked[p >> 6] & (1UL << (p & 63))) != 0 && _alive[i]) lists[slots[p]].Add(i);
+            }
+        }
+        finally { Lock.ExitReadLock(); }
+        return lists;
     }
 
     public void Rename(int id, string newName, int newParent)
@@ -409,6 +503,7 @@ public sealed class FileIndex
         Lock.EnterWriteLock();
         try
         {
+            Interlocked.Increment(ref _generation); // first, as in Compact
             Array.Clear(_alive, 0, _count);
             Array.Clear(_names, 0, _count);
             Array.Clear(_kids, 0, _count);
@@ -419,7 +514,6 @@ public sealed class FileIndex
             _logBase += _log.Count;
             _log.Clear();
             Interlocked.Increment(ref _version);
-            Interlocked.Increment(ref _generation);
         }
         finally { Lock.ExitWriteLock(); }
         RaiseChanged();
@@ -471,6 +565,111 @@ public sealed class FileIndex
     }
 
     /// <summary>
+    /// Entries on their way in from the database, in arrays the index then takes over as they are: with millions of entries
+    /// a second copy of everything, even for a moment, is hundreds of megabytes.
+    /// </summary>
+    internal sealed class Incoming(bool dateAccessed)
+    {
+        string[] _names = [];
+        int[] _parents = [];
+        long[] _sizes = [], _modified = [], _created = [];
+        long[]? _accessed = dateAccessed ? [] : null;
+        FileAttributes[] _attributes = [];
+
+        /// <summary>Every different name so far: entries share them.</summary>
+        internal HashSet<string> Names { get; } = new(StringComparer.Ordinal);
+        /// <summary>Entries set so far, all from 0 on.</summary>
+        internal int Count { get; set; }
+        internal int[] Parents => _parents;
+
+        /// <summary>Makes room for this many entries.</summary>
+        internal void Reserve(int capacity)
+        {
+            if (capacity <= _names.Length) return;
+            Size(capacity + capacity / 32);
+        }
+
+        void Size(int n)
+        {
+            Array.Resize(ref _names, n);
+            Array.Resize(ref _parents, n);
+            Array.Resize(ref _sizes, n);
+            Array.Resize(ref _modified, n);
+            Array.Resize(ref _created, n);
+            if (_accessed != null) Array.Resize(ref _accessed, n);
+            Array.Resize(ref _attributes, n);
+        }
+
+        /// <summary>One entry; its parent by its place here. The name is one of <see cref="Names"/>.</summary>
+        internal void Set(int at, string name, int parent, FileAttributes attributes, long size, long modified, long created, long accessed)
+        {
+            _names[at] = name;
+            _parents[at] = parent;
+            _attributes[at] = attributes;
+            _sizes[at] = (attributes & FileAttributes.Directory) != 0 ? -1 : size;
+            _modified[at] = modified;
+            _created[at] = created;
+            if (_accessed != null) _accessed[at] = accessed;
+        }
+
+        /// <summary>Hands everything to an empty index (the caller holds its write lock).</summary>
+        internal void Give(FileIndex to)
+        {
+            // Room for additions, but not much more than that (what the entries take in the file is only about the same).
+            if (_names.Length < 1024 || _names.Length > Count + Count / 8 + 1024) Size(Math.Max(1024, Count + Count / 32));
+            (to._names, to._parent, to._size, to._modified, to._created, to._attrs, to._pool) = (_names, _parents, _sizes, _modified, _created, _attributes, Names);
+            if (to._accessed != null) to._accessed = _accessed ?? new long[_names.Length];
+            to._alive = new bool[_names.Length];
+            to._kids = new int[_names.Length];
+            Array.Fill(to._alive, true, 0, Count);
+        }
+
+        /// <summary>Adds everything after what the index has (the caller holds its write lock).</summary>
+        internal void AddTo(FileIndex to)
+        {
+            int first = to._count;
+            if (first + Count > to._names.Length) to.Resize(first + Count + Count / 32);
+            for (int i = 0; i < Count; i++)
+            {
+                int id = first + i;
+                to._names[id] = to.Intern(_names[i]);
+                to._parent[id] = _parents[i] == NoParent ? NoParent : first + _parents[i];
+                to._attrs[id] = _attributes[i];
+                to._size[id] = _sizes[i];
+                to._modified[id] = _modified[i];
+                to._created[id] = _created[i];
+                if (to._accessed != null) to._accessed[id] = _accessed?[i] ?? 0;
+                to._alive[id] = true;
+                to._kids[id] = 0;
+            }
+        }
+    }
+
+    /// <summary>Takes loaded entries in, after those there are (which <paramref name="from"/> is then no longer used for). Returns the id of the first.</summary>
+    internal int Take(Incoming from)
+    {
+        int first;
+        Lock.EnterWriteLock();
+        try
+        {
+            first = _count;
+            if (first == 0) from.Give(this);
+            else from.AddTo(this);
+            int end = first + from.Count;
+            for (int id = first; id < end; id++)
+                if ((uint)_parent[id] < (uint)end) _kids[_parent[id]]++;
+            _liveCount += from.Count;
+            Volatile.Write(ref _count, end);
+            if (_folderSizes) ComputeFolderSizes();
+            ResetChangeLog();
+            Interlocked.Increment(ref _version);
+        }
+        finally { Lock.ExitWriteLock(); }
+        RaiseChanged();
+        return first;
+    }
+
+    /// <summary>
     /// Drops removed slots and renumbers the live entries densely, preserving their order. Returns the map from
     /// old id to new id (-1 for removed entries) so owners of ids can translate them; callers must hold every
     /// structure that stores ids (the indexers' maps) consistent with this call. Increments <see cref="Generation"/>.
@@ -481,6 +680,9 @@ public sealed class FileIndex
         Lock.EnterWriteLock();
         try
         {
+            // Before the first entry moves: the window reads without the lock, and only this tells it that an id means
+            // another file by now. Counted at the end, a Delete that ran meanwhile could have taken that other file.
+            long generation = Interlocked.Increment(ref _generation);
             int n = _count;
             remap = new int[n];
             int k = 0;
@@ -522,10 +724,9 @@ public sealed class FileIndex
             _log.Clear();
             Resize(Math.Max(1024, k + k / 32)); // ~3% headroom for live additions
             Interlocked.Increment(ref _version);
-            Interlocked.Increment(ref _generation);
             if (Compacted is { } compacted)
                 foreach (var handler in compacted.GetInvocationList())
-                    try { ((Action<int[], long>)handler)(remap, Interlocked.Read(ref _generation)); } catch { }
+                    try { ((Action<int[], long>)handler)(remap, generation); } catch { }
         }
         finally { Lock.ExitWriteLock(); }
         RaiseChanged();

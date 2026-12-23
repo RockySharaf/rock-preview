@@ -299,7 +299,7 @@ internal sealed partial class MainForm
 
     /// <summary>
     /// The Store copy doesn't start with Windows unless that is turned on, so after each restart of the PC the shortcut
-    /// does nothing until Rock Preview is opened, which then reads the drives again first. The first window of a run
+    /// does nothing until Rock Preview is opened, which then has to catch up on the drives first. The first window of a run
     /// offers it in a bar, once ever, answered or not (<see cref="AnythingApp.TakeStartupOffer"/>).
     /// </summary>
     void ShowStartupOfferOnce()

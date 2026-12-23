@@ -137,7 +137,7 @@ public sealed class StoreFirstRunTests
     [Fact]
     public void The_Store_texts_no_longer_say_scanning_is_slower_only_the_first_time()
     {
-        // Every start reads the drives again: the first index and that catch-up are what's slower, not new files.
+        // The first index is what's slower, and reading a drive without a change journal again at each start: not new files.
         foreach (string file in new[] { "SettingsForm.cs", "MainForm.cs" })
         {
             string text = Source(file);
@@ -146,10 +146,16 @@ public sealed class StoreFirstRunTests
         }
         string card = Method(Source("SettingsForm.cs"), "(string Status, Control? Button) StoreInstantIndexing(");
         Assert.Contains("New, changed and deleted files still show up at once", card);
-        Assert.Contains("each time Rock Preview starts it reads your drives again to catch up", card);
+        // The other drives only catch up on what changed: said wherever it is so, on the card and in the bar.
+        int again = card.IndexOf("string starts = index.ReadsDrivesAgain", StringComparison.Ordinal);
+        int read = card.IndexOf("? \", and each time Rock Preview starts it reads your drives again to catch up", StringComparison.Ordinal);
+        int caughtUp = card.IndexOf(": \". After that, each start usually only catches up on what changed.", StringComparison.Ordinal);
+        Assert.True(again > 0 && read > again && caughtUp > read, "the card doesn't say which drives are read again");
+        Assert.Contains("store ? _app.IndexManager.ReadsDrivesAgain && _app.OffersIndexHelper", Method(Source("MainForm.cs"), "void UpdateInfoBar()"));
         string readme = File.ReadAllText(Path.Combine(RepoRoot(), "README.md"));
         Assert.DoesNotContain("slower the first time", readme);
         Assert.DoesNotContain("keeps up as files change", readme);
+        Assert.DoesNotContain("reads the drives again to catch up", readme);
         Assert.Contains("When the Store updates it, Rock Preview asks Windows to start it again in the tray.", readme);
     }
 }

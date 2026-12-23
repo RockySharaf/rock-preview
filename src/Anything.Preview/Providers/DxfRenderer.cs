@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -14,7 +15,9 @@ namespace Anything.Preview;
 /// <summary>
 /// ASCII DXF wireframe renderer: LINE, LWPOLYLINE (bulges), POLYLINE/VERTEX, CIRCLE, ARC, ELLIPSE, SPLINE (de Boor),
 /// SOLID/TRACE/3DFACE, HATCH (boundaries; solid fills), POINT, TEXT/MTEXT, INSERT (nested blocks, arrays) and
-/// DIMENSION blocks. Geometry is flattened to world space, then fitted to the bitmap.
+/// DIMENSION blocks. Geometry is flattened to world space, then fitted to the bitmap. The model is drawn; the layout
+/// sheet a file also holds is drawn only when there is no model. A damaged or hostile file costs a limited amount of
+/// work: numbers that aren't finite count as missing, and the points made and the entities visited are counted.
 /// </summary>
 internal sealed class DxfRenderer
 {
@@ -26,7 +29,7 @@ internal sealed class DxfRenderer
 
         public string? S(int code) { foreach (var p in Pairs) if (p.Code == code) return p.Value; return null; }
         public double D(int code, double def = 0) =>
-            S(code) is { } s && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : def;
+            S(code) is { } s && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && double.IsFinite(v) ? v : def;
         public int I(int code, int def = 0) =>
             S(code) is { } s && int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : def;
     }
@@ -58,10 +61,17 @@ internal sealed class DxfRenderer
     private readonly List<Txt> _texts = new();
     private long _segments;
     private const long MaxSegments = 3_000_000;
+    // What was looked at, drawn or not: a block inside a block inside a block, each 100 x 100 times, costs hours with no
+    // line in the innermost one. In pairs of the file's lines; far more than the largest file read has.
+    private long _work;
+    private const long MaxWork = 100_000_000;
+    private int _emits;
+    private int _textChars;
+    private const int MaxTextChars = 2_000_000, MaxTextLength = 10_000;
     public string? Version { get; private set; }
     public int EntityCount => _entities.Count;
 
-    public static PreviewResult? Render(string path, Size target, CancellationToken ct)
+    public static PreviewResult? Render(string path, Size target, CancellationToken ct, int maxDrawMs = 15_000)
     {
         var head = FileUtil.ReadHead(path, 32);
         if (Bytes.StartsWithAscii(head, "AutoCAD Binary DXF")) return null;
@@ -74,13 +84,14 @@ internal sealed class DxfRenderer
         r.Flatten(ct);
         if (r._prims.Count == 0 && r._texts.Count == 0) return null;
         var size = BitmapUtil.DecodeBox(target);
-        var bmp = r.Draw(new Size(Math.Min(size.Width, 2400), Math.Min(size.Height, 2400)));
+        var bmp = r.Draw(new Size(Math.Min(size.Width, 2400), Math.Min(size.Height, 2400)), ct, maxDrawMs, out bool part);
         if (bmp == null) return null;
         var res = new PreviewResult(path, PreviewKind.Image, "DXF") { FormatName = "AutoCAD DXF drawing", Image = bmp };
         if (r.Version != null) res.AddMeta("Version", (EmbeddedPreviews.DwgVersionName(r.Version) ?? r.Version) + $" ({r.Version})");
         res.AddMeta("Entities", r._entities.Count.ToString("N0", CultureInfo.InvariantCulture));
         res.AddMeta("Blocks", r._blocks.Count.ToString(CultureInfo.InvariantCulture));
         res.AddMeta("Layers", r._layerColors.Count.ToString(CultureInfo.InvariantCulture));
+        if (part || r.Spent) res.AddMeta("Preview", "part of the drawing (it is very large)");
         return res;
     }
 
@@ -175,14 +186,24 @@ internal sealed class DxfRenderer
 
     private void Flatten(CancellationToken ct)
     {
-        int i = 0;
+        // The entities of the active layout sheet (paper space, code 67 = 1: its frame, title block and notes) stand among
+        // the model's but in the sheet's own units: drawn together, a sheet hides a small model or lies across a large one.
+        FlattenSpace(paper: false, ct);
+        if (_prims.Count == 0 && _texts.Count == 0) FlattenSpace(paper: true, ct);
+    }
+
+    private void FlattenSpace(bool paper, CancellationToken ct)
+    {
         foreach (var e in _entities)
         {
-            if ((++i & 1023) == 0) ct.ThrowIfCancellationRequested();
+            if (e.I(67) == 1 != paper) continue;
             Emit(e, Xf.Identity, Color.White, 0, ct);
-            if (_segments > MaxSegments) break;
+            if (Spent) break;
         }
     }
+
+    /// <summary>Enough has been made or looked at: what there is, is drawn.</summary>
+    private bool Spent => _segments > MaxSegments || _work > MaxWork;
 
     private Color ResolveColor(Ent e, Color byBlock)
     {
@@ -203,7 +224,9 @@ internal sealed class DxfRenderer
 
     private void Emit(Ent e, Xf xf, Color byBlock, int depth, CancellationToken ct)
     {
-        if (_segments > MaxSegments) return;
+        if (Spent) return;
+        if ((++_emits & 1023) == 0) ct.ThrowIfCancellationRequested();
+        _work += 1 + e.Pairs.Count + 10L * (e.Vertices?.Count ?? 0);
         var col = ResolveColor(e, byBlock);
         if (col.IsEmpty) return;
         double fx = OcsFlip(e) ? -1 : 1;
@@ -277,13 +300,19 @@ internal sealed class DxfRenderer
             case "MTEXT":
             {
                 string? text = e.Type == "MTEXT" ? MText(e) : e.S(1);
+                _work += text?.Length ?? 0;
                 if (string.IsNullOrWhiteSpace(text)) break;
                 bool aligned = e.Type != "MTEXT" && (e.I(72) != 0 || e.I(73) != 0) && e.S(11) != null;
                 var at = aligned ? xf.Apply(fx * e.D(11), e.D(21)) : xf.Apply(fx * e.D(10), e.D(20));
                 double rot = e.D(50) * Math.PI / 180;
                 if (e.Type == "MTEXT" && e.S(11) != null) rot = Math.Atan2(e.D(21), e.D(11));
                 double h = e.D(40, 1) * xf.ScaleFactor;
-                if (_texts.Count < 20000) _texts.Add(new Txt(at, h, rot + xf.Rotation, text, col));
+                if (text.Length > MaxTextLength) text = text[..MaxTextLength];
+                if (_texts.Count < 20000 && _textChars < MaxTextChars && Drawable(at) && double.IsFinite(h) && double.IsFinite(rot))
+                {
+                    _textChars += text.Length;
+                    _texts.Add(new Txt(at, h, rot + xf.Rotation, text, col));
+                }
                 break;
             }
             case "INSERT":
@@ -297,6 +326,7 @@ internal sealed class DxfRenderer
                     foreach (var be in blk.Ents) Emit(be, xf, col, depth + 1, ct);
                     break;
                 }
+                if (blk.Ents.Count == 0) break;
                 double sx = e.D(41, 1), sy = e.D(42, 1), rot = e.D(50) * Math.PI / 180;
                 int cols = Math.Clamp(e.I(70, 1), 1, 100), rows = Math.Clamp(e.I(71, 1), 1, 100);
                 double cs = e.D(44), rs = e.D(45);
@@ -304,6 +334,7 @@ internal sealed class DxfRenderer
                 for (int r = 0; r < rows; r++)
                 for (int c = 0; c < cols; c++)
                 {
+                    _work += 10;
                     // block -> (minus base) -> scale -> array offset -> rotate -> translate -> parent
                     var local = new Xf(sx, 0, 0, sy, -blk.BaseX * sx + c * cs, -blk.BaseY * sy + r * rs);
                     double cosr = Math.Cos(rot), sinr = Math.Sin(rot);
@@ -312,7 +343,7 @@ internal sealed class DxfRenderer
                     foreach (var be in blk.Ents)
                     {
                         Emit(be, m, col, depth + 1, ct);
-                        if (_segments > MaxSegments) return;
+                        if (Spent) return;
                     }
                     // attributes following an INSERT are separate ATTRIB entities and already emitted
                 }
@@ -324,18 +355,29 @@ internal sealed class DxfRenderer
     private void Add(PointD[] pts, Color c, bool closed, bool fill = false)
     {
         if (pts.Length == 0) return;
+        foreach (var p in pts) if (!Drawable(p)) return;
         _segments += pts.Length;
         _prims.Add(new Prim(pts, c, closed, fill));
     }
 
+    /// <summary>A point of a real drawing (a sum of absurd numbers can still be infinite, and GDI+ refuses such a point).</summary>
+    private static bool Drawable(PointD p) => Math.Abs(p.X) < 1e15 && Math.Abs(p.Y) < 1e15;
+
     private static double Num(string s) =>
-        double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : 0;
+        double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && double.IsFinite(v) ? v : 0;
+
+    /// <summary>
+    /// The end angle, moved on by whole turns until it comes after the start. By the remainder: one turn at a time never
+    /// ends for an angle of 1e300, where adding a turn changes nothing.
+    /// </summary>
+    private static double EndAfter(double start, double end) =>
+        end > start ? end : start + (end - start) % (2 * Math.PI) + 2 * Math.PI;
 
     private static PointD[] ArcPts(double cx, double cy, double r, double a0Deg, double a1Deg, Xf xf, double fx)
     {
         if (fx < 0) { (a0Deg, a1Deg) = (180 - a1Deg, 180 - a0Deg); }
         double a0 = a0Deg * Math.PI / 180, a1 = a1Deg * Math.PI / 180;
-        while (a1 <= a0) a1 += 2 * Math.PI;
+        a1 = EndAfter(a0, a1);
         if (a1Deg - a0Deg == 360) a1 = a0 + 2 * Math.PI;
         int n = (int)Math.Clamp((a1 - a0) / (2 * Math.PI) * 96, 8, 400);
         var pts = new PointD[n + 1];
@@ -352,7 +394,7 @@ internal sealed class DxfRenderer
         double cx = e.D(10), cy = e.D(20), mx = e.D(11), my = e.D(21), ratio = e.D(40, 1);
         double t0 = e.D(41, 0), t1 = e.D(42, 2 * Math.PI);
         if (OcsFlip(e)) { cx = -cx; mx = -mx; (t0, t1) = (-t1, -t0); }
-        while (t1 <= t0) t1 += 2 * Math.PI;
+        t1 = EndAfter(t0, t1);
         double nx = -my * ratio, ny = mx * ratio;
         int n = (int)Math.Clamp((t1 - t0) / (2 * Math.PI) * 96, 8, 400);
         var pts = new PointD[n + 1];
@@ -374,7 +416,8 @@ internal sealed class DxfRenderer
             var a = pts[i];
             var b = pts[(i + 1) % pts.Count];
             if (i == 0) res.Add(xf.Apply(a.X, a.Y));
-            if (Math.Abs(a.Bulge) > 1e-9)
+            // A line of a million arcs is drawn straight from some point on: each arc is up to 96 points.
+            if (Math.Abs(a.Bulge) > 1e-9 && res.Count < 500_000)
             {
                 double dx = b.X - a.X, dy = b.Y - a.Y, chord = Math.Sqrt(dx * dx + dy * dy);
                 if (chord > 1e-12)
@@ -420,7 +463,10 @@ internal sealed class DxfRenderer
                 case 21: if (fit.Count > 0) fit[^1] = (fit[^1].X, Num(v)); break;
             }
         }
-        if (ctrl.Count > degree && knots.Count == ctrl.Count + degree + 1)
+        // Degrees go up to 25 in AutoCAD. The knots only ever grow; if these don't, the curve is drawn through its points.
+        bool curve = degree is >= 1 and <= 25 && ctrl.Count > degree && knots.Count == ctrl.Count + degree + 1;
+        for (int i = 1; curve && i < knots.Count; i++) if (knots[i] < knots[i - 1]) curve = false;
+        if (curve)
         {
             bool rational = weights.Count == ctrl.Count;
             int n = Math.Clamp(ctrl.Count * 12, 16, 2000);
@@ -442,8 +488,13 @@ internal sealed class DxfRenderer
 
     private static (double, double) DeBoor(int p, List<double> t, List<(double X, double Y)> c, List<double>? w, double u)
     {
-        int k = p;
-        for (int i = p; i < c.Count; i++) if (u >= t[i] && u < t[i + 1]) { k = i; break; }
+        // The span with t[k] <= u < t[k + 1], by halving: a spline can have a million knots.
+        int k = p, above = c.Count;
+        while (k + 1 < above)
+        {
+            int mid = (k + above) / 2;
+            if (t[mid] <= u) k = mid; else above = mid;
+        }
         var dx = new double[p + 1];
         var dy = new double[p + 1];
         var dw = new double[p + 1];
@@ -480,7 +531,8 @@ internal sealed class DxfRenderer
         int paths = (int)Num(pairs[i].Value);
         i++;
         var loops = new List<PointD[]>();
-        for (int pth = 0; pth < paths && i < pairs.Count; pth++)
+        long made = 0;
+        for (int pth = 0; pth < paths && i < pairs.Count && made <= MaxSegments; pth++)
         {
             while (i < pairs.Count && pairs[i].Code != 92) i++;
             if (i >= pairs.Count) break;
@@ -500,9 +552,11 @@ internal sealed class DxfRenderer
                 for (int v = 0; v < nv && i < pairs.Count; v++)
                 {
                     double x = 0, y = 0, b = 0;
+                    int before = i;
                     if (pairs[i].Code == 10) x = Num(pairs[i++].Value);
                     if (i < pairs.Count && pairs[i].Code == 20) y = Num(pairs[i++].Value);
                     if (hasBulge && i < pairs.Count && pairs[i].Code == 42) b = Num(pairs[i++].Value);
+                    if (i == before) break; // fewer points than the file says
                     pts.Add((x, y, b));
                 }
                 loop.AddRange(BulgePolyline(pts, true, xf));
@@ -511,7 +565,7 @@ internal sealed class DxfRenderer
             {
                 int ne = 0;
                 if (i < pairs.Count && pairs[i].Code == 93) ne = (int)Num(pairs[i++].Value);
-                for (int ed = 0; ed < ne && i < pairs.Count; ed++)
+                for (int ed = 0; ed < ne && i < pairs.Count && made + loop.Count <= MaxSegments; ed++)
                 {
                     while (i < pairs.Count && pairs[i].Code != 72) i++;
                     if (i >= pairs.Count) break;
@@ -544,7 +598,7 @@ internal sealed class DxfRenderer
                         {
                             double cx = G(10), cy = G(20), mx = G(11), my = G(21), ratio = G(40);
                             double t0 = G(50) * Math.PI / 180, t1 = G(51) * Math.PI / 180;
-                            while (t1 <= t0) t1 += 2 * Math.PI;
+                            t1 = EndAfter(t0, t1);
                             for (int k = 0; k <= 48; k++)
                             {
                                 double t = t0 + (t1 - t0) * k / 48;
@@ -558,6 +612,7 @@ internal sealed class DxfRenderer
                     }
                 }
             }
+            made += loop.Count;
             if (loop.Count >= 2) loops.Add(loop.ToArray());
         }
         if (solid && loops.Count > 0)
@@ -573,11 +628,14 @@ internal sealed class DxfRenderer
 
     private static string MText(Ent e)
     {
+        // Four times what is shown: the codes in it are left out.
         var sb = new StringBuilder();
-        foreach (var (c, v) in e.Pairs) if (c == 3) sb.Append(v);
-        sb.Append(e.S(1));
+        void Take(string? v) => sb.Append(v, 0, Math.Min(v?.Length ?? 0, MaxTextLength * 4 - sb.Length));
+        foreach (var (c, v) in e.Pairs) if (c == 3) Take(v);
+        Take(e.S(1));
         string s = sb.ToString();
         var o = new StringBuilder(s.Length);
+        int lastSemi = s.LastIndexOf(';'); // past it no search is made: a long text of codes without one took minutes
         for (int i = 0; i < s.Length; i++)
         {
             char ch = s[i];
@@ -586,11 +644,11 @@ internal sealed class DxfRenderer
                 char n = s[i + 1];
                 if (n is 'P' or 'n') { o.Append('\n'); i++; continue; }
                 if (n is '\\' or '{' or '}') { o.Append(n); i++; continue; }
-                if (n is 'S') { int semi = s.IndexOf(';', i); if (semi > 0) { o.Append(s, i + 2, semi - i - 2); i = semi; } continue; }
+                if (n is 'L' or 'l' or 'O' or 'o' or 'K' or 'k') { i++; continue; }
+                if (n is 'S') { int semi = i < lastSemi ? s.IndexOf(';', i) : -1; if (semi > 0) { o.Append(s, i + 2, semi - i - 2); i = semi; } continue; }
                 if (char.IsLetter(n))
                 {
-                    int semi = s.IndexOf(';', i);
-                    if (n is 'L' or 'l' or 'O' or 'o' or 'K' or 'k') { i++; continue; }
+                    int semi = i < lastSemi ? s.IndexOf(';', i) : -1;
                     if (semi > 0) { i = semi; continue; }
                 }
                 continue;
@@ -603,8 +661,14 @@ internal sealed class DxfRenderer
 
     // ------------------------------------------------------------------ drawing
 
-    private Bitmap? Draw(Size size)
+    private const int LinesAtOnce = 1024;
+    /// <summary>A shape of more points is drawn as its outline: the time to fill one grows with the square of its points.</summary>
+    private const int MaxFillPoints = 20_000;
+
+    /// <param name="part">Not everything was drawn in <paramref name="maxMs"/>: long lines across the whole picture take 100 times as long as a real drawing's short ones.</param>
+    private Bitmap? Draw(Size size, CancellationToken ct, int maxMs, out bool part)
     {
+        part = false;
         double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
         void Ext(PointD p)
         {
@@ -647,17 +711,26 @@ internal sealed class DxfRenderer
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         var pens = new Dictionary<int, Pen>();
         var brushes = new Dictionary<int, SolidBrush>();
+        var clock = Stopwatch.StartNew();
+        bool OutOfTime()
+        {
+            ct.ThrowIfCancellationRequested();
+            return clock.ElapsedMilliseconds > maxMs;
+        }
         try
         {
+            int drawn = 0;
             foreach (var p in _prims)
             {
+                if (part || (part = (++drawn & 63) == 0 && OutOfTime())) break;
                 int key = p.Color.ToArgb();
-                if (p.Fill && p.Pts.Length >= 3)
+                if (p.Fill && p.Pts.Length is >= 3 and <= MaxFillPoints)
                 {
                     if (!brushes.TryGetValue(key, out var br)) brushes[key] = br = new SolidBrush(p.Color);
                     var pts = new PointF[p.Pts.Length];
                     for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(X(p.Pts[i].X), Y(p.Pts[i].Y));
                     g.FillPolygon(br, pts, FillMode.Alternate);
+                    if (pts.Length > LinesAtOnce) part = OutOfTime();
                     continue;
                 }
                 if (!pens.TryGetValue(key, out var pen)) pens[key] = pen = new Pen(p.Color, 1f);
@@ -669,13 +742,19 @@ internal sealed class DxfRenderer
                 var arr = new PointF[p.Pts.Length + (p.Closed ? 1 : 0)];
                 for (int i = 0; i < p.Pts.Length; i++) arr[i] = new PointF(X(p.Pts[i].X), Y(p.Pts[i].Y));
                 if (p.Closed) arr[^1] = arr[0];
-                if (arr.Length >= 2) g.DrawLines(pen, arr);
+                // In pieces: one call for a million points can't be stopped when another file is selected.
+                for (int from = 0; from + 1 < arr.Length; from += LinesAtOnce)
+                {
+                    if (from > 0 && (part = OutOfTime())) break;
+                    g.DrawLines(pen, arr.AsSpan(from, Math.Min(LinesAtOnce + 1, arr.Length - from)));
+                }
             }
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             foreach (var t in _texts)
             {
+                if (part || (part = (++drawn & 63) == 0 && OutOfTime())) break;
                 float px = (float)(t.Height * scale); // DXF height = cap height
-                if (px < 4 || px > 2000) continue;
+                if (!(px >= 4 && px <= 2000)) continue;
                 float em = px / 0.7f;
                 using var font = new Font("Segoe UI", em, GraphicsUnit.Pixel);
                 using var br = new SolidBrush(t.Color);
@@ -685,6 +764,12 @@ internal sealed class DxfRenderer
                 g.DrawString(t.Text, font, br, 0, -em * 1.05f, StringFormat.GenericTypographic);
                 g.Restore(st);
             }
+        }
+        catch
+        {
+            g.Dispose();
+            bmp.Dispose();
+            throw;
         }
         finally
         {

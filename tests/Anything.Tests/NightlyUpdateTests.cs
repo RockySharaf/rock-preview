@@ -59,4 +59,31 @@ public sealed class NightlyUpdateTests
         // Across it, 11 PM stays 11 PM local.
         Assert.Equal(Local(2027, 3, 14, 23), NightlyUpdate.LastSlot(Local(2027, 3, 15, 8), Eleven, Zone));
     }
+
+    [Theory]
+    // Asked for by the user: always, as it always did.
+    [InlineData(false, false, true, true, true)]
+    [InlineData(false, true, false, false, true)]
+    // Started by itself with nothing open: not once a window is open again, nor while files are copied.
+    [InlineData(true, true, false, false, true)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(true, true, false, true, false)]
+    // At night with windows open: they close (and open again after), but a file operation is never cut short.
+    [InlineData(true, false, true, false, true)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(true, false, true, true, false)]
+    public void An_update_that_started_by_itself_waits_when_the_user_came_back(bool unattended, bool background, bool windowOpen, bool fileOperationRunning, bool may)
+        => Assert.Equal(may, NightlyUpdate.MayCloseNow(unattended, background, windowOpen, fileOperationRunning));
+
+    [Fact]
+    public void Only_a_copy_installed_for_just_this_user_updates_by_itself()
+    {
+        Assert.Null(NightlyUpdate.WhyNot(installed: true, forEveryone: false, asAdministrator: false));
+        // Settings says why the others don't, in these words.
+        Assert.StartsWith("Rock Preview is installed for everyone on this PC,", NightlyUpdate.WhyNot(installed: true, forEveryone: true, asAdministrator: false));
+        Assert.StartsWith("Rock Preview is installed for everyone on this PC,", NightlyUpdate.WhyNot(installed: true, forEveryone: true, asAdministrator: true));
+        Assert.StartsWith("Rock Preview doesn't update itself while it runs as administrator.", NightlyUpdate.WhyNot(installed: true, forEveryone: false, asAdministrator: true));
+        Assert.StartsWith("This copy isn't installed,", NightlyUpdate.WhyNot(installed: false, forEveryone: false, asAdministrator: false));
+        Assert.StartsWith("This copy isn't installed,", NightlyUpdate.WhyNot(installed: false, forEveryone: false, asAdministrator: true));
+    }
 }

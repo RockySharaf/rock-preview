@@ -49,7 +49,10 @@ internal static class ContentSearch
     internal static SearchResults Results(int[] ids, Matcher matcher, SearchContext ctx, Stopwatch elapsed, CancellationToken ct)
     {
         int nameMatches = ctx.ContentExpanded ? ContentRanking.NameFirst(ids, matcher, ctx, ct) : -1;
-        return new SearchResults { Ids = ids, Elapsed = elapsed.Elapsed, NameMatches = nameMatches, ContentPending = IsPending(ctx) };
+        return new SearchResults
+        {
+            Ids = ids, Elapsed = elapsed.Elapsed, NameMatches = nameMatches, ContentPending = IsPending(ctx), Error = ctx.SlowNames(),
+        };
     }
 
     /// <summary>A lookup ran past its budget, the id map is behind the store or the name index, or the index is catching up.</summary>

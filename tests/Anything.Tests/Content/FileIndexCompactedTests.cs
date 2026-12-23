@@ -41,13 +41,49 @@ public class FileIndexCompactedTests
     }
 
     [Fact]
+    public async Task An_entry_read_without_the_lock_is_the_one_meant_if_StillAt_says_so_afterwards()
+    {
+        // The window reads the chosen rows' paths this way, for a Delete among others: a compaction in the middle of it moves
+        // other files to those numbers.
+        const int Entries = 3_000;
+        for (int round = 0; round < 40; round++)
+        {
+            var index = new FileIndex();
+            index.AddRoot("C:");
+            for (int i = 1; i < Entries; i++) index.Add("n" + i, 0, FileAttributes.Archive, i, 0, 0);
+            index.Remove(1);
+            long generation = index.Generation;
+            Assert.True(index.StillAt(generation));
+            using var reading = new ManualResetEventSlim();
+            var reader = Task.Run(() =>
+            {
+                for (int i = 2; ; i = i % (Entries - 1) + 1)
+                {
+                    if (i == 1) continue;
+                    string? name = null;
+                    try { name = index.Name(i); }
+                    catch (Exception ex) when (ex is IndexOutOfRangeException or NullReferenceException) { }
+                    if (!index.StillAt(generation)) return "";
+                    if (name != "n" + i) return $"{i} was {name}";
+                    reading.Set();
+                }
+            });
+            Assert.True(reading.Wait(10_000));
+            index.Compact();
+            Assert.Equal("", await reader);
+        }
+    }
+
+    [Fact]
     public void Not_raised_by_Clear()
     {
         var (index, _, _, _) = Build();
         int raised = 0;
         index.Compacted += (_, _) => raised++;
+        long before = index.Generation;
         index.Clear();
         Assert.Equal(0, raised);
+        Assert.False(index.StillAt(before));
         index.Compact();
         Assert.Equal(1, raised);
     }

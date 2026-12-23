@@ -40,6 +40,17 @@ public static class AddressCommand
     }
 
     /// <summary>
+    /// A path written with forward slashes, as other programs write it ("C:/Windows/Web", "//server/share"), with Windows'
+    /// own: the shell knows no others. A web address and a command's options ("C:/Tools/x.exe /all") keep theirs.
+    /// </summary>
+    public static string Backslashes(string text)
+    {
+        string t = text.TrimStart().TrimStart('"');
+        bool path = t.StartsWith("//", StringComparison.Ordinal) || t.Length > 2 && char.IsAsciiLetter(t[0]) && t[1] == ':' && t[2] == '/';
+        return path && !t.Contains(" /", StringComparison.Ordinal) ? text.Replace('/', '\\') : text;
+    }
+
+    /// <summary>
     /// The parts of a path of display names, as File Explorer takes one typed into its address bar ("This PC\Downloads",
     /// "Documents": the names folders show, from the desktop down); null for what can't be one: a path from a drive or a
     /// network share, a "shell:" or "::{...}" name, a web address, an empty part.

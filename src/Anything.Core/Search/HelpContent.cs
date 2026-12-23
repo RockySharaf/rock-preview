@@ -65,8 +65,8 @@ public static class HelpContent
 
     /// <summary>The Store copy's opt-in helper, which reads the drives until Rock Preview exits (Windows asks at each start).</summary>
     static HelpEntry InstantIndexingInTheStore => Row("Instant indexing", "Off unless you turn it on in Settings › Indexing. Without it, " +
-        "folders are scanned: new and changed files still show up at once, but the first index takes longer and each start reads " +
-        "your drives again to catch up. Once it's on, Windows asks for permission each time Rock Preview " +
+        "folders are scanned: new and changed files still show up at once, but the first index takes longer. After that, each " +
+        "start usually only catches up on what changed. Once it's on, Windows asks for permission each time Rock Preview " +
         "starts (started with Windows, when you first open its window). A small helper then reads your drives until you exit " +
         "Rock Preview: closing the window to the tray keeps it running. The window stays a normal app, so you can still drag " +
         "files in.");
@@ -202,6 +202,8 @@ public static class HelpContent
                 Key(["Ctrl++", "Ctrl+-", "Ctrl+0"], "The window's text larger / smaller / back to its usual size (in a " +
                     "picture in the preview you have clicked in, they zoom the picture)."),
                 Key("Ctrl+,", "Open Settings."),
+                Key(["F10", "Alt"], "Go to the command bar (Alt: pressed and let go by itself). Left and Right move along it, " +
+                    "Enter or Down opens a button's menu, Esc goes back to where you were."),
                 Key("Alt+F4", "Close the window."),
                 Key("Ctrl+Q", "Exit Rock Preview."),
             ], null),

@@ -31,9 +31,14 @@ public sealed class RecordMap
         _primary[rec] = id;
     }
 
-    public void Add(long rec, int id)
+    /// <param name="index">
+    /// When given, an id it has removed makes way for the new one: a folder that leaves the index takes everything in it
+    /// along, and the records in it still have their old ids here when it comes back.
+    /// </param>
+    public void Add(long rec, int id, FileIndex? index = null)
     {
-        if (Get(rec) < 0) { Set(rec, id); return; }
+        int had = Get(rec);
+        if (had < 0 || (index != null && !index.IsAlive(had))) { Set(rec, id); return; }
         _extra ??= [];
         if (!_extra.TryGetValue(rec, out var list)) _extra[rec] = list = new List<int>(1);
         list.Add(id);
@@ -123,6 +128,8 @@ public sealed class VolumeRecords
 {
     public const int RootRecord = 5;
     public const int FirstUserRecord = 16;
+    /// <summary>The most names (hard links) NTFS lets one file have.</summary>
+    const int MaxNames = 1024;
     const byte FlagInUse = 1, FlagDirectory = 2;
 
     string?[] _names;
@@ -405,8 +412,16 @@ public sealed class VolumeRecords
     {
         int n = r.ReadInt32();
         if (n < 0 || n > 1 << 30) throw new InvalidDataException("invalid record count");
+        // The names come first, and room for the rest is made only once they are all there: a garbled count would ask
+        // for all the memory.
+        var names = new string?[Math.Min(n, 1 << 16)];
+        for (int i = 0; i < n; i++)
+        {
+            if (i == names.Length) Array.Resize(ref names, (int)Math.Min(n, i * 2L));
+            names[i] = r.ReadBoolean() ? r.ReadString() : null;
+        }
         var v = new VolumeRecords(n);
-        for (int i = 0; i < n; i++) v._names[i] = r.ReadBoolean() ? r.ReadString() : null;
+        names.CopyTo(v._names, 0);
         ReadExactly(r, MemoryMarshal.AsBytes(v._parents.AsSpan(0, n)));
         ReadExactly(r, MemoryMarshal.AsBytes(v._sizes.AsSpan(0, n)));
         ReadExactly(r, MemoryMarshal.AsBytes(v._created.AsSpan(0, n)));
@@ -420,10 +435,11 @@ public sealed class VolumeRecords
         ReadExactly(r, v._flags.AsSpan(0, n));
         v._length = n;
         int links = r.ReadInt32();
-        if (links < 0 || links > n * 8 + 1024) throw new InvalidDataException("invalid link count");
+        // As many as NTFS lets a file have: a drive of backups made of hard links has dozens for every file.
+        if (links < 0 || links > (long)n * (MaxNames - 1)) throw new InvalidDataException("invalid link count");
         if (links > 0)
         {
-            v._extraLinks = new(links);
+            v._extraLinks = new(Math.Min(links, 1 << 16));
             for (int i = 0; i < links; i++) v._extraLinks.Add((r.ReadInt32(), r.ReadInt64(), r.ReadString()));
         }
         int dos = r.ReadInt32();

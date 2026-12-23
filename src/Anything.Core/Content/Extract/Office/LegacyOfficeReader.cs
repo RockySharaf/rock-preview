@@ -24,7 +24,7 @@ internal sealed class LegacyOfficeReader(Action<CancellationToken>? beforeParse 
     const int MaxCurrentUserBytes = 64 << 10;
 
     public ContentKind Kind => ContentKind.Office;
-    /// <summary>2: above PlainTextReader's 1, so one of these files a user once listed as an extra text extension is read again (ExtractorChanges).</summary>
+    /// <summary>2: above the 1 PlainTextReader had when this reader came, so one of these files a user once listed as an extra text extension is read again (ExtractorChanges).</summary>
     public byte Version => 2;
     public bool Handles(ReadOnlySpan<char> extension) => extension is "doc" or "dot" or "xls" or "xlt" or "ppt" or "pps" or "pot";
 

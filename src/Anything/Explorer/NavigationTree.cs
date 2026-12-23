@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Anything.Core;
 using Microsoft.Win32;
 
 namespace Anything.Explorer;
@@ -154,7 +155,7 @@ internal sealed partial class NavigationTree : Control
             ApplyExplorerMetrics();
             ResizeTree();
             AddRoots();
-            BeginInvoke(() => { if (_hwndTree != IntPtr.Zero) ShellDragDrop.CopyFirstInside(_hwndTree); }); // drops copy unless a key says move
+            BeginInvoke(() => { if (_hwndTree != IntPtr.Zero) ShellDragDrop.CopyFirstInside(_hwndTree, folderAt: FolderAt); }); // drops copy unless a key says move
             Error = null;
             if (_deferredSelect != null) { var s = _deferredSelect; _deferredSelect = null; SelectFolder(s); }
         }
@@ -390,7 +391,9 @@ internal sealed partial class NavigationTree : Control
     /// Highlights the folder shown on the right, expanding its ancestors from the matching root down. Best effort:
     /// never throws, and never raises <see cref="FolderSelected"/>.
     /// </summary>
-    public void SelectFolder(string parsingNameOrPath)
+    /// <param name="idList">The folder as the view has it, given for one opened a while ago: when it is on another
+    /// computer, that may be off by now and isn't asked for it, nor for the folders above it.</param>
+    public void SelectFolder(string parsingNameOrPath, byte[]? idList = null)
     {
         CancelPending();
         _raiseTimer.Stop();
@@ -399,9 +402,10 @@ internal sealed partial class NavigationTree : Control
         if (_tree == null) { _deferredSelect = parsingNameOrPath; return; }
         try
         {
-            var item = CreateItem(parsingNameOrPath);
+            bool known = idList != null && NetworkPlaces.IsOnNetwork(parsingNameOrPath);
+            var item = known ? ShellNative.ItemOf(idList!) : CreateItem(parsingNameOrPath);
             if (item == null) return;
-            (_pendingChain, _pendingItem) = BuildChain(item);
+            (_pendingChain, _pendingItem) = known ? (AncestorsViaParents(item), item) : BuildChain(item);
             _pendingAttempts = 0;
             if (!TrySelectPending()) _pendingTimer.Start();
         }
@@ -698,6 +702,21 @@ internal sealed partial class NavigationTree : Control
             return ShellNative.SHCreateItemFromParsingName(name, IntPtr.Zero, ref iid, out var item) == ShellNative.S_OK ? item : null;
         }
         catch (Exception) { return null; }
+    }
+
+    /// <summary>The folder whose row is at a point of the screen: its path, or a library's parsing name; null where there is no row.</summary>
+    string? FolderAt(Point screen)
+    {
+        if (_tree == null) return null;
+        var at = new POINT { X = screen.X, Y = screen.Y };
+        ScreenToClient(_hwndTree, ref at);
+        try
+        {
+            if (_tree.HitTest(ref at, out var item) != NavTreeNative.S_OK || item == null) return null;
+            try { return FolderOf(item) ?? ParsingName(item); }
+            finally { Marshal.ReleaseComObject(item); }
+        }
+        catch (Exception e) when (e is COMException or InvalidCastException) { return null; }
     }
 
     static string? ParsingName(IShellItem item)

@@ -1,4 +1,5 @@
 using Anything.Core;
+using Anything.Core.Phone;
 using Anything.Interop;
 
 namespace Anything;
@@ -8,6 +9,7 @@ internal sealed partial class MainForm
     ToolStripMenuItem _miMatchCase = null!, _miWholeWord = null!, _miMatchPath = null!, _miDiacritics = null!, _miRegex = null!;
     ToolStripMenuItem _miFiltersBar = null!, _miStatusBar = null!, _miOnTop = null!, _miRunAsAdmin = null!, _miBookmarks = null!;
     ToolStripMenuItem _miPreview = null!;
+    ToolStripMenuItem _miOpenPath = null!; // only while results show (UpdateLeftView)
     ToolStripMenuItem _miNavPane = null!, _miZap = null!, _miZapThumbs = null!, _miZapDeep = null!, _miEveryday = null!;
     readonly List<(ToolStripMenuItem Item, string Theme)> _miThemes = [];
     readonly List<(ToolStripMenuItem Item, int Size)> _miViewModes = [];
@@ -34,15 +36,17 @@ internal sealed partial class MainForm
             Item("New &Tab", () => NewTab(), Keys.Control | Keys.T),
             Item("&New Window", () => _app.NewWindow(this), Keys.Control | Keys.N),
             new ToolStripSeparator(),
-            Item("&Open", OpenSelected, display: "Enter"),
-            Item("Open &Path", OpenSelectedPath, display: "Ctrl+Enter"),
+            Item("&Open", OpenAny, display: "Enter"),
+            _miOpenPath = Item("Open &Path", OpenSelectedPath, display: "Ctrl+Enter"),
             Item("&Print", PrintAny, Keys.Control | Keys.P),
             new ToolStripSeparator(),
-            Item("&Export...", Export, Keys.Control | Keys.S),
+            _miExport = Item("&Export...", Export, Keys.Control | Keys.S),
+            _miStopExport = Item("Cancel Expo&rt", StopExport),
+            Item("RS&hare...", OpenRShare),
             new ToolStripSeparator(),
             Item("&Close Tab", () => CloseTab(_tab), Keys.Control | Keys.W),
             Item("Close &Window", Close, display: "Alt+F4"),
-            Item("E&xit", _app.ExitApp, Keys.Control | Keys.Q),
+            Item("E&xit", () => { if (_app.Windows.ToArray().All(w => w.MayStopExport())) _app.ExitApp(); }, Keys.Control | Keys.Q),
         ]);
 
         // Edit
@@ -63,8 +67,8 @@ internal sealed partial class MainForm
             Item("Copy &Full Name to Clipboard", CopyFullName),
             Item("Copy Folder Pat&h to Clipboard", CopyPath),
             new ToolStripSeparator(),
-            Item("Select &All", () => { if (_search.Focused) _search.SelectAll(); else SelectAll(); }, display: "Ctrl+A"),
-            Item("&Invert Selection", InvertSelection),
+            Item("Select &All", () => { if (_search.Focused) _search.SelectAll(); else SelectAllAny(); }, display: "Ctrl+A"),
+            Item("&Invert Selection", InvertSelectionAny),
         ]);
 
         // View
@@ -111,19 +115,20 @@ internal sealed partial class MainForm
             int s = size;
             _miViewModes.Add((Item(title, () => ChooseViewMode(s), Keys.Control | Keys.Shift | key), s));
         }
-        // The results' thumbnail sizes: in folder view Ctrl+Shift+1..8 change the folder's layout instead (the command
-        // bar's View menu), so these items, which would quietly change the hidden results, are not offered there.
+        // The results' thumbnail sizes and order: in folder view Ctrl+Shift+1..8 change the folder's layout instead (the
+        // command bar's View and Sort menus), so these items, which would quietly change the hidden results, are not
+        // offered there.
         var viewModesSeparator = new ToolStripSeparator();
         view.DropDownOpening += (_, _) =>
         {
             foreach (var (item, _) in _miViewModes) item.Available = !ExplorerShown;
-            viewModesSeparator.Available = !ExplorerShown;
+            viewModesSeparator.Available = sortBy.Available = !ExplorerShown;
         };
         // Shown again once the menu closes, so their keys keep working when the results show.
         view.DropDownClosed += (_, _) =>
         {
             foreach (var (item, _) in _miViewModes) item.Available = true;
-            viewModesSeparator.Available = true;
+            viewModesSeparator.Available = sortBy.Available = true;
         };
         view.DropDownItems.AddRange(
         [
@@ -356,6 +361,7 @@ internal sealed partial class MainForm
         ResetDiskCheck(_tab);
         _rows.Clear();
         _list.Invalidate();
+        _grid.RefreshThumbs();
         RunSearch(SearchReason.Refresh);
     }
 
@@ -375,6 +381,7 @@ internal sealed partial class MainForm
         {
             case Keys.Escape:
                 if (_filter.DroppedDown) break;
+                if (Control.FromHandle(msg.HWnd) is ToolStrip) break; // the command bar's: the keyboard goes back to where it was
                 // While an address is typed, Escape is the address box's: it closes the suggestion list when that is
                 // open (AutoComplete's own handling, so the key goes on to the box), else ends the typing. Never the window.
                 if (_breadcrumb.Editing && _address.Focused)
@@ -562,6 +569,18 @@ internal sealed partial class MainForm
 
     // ---- item actions -------------------------------------------------------------------------
 
+    /// <summary>
+    /// The selected results' paths for a command that takes at most <paramref name="max"/> files at once: none, and a
+    /// message saying so, when more are selected (<see cref="SelectionLimits"/>).
+    /// </summary>
+    List<string> SelectedPathsFor(string command, int max)
+    {
+        if (SelectionLimits.TooMany(_list.SelectedIndices.Count, max, command) is not { } message) return SelectedPaths(max);
+        MessageBox.Show(this, message, "Rock Preview", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return [];
+    }
+
+    /// <summary>The first <paramref name="max"/> of the selected results: a command that would leave the others out uses <see cref="SelectedPathsFor"/>.</summary>
     List<string> SelectedPaths(int max)
     {
         var list = new List<string>();
@@ -577,7 +596,29 @@ internal sealed partial class MainForm
             }
             catch (IndexOutOfRangeException) { }
         }
-        return list;
+        return ResultsStillCurrent ? list : []; // renumbered in between: these may be other files' paths
+    }
+
+    /// <summary>
+    /// The folders among the selected results, <paramref name="max"/> at most: as the index has them, without asking the
+    /// disk (one on a share that doesn't answer would freeze the window).
+    /// </summary>
+    List<string> SelectedResultFolders(int max)
+    {
+        var folders = new List<string>();
+        if (!ResultsCurrent) return folders;
+        var index = _resultIndex!;
+        foreach (int row in _list.SelectedRuns().SelectMany(run => Enumerable.Range(run.From, run.Count)))
+        {
+            if (row >= _ids.Length || folders.Count == max) break;
+            try
+            {
+                int id = _ids[row];
+                if (index.IsAlive(id) && index.IsDirectory(id)) folders.Add(index.GetFullPath(id));
+            }
+            catch (IndexOutOfRangeException) { }
+        }
+        return ResultsStillCurrent ? folders : [];
     }
 
     void OpenSelected()
@@ -602,13 +643,24 @@ internal sealed partial class MainForm
     }
     void OpenSelectedPath()
     {
+        if (ExplorerShown) return; // the results are hidden behind the folder view (Ctrl+Enter in the empty search box)
         RememberSearch();
         BrowseToSelectedItemFolder();
     }
-    void ShowInWindowsExplorer() => FileOps.OpenPath(this, SelectedPaths(64));
-    void Properties() => FileOps.Properties(this, SelectedPaths(8));
+    void ShowInWindowsExplorer() => FileOps.OpenPath(this, SelectedPathsFor("Show in Windows Explorer", SelectionLimits.Windows));
 
-    // "See more" commands: act on the Explorer view when it is showing, otherwise on the results.
+    /// <summary>Several files show in one sheet together, as in Explorer.</summary>
+    void Properties()
+    {
+        var paths = SelectedPathsFor("Properties", SelectionLimits.Menu);
+        if (paths.Count > 1 && ShellContextMenu.InvokeVerb(this, paths, "properties")) return;
+        if (paths.Count <= 8) FileOps.Properties(this, paths); // a sheet each
+        else _statusRight.Text = "Windows can't show the properties of these files together";
+    }
+
+    // "See more" and the menus' commands: act on the Explorer view when it is showing, otherwise on the results.
+    void OpenAny() { if (ExplorerShown) _explorer.SendToView("{ENTER}"); else OpenSelected(); }
+
     void SelectAllAny() { if (ExplorerShown) _explorer.SendToView("^a"); else SelectAll(); }
 
     void SelectNoneAny()
@@ -638,25 +690,33 @@ internal sealed partial class MainForm
         const int Ask = 5;
         int count = ExplorerShown ? _explorer.SelectedCount : _list.SelectedIndices.Count;
         if (count == 0) { _statusRight.Text = "Select the files to print"; return; }
+        if (!ExplorerShown && SelectionLimits.TooMany(count, SelectionLimits.Menu, "Print") is { } tooMany)
+        {
+            MessageBox.Show(this, tooMany, "Print", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         if (count > Ask && MessageBox.Show(this, $"Print {count:N0} files?", "Print", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
             return;
-        bool ok = ExplorerShown ? _explorer.InvokeVerbOnSelection("print") : SelectedPaths(100_000) is { Count: > 0 } paths && ShellContextMenu.InvokeVerb(this, paths, "print");
+        bool ok = ExplorerShown ? _explorer.InvokeVerbOnSelection("print") : ShellContextMenu.InvokeVerb(this, SelectedPaths(SelectionLimits.Menu), "print");
         if (!ok) _statusRight.Text = count == 1 ? "This file can't be printed from here" : "These files can't be printed from here";
     }
 
     void CopyFullName()
     {
-        var paths = SelectedPaths(1_000_000);
+        var paths = PathsToCopy();
         if (paths.Count > 0) FileOps.SetClipboardText(string.Join("\r\n", paths));
     }
 
     void CopyPath()
     {
-        var paths = SelectedPaths(1_000_000).Select(p => Path.GetDirectoryName(p.TrimEnd('\\')) ?? p);
+        var paths = PathsToCopy().Select(p => Path.GetDirectoryName(p.TrimEnd('\\')) ?? p);
         FileOps.SetClipboardText(string.Join("\r\n", paths));
     }
 
-    void CopyFiles(bool cut) => FileOps.SetClipboardFiles(SelectedPaths(100_000), cut);
+    /// <summary>The selected files whose names are copied as text: the folder view's while it shows, else the results'.</summary>
+    List<string> PathsToCopy() => ExplorerShown ? _explorer.GetSelectedPaths(SelectionLimits.Names) : SelectedPathsFor("Copying names", SelectionLimits.Names);
+
+    void CopyFiles(bool cut) => FileOps.SetClipboardFiles(SelectedPathsFor(cut ? "Cut" : "Copy", SelectionLimits.Files), cut);
 
     void PasteIntoSearch()
     {
@@ -678,15 +738,7 @@ internal sealed partial class MainForm
     void InvertSelection()
     {
         if (_ids.Length == 0) return;
-        var selected = new HashSet<int>(_list.GetSelectedIndices());
-        _list.BeginUpdate();
-        try
-        {
-            _list.SetAllSelected(false);
-            for (int i = 0; i < _ids.Length; i++)
-                if (!selected.Contains(i)) _list.SetSelected(i, true);
-        }
-        finally { _list.EndUpdate(); }
+        _list.InvertSelection();
         QueueStatusUpdate();
     }
 
@@ -706,7 +758,7 @@ internal sealed partial class MainForm
     void RenameFocused()
     {
         int i = FocusedIndex();
-        if (i < 0 || !_list.SelectedIndices.Contains(i))
+        if (i < 0 || !_list.IsItemSelected(i))
         {
             var sel = _list.GetSelectedIndices(1);
             i = sel.Length > 0 ? sel[0] : -1;
@@ -753,8 +805,14 @@ internal sealed partial class MainForm
     /// <summary>Explorer context menu for the current selection (shared by the details list and the thumbnail grid).</summary>
     void ShowSelectionMenu(Point screen, IWin32Window owner)
     {
-        var paths = SelectedPaths(2000);
+        var paths = SelectedPaths(SelectionLimits.Menu);
         if (paths.Count == 0) { ShowBackgroundMenu(screen); return; }
+        // Windows' own menu would work on the first of a bigger selection only: Rock Preview's takes all of it.
+        if (_list.SelectedIndices.Count > SelectionLimits.Menu)
+        {
+            ShowFallbackMenu(screen, $"Windows' own menu works on up to {SelectionLimits.Menu:N0} files at once");
+            return;
+        }
 
         // After Open: Open file location, then (moved up from the shell's items) Open with.
         var extras = new List<ExtraMenuItem>
@@ -764,7 +822,8 @@ internal sealed partial class MainForm
             new("Copy &Full Name to Clipboard", CopyFullName),
             new("Copy Folder Pat&h to Clipboard", CopyPath),
         };
-        var folders = paths.Count <= 20 ? paths.Where(Directory.Exists).ToList() : [];
+        var folders = paths.Count <= 20 ? SelectedResultFolders(20) : [];
+        if (paths.Any(PhoneServer.CanOffer)) extras.Insert(1, new("RShare", OpenRShare));
         if (folders.Count > 0) extras.Insert(1, new("Open in new &tab", () => { foreach (var f in folders) NewTab(f); }));
         if (paths.Count == 1 && !_app.IsDemo && _app.Settings.RunHistoryEnabled) extras.Add(new("Set R&un Count...", () => SetRunCount(paths[0])));
         bool shown;
@@ -780,15 +839,18 @@ internal sealed partial class MainForm
         if (!shown) ShowFallbackMenu(screen);
     }
 
-    void ShowFallbackMenu(Point screen)
+    /// <summary>Rock Preview's own right-click menu, where Windows' can't show; <paramref name="note"/>, greyed at the top, says why.</summary>
+    void ShowFallbackMenu(Point screen, string? note = null)
     {
         var m = new ContextMenuStrip();
+        if (note is not null) m.Items.AddRange([new ToolStripMenuItem(note) { Enabled = false }, new ToolStripSeparator()]);
         var open = Item("&Open", OpenSelected);
         open.Font = new Font(open.Font, FontStyle.Bold);
         m.Items.AddRange(
         [
             open,
             Item("Open file &location", OpenSelectedPath),
+            Item("RShare", OpenRShare),
             new ToolStripSeparator(),
             Item("Copy a&s Path", CopyAsPath),
             Item("Copy &Full Name to Clipboard", CopyFullName),
@@ -860,41 +922,7 @@ internal sealed partial class MainForm
         m.Show(screen);
     }
 
-    // ---- export / bookmarks / about -----------------------------------------------------------
-
-    async void Export()
-    {
-        using var dlg = new SaveFileDialog
-        {
-            Title = "Export Result List",
-            Filter = "Everything File List (*.efu)|*.efu|CSV (Comma delimited) (*.csv)|*.csv|Text (*.txt)|*.txt",
-            FilterIndex = Math.Clamp(_app.Settings.LastExportType, 0, 2) + 1,
-            FileName = "Untitled",
-            AddExtension = true,
-            OverwritePrompt = true,
-        };
-        if (dlg.ShowDialog(this) != DialogResult.OK) return;
-        int type = dlg.FilterIndex - 1;
-        _app.Settings.LastExportType = type;
-        var columns = _list.Columns.Cast<ColumnHeader>().OrderBy(c => c.DisplayIndex).Select(c => (ColumnDef)c.Tag!).ToList();
-        // The ids are read in the index they came from; renumbered meanwhile (a compaction), there is nothing to write yet.
-        var ids = ResultsCurrent ? _ids : [];
-        var index = _resultIndex ?? _app.IndexManager.Index;
-        // No results to read (a listing's were let go of when the folder view showed again): their generation and Matching
-        // text belong to the listing, not to the main index written instead, and would only fail the check with no row to write.
-        bool dropped = _resultIndex is null;
-        Cursor = Cursors.WaitCursor;
-        try
-        {
-            await ResultExporter.ExportAsync(dlg.FileName, (ExportFormat)type, index, ids, columns, dropped ? null : ContentExportText(),
-                dropped ? null : _resultGeneration);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"Unable to export.\n\n{ex.Message}", "Export", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-        finally { Cursor = Cursors.Default; }
-    }
+    // ---- bookmarks / about --------------------------------------------------------------------
 
     void AddBookmark()
     {

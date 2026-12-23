@@ -117,7 +117,7 @@ public sealed class StorePackageTests
         Assert.True(helper > 0, "Program.Main doesn't hand the helper's command line to IndexHelper.Run");
         // Before Setup, the Store's startup, the command line, the single-instance mutex and every window.
         foreach (string later in new[] { "Setup.IsSetupLaunch(args)", "StorePackage.StartedWithWindows()", "CommandLine.Parse(args)",
-                     "new Mutex(", "ApplicationConfiguration.Initialize()", "AnythingApp.Create(" })
+                     "InstanceLock.Take(", "ApplicationConfiguration.Initialize()", "AnythingApp.Create(" })
         {
             int at = program.IndexOf(later, StringComparison.Ordinal);
             Assert.True(at > helper, $"{later} comes before the helper's mode");

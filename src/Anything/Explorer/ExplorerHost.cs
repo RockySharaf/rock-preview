@@ -124,6 +124,11 @@ internal sealed partial class ExplorerHost : Control
     [Browsable(false), DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string? CurrentArchive { get; private set; }
 
+    /// <summary>The place that the view names for a drop ("Copy to Photos"): the open folder (a library by its parsing name), or the one in it with that name.</summary>
+    public string? FolderNamed(string name)
+        => string.Equals(name, CurrentDisplayName, StringComparison.OrdinalIgnoreCase) ? CurrentPath ?? CurrentParsingName
+            : CurrentPath != null ? Path.Join(CurrentPath, name) : null;
+
     public bool HasLocation => _current != null;
     /// <summary>The open location's ID list (null before the first folder), to name it to Windows without asking the disk.</summary>
     public byte[]? CurrentIdList => _current;
@@ -216,13 +221,14 @@ internal sealed partial class ExplorerHost : Control
 
     void ReleaseBrowser()
     {
+        _wait = null;
         var b = _browser;
         if (b == null) return;
         _browser = null;
         _selectionTimer.Stop();
         try { if (_cookie != 0) b.Unadvise(_cookie); } catch { }
         try { ((IObjectWithSite)b).SetSite(null); } catch { }
-        _menuHook.EndOpenInNewTab(raise: false); // a menu still open: its hook goes with the view
+        _menuHook.EndItemsMenu(raise: false); // a menu still open: its hook goes with the view
         _menuHook.ReleaseHandle();
         try { b.Destroy(); } catch { }
         try { Marshal.FinalReleaseComObject(b); } catch { }
@@ -320,23 +326,41 @@ internal sealed partial class ExplorerHost : Control
     /// <summary>
     /// Navigates to a path, "shell:" location or parsing name ("::{GUID}"). When <paramref name="selectPath"/>
     /// is given, that item is selected once it appears. <paramref name="leavingPage"/>: the search page the window showed
-    /// over this folder, kept with it in Back. Returns false if the location can't be resolved.
+    /// over this folder, kept with it in Back. Returns false if the location can't be resolved; one on another computer that
+    /// doesn't answer at once is waited for (<see cref="Waiting"/>).
     /// </summary>
     public bool Navigate(string location, string? selectPath = null, SearchPage? leavingPage = null)
     {
         if (_browser == null || string.IsNullOrWhiteSpace(location)) return false;
         location = Environment.ExpandEnvironmentVariables(location.Trim().Trim('"'));
         if (location.Length == 2 && location[1] == ':') location += "\\";
+        StopWaiting();
+        if (NetworkPlaces.MayKeepWaiting(location))
+            return WhenItAnswers(location, () => AskFor(location), (found, late) => OpenFound(found, location, late, selectPath, leavingPage)) ?? true;
         var iid = ShellNative.IID_IShellItem;
-        if (ShellNative.SHCreateItemFromParsingName(location, IntPtr.Zero, ref iid, out var item) != ShellNative.S_OK || item == null)
-            return false;
+        return ShellNative.SHCreateItemFromParsingName(location, IntPtr.Zero, ref iid, out var item) == ShellNative.S_OK && item != null
+            && Open(item, selectPath, leavingPage);
+    }
+
+    /// <summary>Opens a place another computer answered for. When that came <paramref name="late"/>, nobody else says that it can't.</summary>
+    bool OpenFound(Found found, string location, bool late, string? selectPath = null, SearchPage? leavingPage = null)
+    {
+        bool opened = found.IdList is { } idList && ShellNative.ItemOf(idList) is { } item && Open(item, selectPath, leavingPage);
+        if (!opened && late) NavigationFailed?.Invoke($"Can't open \"{location}\"");
+        return opened;
+    }
+
+    bool Open(IShellItem item, string? selectPath, SearchPage? leavingPage)
+    {
+        if (_browser == null) return false;
         _selectAfterNavigate = selectPath;
         _selectItemAfterNavigate = _selectItemIn = null;
         _renameAfterSelect = false;
         _pendingItem = item;
         GiveUpStep();
         var before = _leaving;
-        _leaving = _leaving.Start(leavingPage, IdListOf(item)); // before browsing: the navigation can complete inside BrowseToObject
+        _told = IdListOf(item);
+        _leaving = _leaving.Start(leavingPage, _told); // before browsing: the navigation can complete inside BrowseToObject
         if (_browser.BrowseToObject(item, ShellNative.SBSP_ABSOLUTE) == ShellNative.S_OK) return true;
         _leaving = before; // this one never started: an earlier one still opening keeps its page
         return false;
@@ -364,37 +388,30 @@ internal sealed partial class ExplorerHost : Control
 
     bool Navigate(byte[] pidl, bool historyNavigation)
     {
-        if (_browser == null) return false;
-        IntPtr p = Marshal.AllocCoTaskMem(pidl.Length);
-        try
-        {
-            Marshal.Copy(pidl, 0, p, pidl.Length);
-            var iid = ShellNative.IID_IShellItem;
-            if (ShellNative.SHCreateItemFromIDList(p, ref iid, out var item) != ShellNative.S_OK || item == null) return false;
-            if (!historyNavigation) GiveUpStep();
-            var (wasHistory, wasPending) = (_historyNavigation, _pendingItem);
-            _historyNavigation = historyNavigation;
-            _pendingItem = item;
-            if (_browser.BrowseToObject(item, ShellNative.SBSP_ABSOLUTE) == ShellNative.S_OK) return true;
-            // Refused: the navigation still opening is the one that completes, and it isn't taken for this Back or
-            // Forward (which would keep it out of the history, the folder left and its search page with it).
-            (_historyNavigation, _pendingItem) = (wasHistory, wasPending);
-            return false;
-        }
-        finally { Marshal.FreeCoTaskMem(p); }
+        if (_browser == null || ShellNative.ItemOf(pidl) is not { } item) return false;
+        if (!historyNavigation) GiveUpStep();
+        var (wasHistory, wasPending) = (_historyNavigation, _pendingItem);
+        _historyNavigation = historyNavigation;
+        _pendingItem = item;
+        _told = pidl;
+        if (_browser.BrowseToObject(item, ShellNative.SBSP_ABSOLUTE) == ShellNative.S_OK) return true;
+        // Refused: the navigation still opening is the one that completes, and it isn't taken for this Back or
+        // Forward (which would keep it out of the history, the folder left and its search page with it).
+        (_historyNavigation, _pendingItem) = (wasHistory, wasPending);
+        return false;
     }
 
     public void GoBack()
     {
-        if (_current == null || !_history.CanGoBack) return;
-        Step(back: true, leavingPage: null);
+        if (_current == null || _history.BackEntry is not { } to) return;
+        StepWhenItAnswers(to.Place, () => { if (_history.BackEntry == to) Step(back: true, leavingPage: null); });
     }
 
     /// <summary>Forward; <paramref name="leavingPage"/>: the search page the window showed over this folder, kept with it in Back.</summary>
     public void GoForward(SearchPage? leavingPage = null)
     {
-        if (_current == null || !_history.CanGoForward) return;
-        Step(back: false, leavingPage);
+        if (_current == null || _history.ForwardEntry is not { } to) return;
+        StepWhenItAnswers(to.Place, () => { if (_history.ForwardEntry == to) Step(back: false, leavingPage); });
     }
 
     void Step(bool back, SearchPage? leavingPage)
@@ -465,13 +482,20 @@ internal sealed partial class ExplorerHost : Control
     /// </summary>
     public void GoUp(SearchPage? leavingPage = null)
     {
-        if (_browser == null || _current == null || IdList.Parent(_current) is not { } parent) return;
+        if (_browser == null || _current is not { } from || IdList.Parent(from) is not { } parent) return;
+        StepWhenItAnswers(parent, () => { if (_current == from) GoUp(from, parent, leavingPage); });
+    }
+
+    void GoUp(byte[] from, byte[] parent, SearchPage? leavingPage)
+    {
+        if (_browser == null) return;
         _selectAfterNavigate = null;
         _renameAfterSelect = false;
-        _selectItemAfterNavigate = IdList.LastItem(_current);
+        _selectItemAfterNavigate = IdList.LastItem(from);
         _selectItemIn = parent;
         GiveUpStep();
         var before = _leaving;
+        _told = parent;
         _leaving = _leaving.Start(leavingPage, parent);
         if (_browser.BrowseToIDList(IntPtr.Zero, ShellNative.SBSP_PARENT) != ShellNative.S_OK)
         {
@@ -620,7 +644,7 @@ internal sealed partial class ExplorerHost : Control
         {
             if (view.GetWindow(out IntPtr hwnd) != ShellNative.S_OK || hwnd == IntPtr.Zero || hwnd == _menuHook.Handle) return;
             _menuHook.Host ??= this;
-            _menuHook.EndOpenInNewTab(raise: false);
+            _menuHook.EndItemsMenu(raise: false);
             _menuHook.ReleaseHandle();
             _menuHook.AssignHandle(hwnd);
         }
@@ -630,8 +654,7 @@ internal sealed partial class ExplorerHost : Control
 
     /// <summary>
     /// The folder view's window, which owns the menu it shows for the items right-clicked: as that menu opens (the first
-    /// popup of a menu loop it starts), "Open with" moves up to right after the default verb, Open, and a single folder's
-    /// menu gets "Open in new tab" at its top (ExplorerHost.NewTab.cs).
+    /// popup of a menu loop it starts), our own items go in (ExplorerHost.MenuItems.cs).
     /// </summary>
     sealed partial class ViewMenuHook : NativeWindow
     {
@@ -647,23 +670,20 @@ internal sealed partial class ExplorerHost : Control
                     break;
                 case Anything.Interop.Native.WM_INITMENUPOPUP when _firstPopup:
                     _firstPopup = false;
-                    try
-                    {
-                        int open = Anything.Interop.Native.GetMenuDefaultItem(m.WParam, 1, Anything.Interop.Native.GMDI_USEDISABLED);
-                        if (open >= 0) Anything.Interop.MenuOrder.MoveOpenWith(m.WParam, open + 1);
-                        if (open >= 0) AddOpenInNewTab(m.WParam); // an item's menu (the background's has no default)
-                    }
+                    try { OnMenuOpening(m.WParam); }
                     catch (Exception) { }
                     break;
+                case Anything.Interop.Native.WM_INITMENUPOPUP: _submenus++; break;
+                case WM_UNINITMENUPOPUP: _submenus--; break;
                 case WM_MENUSELECT:
-                    TrackOpenInNewTab(m.WParam, m.LParam);
+                    TrackItemsMenu(m.WParam, m.LParam);
                     break;
                 case WM_EXITMENULOOP:
                     _firstPopup = false;
-                    EndOpenInNewTab(raise: true);
+                    EndItemsMenu(raise: true);
                     break;
                 case WM_NCDESTROY:
-                    EndOpenInNewTab(raise: false);
+                    EndItemsMenu(raise: false);
                     base.WndProc(ref m);
                     ReleaseHandle();
                     return;
@@ -918,12 +938,13 @@ internal sealed partial class ExplorerHost : Control
     bool OnDefaultCommand()
     {
         if (OpenShortcutFolder()) return true; // a shortcut to a folder opens it here, whatever opens folders (ExplorerHost.Links.cs)
-        if (!OpenFoldersInPlace && !ExplorerReplacement.IsEnabled()) return false; // also when turned on elsewhere (Setup)
-        var selected = GetSelectedPaths(2, SIGDN.DesktopAbsoluteParsing);
-        if (selected.Count != 1) return false;
-        string target = selected[0];
-        if (!Directory.Exists(target) && !string.Equals(target, ThisPcParsingName, StringComparison.OrdinalIgnoreCase)) return false;
-        BeginInvoke(() => Navigate(target)); // not inside the view's own callback
+        if (OpenSelectionInExplorer()) return true; // running as administrator: files get the user's normal rights (ExplorerHost.AsUser.cs)
+        string? folder = GetSelectedFolders(1) is [var one] ? one : null; // without asking its disk, or its computer, for it
+        if (!OpenFoldersInPlace && !ExplorerReplacement.IsEnabled()) // also when turned on elsewhere (Setup)
+            return folder != null && OpensWhenItAnswers(folder);
+        if (folder == null && !(GetSelectedPaths(2, SIGDN.DesktopAbsoluteParsing) is [var place]
+                && string.Equals(place, ThisPcParsingName, StringComparison.OrdinalIgnoreCase))) return false;
+        OpenAfterCommand(folder ?? ThisPcParsingName);
         return true;
     }
 
@@ -1385,6 +1406,7 @@ internal sealed partial class ExplorerHost : Control
     /// <summary>Runs a shell verb on the selected items: "cut", "copy", "delete", "properties", "Windows.ModernShare"...</summary>
     public bool InvokeVerbOnSelection(string verb)
     {
+        if (RunVerbInExplorer(verb)) return true; // running as administrator (ExplorerHost.AsUser.cs)
         var fv = GetView<IFolderView2>(ShellNative.IID_IFolderView2);
         if (fv == null) return false;
         try { return fv.InvokeVerbOnSelection(verb) == ShellNative.S_OK; }
@@ -1460,26 +1482,59 @@ internal sealed partial class ExplorerHost : Control
         finally { Marshal.ReleaseComObject(view); }
     }
 
+    /// <summary>
+    /// Selects what isn't selected, and only that. The items are taken from the view, and given back to it, all together:
+    /// asked for one by its place, it looks through the whole folder, which took 10 seconds in a folder of 5,000 files.
+    /// </summary>
     public void InvertSelection()
     {
         var fv = GetView<IFolderView2>(ShellNative.IID_IFolderView2);
         if (fv == null) return;
+        List<IntPtr> all = [], selected = [];
+        IntPtr block = IntPtr.Zero;
         try
         {
-            if (fv.ItemCount(0x2 /* SVGIO_ALLVIEW */, out int count) != ShellNative.S_OK) return;
-            for (int i = 0; i < count; i++)
-            {
-                if (fv.Item(i, out var pidl) != ShellNative.S_OK || pidl == IntPtr.Zero) continue;
-                try
-                {
-                    fv.GetSelectionState(pidl, out uint state);
-                    fv.SelectItem(i, (state & ShellNative.SVSI_SELECT) != 0 ? ShellNative.SVSI_DESELECT : ShellNative.SVSI_SELECT);
-                }
-                finally { Marshal.FreeCoTaskMem(pidl); }
-            }
+            all = ItemIds(fv, 0x2 /* SVGIO_ALLVIEW */);
+            selected = ItemIds(fv, 0x1 /* SVGIO_SELECTION */);
+            var had = selected.Select(Key).ToHashSet();
+            IntPtr[] others = [.. all.Where(id => !had.Contains(Key(id)))];
+            if (all.Count == 0) return;
+            SelectNone();
+            if (others.Length == 0) return;
+            block = Marshal.AllocCoTaskMem(others.Length * IntPtr.Size);
+            Marshal.Copy(others, 0, block, others.Length);
+            fv.SelectAndPositionItems((uint)others.Length, block, IntPtr.Zero /* they stay where they are */, ShellNative.SVSI_SELECT);
         }
         catch (COMException) { }
-        finally { Marshal.ReleaseComObject(fv); }
+        finally
+        {
+            if (block != IntPtr.Zero) Marshal.FreeCoTaskMem(block);
+            foreach (var id in all.Concat(selected)) ShellNative.ILFree(id);
+            Marshal.ReleaseComObject(fv);
+        }
+
+        static string Key(IntPtr id) => Convert.ToBase64String(ShellNative.CopyPidl(id));
+    }
+
+    /// <summary>The ID lists (within their folder) of all the view's items, or of those selected, for the caller to free.</summary>
+    static List<IntPtr> ItemIds(IFolderView2 fv, uint which)
+    {
+        var ids = new List<IntPtr>();
+        var iid = typeof(IEnumIDList).GUID;
+        if (fv.Items(which, ref iid, out var ptr) != ShellNative.S_OK || ptr == IntPtr.Zero) return ids;
+        object? obj = null;
+        try
+        {
+            obj = Marshal.GetObjectForIUnknown(ptr);
+            if (obj is not IEnumIDList items) return ids;
+            while (items.Next(1, out var id, out uint got) == ShellNative.S_OK && got == 1 && id != IntPtr.Zero) ids.Add(id);
+            return ids;
+        }
+        finally
+        {
+            if (obj != null) Marshal.ReleaseComObject(obj);
+            Marshal.Release(ptr);
+        }
     }
 
     /// <summary>The current shell view (an IShellView RCW) for siting shell menus; the caller releases it.</summary>
@@ -1833,6 +1888,7 @@ internal sealed partial class ExplorerHost : Control
     {
         public int OnNavigationPending(IntPtr pidlFolder)
         {
+            host.OnOpening(pidlFolder);
             host._thisPcPending = string.Equals(ShellNative.NameOf(pidlFolder, SIGDN.DesktopAbsoluteParsing), ThisPcParsingName, StringComparison.OrdinalIgnoreCase);
             // No select until the new folder has opened: its view may already be the current one before it completes,
             // and an item ID from the folder being left would pick a same-named item there. Completion restarts it.

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using Anything.Core.Content.Indexing;
 using Microsoft.Win32;
 
 namespace Anything.Core.Indexing;
@@ -129,6 +130,34 @@ public static class Drives
             list.Add((local, share));
         }
         return list;
+    }
+
+    /// <summary>
+    /// Whether a folder is on a drive that is plugged in and out: a USB stick or disk, a memory card. A USB disk calls
+    /// itself fixed, but its bus tells. False when Windows doesn't say.
+    /// </summary>
+    internal static bool CanBeUnplugged(string folder)
+    {
+        using var quiet = QuietErrors();
+        return ContentNative.VolumePathOf(folder) is { } volume
+               && (KindOf(volume) == DriveKind.Removable || BusOf(volume) is 4 /* FireWire */ or 7 /* USB */ or 12 /* SD */);
+    }
+
+    /// <summary>How the disk of a volume ("C:\") is attached, as a STORAGE_BUS_TYPE; 0 when Windows doesn't say.</summary>
+    internal static unsafe int BusOf(string volume)
+    {
+        if (ContentNative.VolumeNameOf(volume) is not { } name) return 0;
+        // No access asked for: enough to ask what the device is, for any account.
+        using var h = Native.CreateFile(name.TrimEnd('\\'), 0, Native.FILE_SHARE_ALL, 0, Native.OPEN_EXISTING, 0, 0);
+        if (h.IsInvalid) return 0;
+        const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+        const int BusTypeAt = 28; // in STORAGE_DEVICE_DESCRIPTOR
+        long* query = stackalloc long[2]; // STORAGE_PROPERTY_QUERY: StorageDeviceProperty, PropertyStandardQuery (0, 0)
+        (query[0], query[1]) = (0, 0);
+        byte* answer = stackalloc byte[512];
+        return Native.DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, query, 12, answer, 512, out int got, 0) && got >= BusTypeAt + 4
+            ? *(int*)(answer + BusTypeAt)
+            : 0;
     }
 
     /// <summary>Maps <paramref name="local"/> ("P:") to the share for this session only: not remembered, no password prompt.</summary>

@@ -95,6 +95,20 @@ public static class QueryParser
         return QueryNode.And(node, filter);
     }
 
+    /// <summary>
+    /// One argument of a command line as query text (rockpreview-cli). Windows takes the quotes away before a program sees
+    /// its arguments, so content:"annual report" arrives as content:annual report. Its quotes go back around the value
+    /// alone: a ! or name: inside them would be text to look for. An argument with no space, or with quotes of its own (a
+    /// whole search in one argument), is query text already.
+    /// </summary>
+    public static string TermFromArgument(string argument)
+    {
+        if (!argument.Any(char.IsWhiteSpace) || argument.Contains('"')) return argument;
+        int value = new Parser(argument).SkipToValue();
+        if (value > 0 && string.IsNullOrWhiteSpace(argument[value..])) return argument; // file: with no text
+        return $"{argument[..value]}\"{argument[value..]}\"";
+    }
+
     /// <summary>Every modifier, restriction and function name, so a test can check the F1 help explains each one.</summary>
     internal static IEnumerable<string> KnownNames => Modifiers.Keys.Concat(Restrictions.Keys).Concat(Functions.Keys);
 
@@ -107,6 +121,18 @@ public static class QueryParser
         int _depth;
 
         public QueryNode Run(TermFlags flags) => ParseSequence(flags);
+
+        /// <summary>Where a term's own text starts: past any ! and names before it, and the operator of a function (size:&gt;).</summary>
+        public int SkipToValue()
+        {
+            while (!AtEnd)
+            {
+                if (s[_pos] == '!') { _pos++; SkipWs(); }
+                else if (!TryReadName(out string name)) break;
+                else if (!Modifiers.ContainsKey(name) && !Restrictions.ContainsKey(name)) { ReadOperator(); break; }
+            }
+            return _pos;
+        }
 
         bool AtEnd => _pos >= s.Length;
 
@@ -155,7 +181,23 @@ public static class QueryParser
             return alts.Count == 1 ? alts[0] : QueryNode.Or(alts);
         }
 
+        /// <summary>
+        /// How deep groups, NOTs and modifiers may stand inside each other. No search goes there: it is some file's text
+        /// pasted into the search box, and following it all the way down would run out of stack and end the app.
+        /// </summary>
+        const int MaxNesting = 200;
+        int _nesting;
+
         QueryNode? ParseUnary(TermFlags flags)
+        {
+            if (_nesting >= MaxNesting) { _pos = s.Length; return null; } // the rest is left out
+            _nesting++;
+            var node = ParseTerm(flags);
+            _nesting--;
+            return node;
+        }
+
+        QueryNode? ParseTerm(TermFlags flags)
         {
             if (AtEnd) return null;
             char c = s[_pos];

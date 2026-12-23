@@ -13,7 +13,7 @@ namespace Anything;
 internal sealed partial class SettingsForm
 {
     bool _contentChanged, _estimatesStale = true, _estimatedWhileScanning;
-    readonly ComboBox _contentMode = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ChoiceBox _contentMode = new();
     readonly NoteLabel _contentNote = new(), _addedFolderNote = new();
     readonly RowList _contentFolders = new();
     SubRow? _myFoldersRow, _networkDrivesRow;
@@ -25,7 +25,7 @@ internal sealed partial class SettingsForm
     readonly ToggleSwitch _myFolders = new(), _networkDrives = new(), _readEncrypted = new(), _readOnBattery = new(), _matchContentDefault = new(), _ocr = new();
     readonly List<(ContentKinds Kind, ToggleSwitch Switch)> _kindSwitches = [];
     readonly TextBox _extraExtensions = new();
-    readonly ComboBox _maxFileSize = new() { DropDownStyle = ComboBoxStyle.DropDownList }, _networkSpeed = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    readonly ChoiceBox _maxFileSize = new(), _networkSpeed = new();
     SettingCard? _modeCard, _readingCard, _searchContentCard;
     Button? _pauseButton, _showProblems, _retryProblems, _rebuildContent;
     Task? _contentRefresh;

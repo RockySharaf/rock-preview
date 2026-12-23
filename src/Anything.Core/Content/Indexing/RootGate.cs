@@ -21,6 +21,9 @@ internal readonly record struct RootGateState(RootStatus Status, bool HasEntries
 /// index was cleared since the last count), at most once a minute; HasEntries is left to the follower's own walk. What it
 /// counted describes the index of that moment: after an edge away from Ready (a rescan or a Rebuild starting, a load) or
 /// a Clear, no root is complete until a count made after it says so.
+/// A manager that has answered StateOfRoot for one of its roots answers for all of them: a name it doesn't know then is a
+/// root let go of (its drive is being ejected), gone or starting over, which counts as Offline: nothing is opened there, or
+/// the open file would block the eject.
 /// </summary>
 internal sealed class RootGate : IRootGate, IDisposable
 {
@@ -38,6 +41,7 @@ internal sealed class RootGate : IRootGate, IDisposable
     long _edges;
     long _loadedAt = long.MinValue;
     bool _loading, _again, _disposed;
+    volatile bool _answers;
     IndexState _lastState;
     Timer? _later;
 
@@ -62,9 +66,14 @@ internal sealed class RootGate : IRootGate, IDisposable
     /// <inheritdoc/>
     public RootGateState? StateOf(string rootName)
     {
-        // The name index answers itself when it can (StateOfRoot takes only its list lock and counts nothing); null means
-        // it doesn't hold the root, is loading or starting over, or can't tell (the demo's), so the last count decides.
-        if (_names.StateOfRoot(rootName) is { } state) return new RootGateState(state.Status, state.HasEntries, state.Complete);
+        // The name index answers itself when it can (StateOfRoot takes only its list lock and counts nothing); one that never
+        // has is loading, or can't tell (the demo's), so the last count decides.
+        if (_names.StateOfRoot(rootName) is { } state)
+        {
+            _answers = true;
+            return new RootGateState(state.Status, state.HasEntries, state.Complete);
+        }
+        if (_answers) return new RootGateState(RootStatus.Offline, HasEntries: true, Complete: false);
         var counted = Volatile.Read(ref _counted);
         if (!counted.Statuses.TryGetValue(rootName.TrimEnd('\\'), out var status)) return null;
         return new RootGateState(status, HasEntries: true, Complete: status == RootStatus.Ready && Current(counted));

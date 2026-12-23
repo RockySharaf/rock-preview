@@ -46,6 +46,48 @@ public sealed class VolumeRecordsTransferTests
         Assert.ThrowsAny<IOException>(() => VolumeRecords.ReadFrom(r));
     }
 
+    [Fact]
+    public void Drives_with_dozens_of_hard_links_for_every_file_are_taken()
+    {
+        // A backup drive that keeps every day's copy as hard links: far more names than records.
+        var records = new VolumeRecords();
+        records.EnsureRoot();
+        const int Days = 200, Files = 40;
+        for (int day = 0; day < Days; day++)
+        {
+            records.SetFromUsn(16 + day, VolumeRecords.RootRecord, $"day {day}", FileAttributes.Directory);
+            for (int file = 0; file < Files; file++) records.SetFromUsn(16 + Days + file, 16 + day, $"file {file}", FileAttributes.Archive);
+        }
+        var copy = RoundTrip(records);
+        Assert.Equal(1 + Days + Days * Files, Paths(copy).Count);
+    }
+
+    [Theory]
+    [InlineData(1 << 30, 0)] // records it doesn't have
+    [InlineData(16, 1 << 30)] // more names than NTFS allows
+    [InlineData(-1, 0)]
+    public void Counts_the_data_cannot_bear_out_are_refused_without_taking_the_memory(int records, int links)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write(records);
+            if (links > 0)
+            {
+                w.Write(new byte[records * (1 + 4 * 8)]); // no names, then parents, sizes and two dates
+                w.Write(false); // no dates accessed
+                w.Write(new byte[records * 5]); // attributes, flags
+                w.Write(links);
+            }
+        }
+        ms.Position = 0;
+        using var r = new BinaryReader(ms);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var ex = Assert.ThrowsAny<Exception>(() => VolumeRecords.ReadFrom(r));
+        Assert.True(ex is IOException or InvalidDataException, ex.ToString());
+        Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < 64L << 20);
+    }
+
     static VolumeRecords RoundTrip(VolumeRecords records)
     {
         using var ms = new MemoryStream();

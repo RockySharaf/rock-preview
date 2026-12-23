@@ -35,6 +35,30 @@ public static class NewWindowBounds
     public static Rectangle MoveOnto(Rectangle bounds, Rectangle from, Rectangle to)
         => Clamp(new Rectangle(bounds.X - from.X + to.X, bounds.Y - from.Y + to.Y, bounds.Width, bounds.Height), to);
 
+    /// <summary>As much of a window's title row as must be on one screen (pixels) to take hold of it and drag it.</summary>
+    public const int GripWidth = 200, GripHeight = 20;
+
+    /// <summary>
+    /// <paramref name="bounds"/> as they are while enough of the title row is on one of the screens to drag the window by;
+    /// else pushed inside the screen it is most on, or nearest to. A window left on a monitor that is gone or smaller now
+    /// could otherwise open with a few pixels showing.
+    /// </summary>
+    public static Rectangle Reachable(Rectangle bounds, IReadOnlyList<Rectangle> workingAreas)
+    {
+        var grip = new Rectangle(bounds.X, bounds.Y, bounds.Width, GripHeight);
+        foreach (var area in workingAreas)
+            if (Rectangle.Intersect(grip, area) is var on && on.Height == GripHeight && on.Width >= Math.Min(GripWidth, bounds.Width)) return bounds;
+        if (workingAreas.Count == 0) return bounds;
+        return Clamp(bounds, workingAreas.OrderByDescending(a => Size(Rectangle.Intersect(bounds, a))).ThenBy(a => Distance(bounds, a)).First());
+
+        static long Size(Rectangle r) => (long)r.Width * r.Height;
+        static long Distance(Rectangle a, Rectangle b)
+        {
+            long x = a.X + a.Width / 2 - (b.X + b.Width / 2), y = a.Y + a.Height / 2 - (b.Y + b.Height / 2);
+            return x * x + y * y;
+        }
+    }
+
     /// <summary><paramref name="bounds"/> pushed inside <paramref name="area"/>, keeping its size where it fits.</summary>
     public static Rectangle Clamp(Rectangle bounds, Rectangle area)
     {

@@ -34,6 +34,15 @@ public class ByteSourcesTests
     }
 
     [Fact]
+    public void The_awake_clock_goes_on_with_the_others_while_the_PC_is_awake()
+    {
+        long awake = ReaderNative.AwakeMs(), ticks = Environment.TickCount64;
+        Assert.InRange(awake, 1, ticks + 100); // never ahead: it leaves the PC's sleep out
+        Thread.Sleep(60);
+        Assert.InRange(ReaderNative.AwakeMs() - awake, 30, Environment.TickCount64 - ticks + 50);
+    }
+
+    [Fact]
     public void Budget_time_leaves_out_waits_and_cancellation_throws()
     {
         long now = 0;

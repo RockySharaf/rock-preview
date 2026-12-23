@@ -9,6 +9,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Anything.Preview.Interop;
+using Anything.Preview.Util;
 
 namespace Anything.Preview.UI;
 
@@ -17,6 +19,8 @@ internal sealed class TableView : UserControl
 {
     // Most matching cells kept (coloured, and visited by F3).
     private const int MaxHits = 50_000;
+    // Characters of a cell, a heading or the caption that are drawn: more than fit.
+    private const int MaxDrawn = 500;
     private readonly Label _caption = new() { Dock = DockStyle.Top, Height = 24, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(6, 0, 0, 0), Visible = false };
     private readonly Grid _grid = new();
     private TableData? _data;
@@ -54,6 +58,19 @@ internal sealed class TableView : UserControl
             GridColor = colors.GridLines;
             RowTemplate.Height = 20;
         }
+    }
+
+    /// <summary>
+    /// Draws the start of a long text only (copying takes all of it): Windows measures every character of what it is
+    /// given, however little fits, and a window full of long cells took it seconds.
+    /// </summary>
+    private sealed class Cell : DataGridViewTextBoxCell
+    {
+        protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex, DataGridViewElementStates cellState,
+            object? value, object? formattedValue, string? errorText, DataGridViewCellStyle cellStyle,
+            DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+            base.Paint(graphics, clipBounds, cellBounds, rowIndex, cellState, value, formattedValue is string s ? FileUtil.Shorten(s, MaxDrawn) : formattedValue,
+                errorText, cellStyle, advancedBorderStyle, paintParts);
     }
 
     public TableView()
@@ -99,7 +116,8 @@ internal sealed class TableView : UserControl
             _grid.RowHeadersWidth = Math.Max(40, TextRenderer.MeasureText(data.Rows.Count.ToString(), _grid.Font).Width + 18);
             for (int c = 0; c < data.Columns.Count; c++)
             {
-                int w = TextRenderer.MeasureText(data.Columns[c], _grid.Font).Width + 16;
+                string heading = FileUtil.Shorten(data.Columns[c], MaxDrawn);
+                int w = TextRenderer.MeasureText(heading, _grid.Font).Width + 16;
                 for (int r = 0; r < Math.Min(60, data.Rows.Count); r++)
                 {
                     var row = data.Rows[r];
@@ -108,15 +126,17 @@ internal sealed class TableView : UserControl
                 }
                 var col = new DataGridViewTextBoxColumn
                 {
-                    HeaderText = data.Columns[c], Width = Math.Clamp(w, 40, 420), SortMode = DataGridViewColumnSortMode.NotSortable,
-                    FillWeight = 1,
+                    HeaderText = heading, Width = Math.Clamp(w, 40, 420), SortMode = DataGridViewColumnSortMode.NotSortable,
+                    FillWeight = 1, CellTemplate = new Cell(),
                 };
                 _grid.Columns.Add(col);
             }
             _grid.RowCount = data.Rows.Count;
             _grid.CurrentCell = null; // no current-row glyph over the row numbers
-            string cap = data.Caption ?? "";
-            if (data.Truncated) cap += (cap.Length > 0 ? "  -  " : "") + "showing the first " + data.Rows.Count.ToString("N0") + " rows";
+            string cap = FileUtil.Shorten(data.Caption ?? "", MaxDrawn);
+            if (data.Truncated)
+                cap += (cap.Length > 0 ? "  -  " : "") + "showing the first " + data.Rows.Count.ToString("N0") + " rows"
+                    + (data.Columns.Count >= OfficePreview.MaxCols ? $" and {data.Columns.Count} columns" : "");
             _caption.Text = cap;
             _caption.Visible = cap.Length > 0;
         }
@@ -239,6 +259,8 @@ internal sealed class TableView : UserControl
 internal sealed class DocumentView : RichTextBox
 {
     private const int MaxChars = 400_000;
+    // How long RichEdit may take to read a document: the window doesn't answer meanwhile.
+    private const int MaxLoadMs = 5000;
     // Matches F3 can visit in one document.
     private const int MaxHits = 100_000;
     // An RTF file's matches are coloured one by one, each a selection and a format change whose cost grows with the
@@ -317,10 +339,10 @@ internal sealed class DocumentView : RichTextBox
             ResetForeColor();
             _onPage = false;
         }
+        CutShort = false;
         try
         {
-            _shownRtf = r.Rtf ?? BuildRtf(_blocks!, find);
-            Load(_shownRtf);
+            Load(r.Rtf ?? BuildRtf(_blocks!, find));
         }
         catch
         {
@@ -342,11 +364,26 @@ internal sealed class DocumentView : RichTextBox
         Clear();
     }
 
-    /// <summary>Loads RTF, timing it; the text read before is forgotten.</summary>
+    /// <summary>A document can bring pictures, but no objects of other programs.</summary>
+    protected override object CreateRichEditOleCallback() => new PicturesOnly();
+
+    /// <summary>The document took too long to load: only its beginning is shown.</summary>
+    public bool CutShort { get; private set; }
+
+    /// <summary>
+    /// Loads RTF, timing it; the text read before is forgotten. The bytes go in as they were in the file: the Rtf property
+    /// would turn them into this PC's code page first, and stop at the first zero.
+    /// </summary>
     private void Load(string rtf)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        Rtf = rtf;
+        _ = Handle;
+        using (var stream = new RtfStream(rtf, MaxLoadMs))
+        {
+            LoadFile(stream, RichTextBoxStreamType.RichText);
+            CutShort |= stream.Cut != null;
+            _shownRtf = stream.Cut ?? rtf;
+        }
         _loadMs = clock.ElapsedMilliseconds;
         _text = null;
     }
@@ -390,11 +427,10 @@ internal sealed class DocumentView : RichTextBox
             _builtWith = find;
             try
             {
-                _shownRtf = BuildRtf(_blocks, find);
-                Load(_shownRtf);
+                Load(BuildRtf(_blocks, find));
                 reloaded = true;
             }
-            catch (ArgumentException) { }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
         }
         // The colours of the last matches go back to what they were (a reload already did that).
         if (reloaded) ForgetSaved();
@@ -487,7 +523,7 @@ internal sealed class DocumentView : RichTextBox
                     Load(_shownRtf);
                     return;
                 }
-                catch (ArgumentException) { }
+                catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
             }
             WithoutRedraw(() =>
             {
@@ -926,11 +962,12 @@ internal sealed class DocumentView : RichTextBox
         }
         sb.Append('}');
         sb.Append(@"\viewkind4\uc1\f0\fs20\cf1\sa120 ");
-        int chars = 0;
+        int left = MaxChars;
         foreach (var b in blocks)
         {
-            if (chars > MaxChars) { sb.Append(@"\i (truncated)\i0\par "); break; }
-            chars += b.Text.Length;
+            bool cut = b.Text.Length > left; // one paragraph may be megabytes long
+            string text = cut ? b.Text[..left] : b.Text;
+            left -= text.Length;
             switch (b.Style)
             {
                 case DocBlockStyle.Title: sb.Append(@"\pard\sa200\fs40\b\cf2 "); break;
@@ -941,9 +978,10 @@ internal sealed class DocumentView : RichTextBox
                 case DocBlockStyle.Caption: sb.Append(@"\pard\sa120\fs18\i\cf3 "); break;
                 default: sb.Append(@"\pard\sa120\fs20\cf1 "); break;
             }
-            if (find == null) Escape(sb, b.Text);
-            else EscapeHighlighted(sb, b.Text, find, matchGroup);
+            if (find == null) Escape(sb, text);
+            else EscapeHighlighted(sb, text, find, matchGroup);
             sb.Append(@"\b0\i0\par").Append('\n');
+            if (cut) { sb.Append(@"\i (truncated)\i0\par "); break; }
         }
         sb.Append('}');
         return sb.ToString();

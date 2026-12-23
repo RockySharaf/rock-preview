@@ -17,9 +17,13 @@ public sealed class SearchEngine : ISearchEngine
     Timer? _releasePaths;
     const int PathCacheIdleMs = 15_000;
 
-    // Presorted order for the current sort key (large indexes only); see SortOrderCache.
+    // Presorted orders of the last sort keys used, the latest first (large indexes only); see SortOrderCache. A few of
+    // them, so that two windows sorted differently don't sort every entry again at each change. Each costs 12 bytes an
+    // entry, so all but the latest go once no search has used them for a while (a window closed or sorted otherwise).
     readonly object _orderGate = new();
-    SortOrderCache? _order;
+    readonly List<SortOrderCache> _orders = [];
+    Timer? _releaseOrders;
+    internal const int MaxOrders = 3;
 
     /// <summary>Index size from which searches use the presorted order (tests lower it).</summary>
     internal int SortCacheThreshold { get; set; } = 200_000;
@@ -30,8 +34,14 @@ public sealed class SearchEngine : ISearchEngine
     /// </summary>
     internal int DirectSortLimit { get; set; } = 50_000;
 
-    /// <summary>The key the presorted order is kept for, if any (tests).</summary>
-    internal SortKey? PresortedKey { get { lock (_orderGate) return _order?.Key; } }
+    /// <summary>The key of the presorted order used last, if any (tests).</summary>
+    internal SortKey? PresortedKey { get { lock (_orderGate) return _orders.Count > 0 ? _orders[0].Key : null; } }
+
+    /// <summary>The keys presorted orders are kept for, the latest used first (tests).</summary>
+    internal SortKey[] PresortedKeys { get { lock (_orderGate) return _orders.Select(o => o.Key).ToArray(); } }
+
+    /// <summary>How long an order that isn't the latest is kept without a search using it (tests lower it).</summary>
+    internal int OrderIdleMs { get; set; } = 120_000;
 
     /// <summary>Clock used for relative dates (today, last2weeks, ...). Tests inject a fixed "now".</summary>
     internal Func<DateTime> Clock { get; set; } = () => DateTime.Now;
@@ -73,22 +83,14 @@ public sealed class SearchEngine : ISearchEngine
                 _paths = paths;
             }
             (_releasePaths ??= new Timer(_ => _paths = null)).Change(PathCacheIdleMs, Timeout.Infinite);
-            var ctx = new SearchContext(index, paths, now);
+            var ctx = new SearchContext(index, paths, now) { Cancellation = cancellationToken };
             Content.Search.ContentSearch.Attach(ctx, content);
             if (sort is SortKey.RunCount or SortKey.DateRun) ctx.NeedRuns = true;
-            Matcher matcher;
-            try
-            {
-                var compiler = new QueryCompiler(ctx, largeIndex: index.Count > 200_000);
-                matcher = options.InsideFolders
-                    ? new InsideFoldersMatcher(compiler.Compile(q), filter is null ? null : compiler.Compile(filter), ctx.Count)
-                    : compiler.Compile(node);
-                ctx.Prepare(cancellationToken);
-            }
-            catch (QueryException ex)
-            {
-                return new SearchResults { Ids = [], Error = ex.Message, Elapsed = sw.Elapsed };
-            }
+            var compiler = new QueryCompiler(ctx, largeIndex: index.Count > 200_000);
+            Matcher matcher = options.InsideFolders
+                ? new InsideFoldersMatcher(compiler.Compile(q), filter is null ? null : compiler.Compile(filter), ctx.Count)
+                : compiler.Compile(node);
+            ctx.Prepare(cancellationToken);
 
             // Date accessed is never presorted (Everything's fast date accessed sort is off by default too): what the index
             // doesn't know is read from the disk per result, which a lasting order can't follow.
@@ -97,13 +99,14 @@ public sealed class SearchEngine : ISearchEngine
                 // Large index: filter a persistent presorted order instead of sorting the results.
                 lock (_orderGate)
                 {
+                    var cache = _orders.Find(o => o.Key == sort);
                     int[]? found = null;
                     if (matcher is not AllMatcher || ctx.Dupe)
                     {
                         found = Scan(index, matcher, ctx, cancellationToken);
-                        if (ctx.Dupe) found = DupeFilter(index, found);
+                        if (ctx.Dupe) found = DupeFilter(index, found, cancellationToken);
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (_order?.Key != sort && found.Length < index.LiveCount / 4 && found.Length <= DirectSortLimit)
+                        if (cache == null && found.Length < index.LiveCount / 4 && found.Length <= DirectSortLimit)
                         {
                             // A new sort key and a small result (a click on another column header): building the order
                             // of every entry takes seconds on millions, sorting the few results doesn't. Turned round for
@@ -115,9 +118,9 @@ public sealed class SearchEngine : ISearchEngine
                             return Content.Search.ContentSearch.Results(found, matcher, ctx, sw, cancellationToken);
                         }
                     }
-                    var cache = _order?.Key == sort ? _order : new SortOrderCache(sort);
+                    cache ??= new SortOrderCache(sort);
                     cache.Refresh(index, ctx, cancellationToken);
-                    _order = cache;
+                    Used(cache);
                     found = found is null ? cache.All(descending) : cache.Order(found, descending);
                     if (options.FoldersFirst) found = FoldersFirst(index, found);
                     return Content.Search.ContentSearch.Results(found, matcher, ctx, sw, cancellationToken);
@@ -125,17 +128,49 @@ public sealed class SearchEngine : ISearchEngine
             }
 
             int[] ids = Scan(index, matcher, ctx, cancellationToken);
-            if (ctx.Dupe) ids = DupeFilter(index, ids);
+            if (ctx.Dupe) ids = DupeFilter(index, ids, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             ResultSorter.Sort(index, ctx, ids, sort, descending, cancellationToken);
             if (options.FoldersFirst) ids = FoldersFirst(index, ids);
             return Content.Search.ContentSearch.Results(ids, matcher, ctx, sw, cancellationToken);
+        }
+        catch (QueryException ex)
+        {
+            return new SearchResults { Ids = [], Error = ex.Message, Elapsed = sw.Elapsed };
         }
         finally
         {
             Probe?.Invoke("unlocking");
             index.Lock.ExitReadLock();
         }
+    }
+
+    /// <summary>Puts the order a search used first, and lets the ones past the limit go (under the order gate).</summary>
+    void Used(SortOrderCache order)
+    {
+        order.LastUsed = Environment.TickCount64;
+        _orders.Remove(order);
+        _orders.Insert(0, order);
+        if (_orders.Count > MaxOrders) _orders.RemoveRange(MaxOrders, _orders.Count - MaxOrders);
+        if (_orders.Count > 1) (_releaseOrders ??= new Timer(_ => ReleaseOrders())).Change(OrderIdleMs, Timeout.Infinite);
+    }
+
+    /// <summary>Lets go of the orders no search has used for a while, but never of the latest: building it again takes seconds.</summary>
+    void ReleaseOrders()
+    {
+        // A search holds the gate as long as it runs: no thread waits for it here, the orders are looked at again later.
+        if (Monitor.TryEnter(_orderGate))
+        {
+            try
+            {
+                long now = Environment.TickCount64;
+                for (int i = _orders.Count - 1; i > 0; i--)
+                    if (now - _orders[i].LastUsed >= OrderIdleMs) _orders.RemoveAt(i);
+                if (_orders.Count <= 1) return;
+            }
+            finally { Monitor.Exit(_orderGate); }
+        }
+        _releaseOrders?.Change(OrderIdleMs, Timeout.Infinite);
     }
 
     static int[] Scan(FileIndex index, Matcher matcher, SearchContext ctx, CancellationToken ct)
@@ -152,8 +187,8 @@ public sealed class SearchEngine : ISearchEngine
             int cnt = 0;
             for (int id = lo; id < hi; id++)
             {
-                // Checked for every 2048 entries, matching or not: a slow test (date accessed from the disk) must stop too.
-                if ((id & 2047) == 0 && ct.IsCancellationRequested) break;
+                // Checked every few entries, matching or not: a slow test (date accessed from the disk) must stop too.
+                if ((id & 63) == 0 && ctx.Stopping) break;
                 if (!index.IsAlive(id)) continue;
                 if (!all && !matcher.IsMatch(id, ctx)) continue;
                 buf ??= ArrayPool<int>.Shared.Rent(hi - lo);
@@ -166,6 +201,7 @@ public sealed class SearchEngine : ISearchEngine
             }
         });
         ct.ThrowIfCancellationRequested();
+        ctx.SlowNames(); // stopped by a regular expression that is too slow
 
         int total = 0;
         foreach (int c in counts) total += c;
@@ -198,15 +234,21 @@ public sealed class SearchEngine : ISearchEngine
     }
 
     /// <summary>dupe: keeps only entries whose name (case-insensitive) occurs more than once in the result set.</summary>
-    static int[] DupeFilter(FileIndex index, int[] ids)
+    internal static int[] DupeFilter(FileIndex index, int[] ids, CancellationToken ct)
     {
         var counts = new Dictionary<string, int>(ids.Length, StringComparer.OrdinalIgnoreCase);
+        int seen = 0;
+        string NameOf(int id)
+        {
+            if ((seen++ & 4095) == 0) ct.ThrowIfCancellationRequested(); // a second or more on millions of names
+            return index.Name(id);
+        }
         foreach (int id in ids)
         {
-            string name = index.Name(id);
+            string name = NameOf(id);
             counts[name] = counts.TryGetValue(name, out int c) ? c + 1 : 1;
         }
-        return ids.Where(id => counts[index.Name(id)] > 1).ToArray();
+        return ids.Where(id => counts[NameOf(id)] > 1).ToArray();
     }
 
     public IReadOnlyList<(int Start, int Length)> GetHighlights(string query, SearchOptions options, string text)

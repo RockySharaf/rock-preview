@@ -38,15 +38,21 @@ internal sealed class SetupForm : Form
     string _networkNote = "";           // network folders setup doesn't count
     IReadOnlyList<string> _notByName = []; // folders searched inside that the user's name index doesn't hold: never read inside
     readonly bool _auto;                // the elevated copy, installing at once with the choices it was given
-    bool _done, _folderEdited, _contentTouched, _contentLoading;
+    bool _done, _waiting, _folderEdited, _contentTouched, _contentLoading;
     ContentEstimate? _documentsEstimate, _picturesEstimate;
-    readonly string? _hotkey = Setup.ConfiguredHotkey();
+    readonly string? _hotkey;
+
+    /// <summary>Whether the install went through (the elevated half of one for everyone tells the window that waits for it).</summary>
+    public bool Installed => _done;
 
     public SetupForm(Setup.Options o)
     {
         _o = o;
         _auto = o.Auto;
-        _existing = Setup.FindInstalled();
+        // The elevated half of an install for everyone (Setup.InstallForEveryone) may run as another account: it goes by
+        // what it was told, never by that account's own copy and settings.
+        _existing = o.OwnPartDone ? Setup.FindInstalled(o.TargetFolder, allUsers: true) : Setup.FindInstalled();
+        _hotkey = o.OwnPartDone ? null : Setup.ConfiguredHotkey();
         // Sizes are scaled here explicitly (fonts scale by themselves): logical px x DPI / 96.
         AutoScaleMode = AutoScaleMode.None;
         int dpi = DeviceDpi > 0 ? DeviceDpi : 96;
@@ -390,40 +396,46 @@ internal sealed class SetupForm : Form
             Close();
             return;
         }
-        _o.AllUsers = _everyone.Checked;
-        _o.Folder = _folder.Text.Trim();
-        _o.DesktopShortcut = _desktop.Checked;
-        _o.RunAsAdmin = _admin.Checked;
-        _o.StartWithWindows = _startup.Checked;
-        _o.ReplaceExplorer = _replace.Checked;
-        _o.IndexService = _service.Enabled && _service.Checked;
-        _o.CheckForUpdates = _updates.Checked;
-        if (!_auto) _o.Content = ChosenContent(); // the elevated copy keeps what the setup window chose
-        _o.Launch = _launch.Checked;
+        if (!_o.OwnPartDone) // the elevated half keeps what the window that waits for it chose
+        {
+            _o.AllUsers = _everyone.Checked;
+            _o.Folder = _folder.Text.Trim();
+            _o.DesktopShortcut = _desktop.Checked;
+            _o.RunAsAdmin = _admin.Checked;
+            _o.StartWithWindows = _startup.Checked;
+            _o.ReplaceExplorer = _replace.Checked;
+            _o.IndexService = _service.Enabled && _service.Checked;
+            _o.CheckForUpdates = _updates.Checked;
+            if (!_auto) _o.Content = ChosenContent();
+            _o.Launch = _launch.Checked;
+        }
         if (!Path.IsPathFullyQualified(_o.TargetFolder))
         {
             _status.Text = "Choose a full folder path, like C:\\Program Files\\Rock Preview.";
             return;
         }
 
-        // Installing for everyone needs administrator rights: continue in an elevated copy of this setup.
-        if (_o.AllUsers && !Program.IsElevated())
-        {
-            _o.Auto = true;
-            _o.AsUser = Setup.CurrentUserSid(); // the choices belong to this user, whoever's password elevates
-            if (Program.RelaunchElevated(_o.ToArgs())) { Close(); return; }
-            _o.Auto = false;
-            _o.AsUser = null;
-            _status.Text = "Administrator permission is needed to install for everyone. Choose \"Just me\" to install without it.";
-            return;
-        }
-
-        _estimateCts.Cancel(); // counting files is for choosing; installing doesn't wait for it
+        // Installing for everyone needs administrator rights: an elevated copy of this setup, whose window opens over this
+        // one, does what is for the whole PC, then this one the user's own part.
+        _waiting = _o.AllUsers && !Program.IsElevated();
+        if (!_waiting) _estimateCts.Cancel(); // counting files is for choosing; installing doesn't wait for it
         SetBusy(true);
         try
         {
-            await Task.Run(() => Setup.Install(_o, s => BeginInvoke(() => _status.Text = s)));
+            void Status(string s) => BeginInvoke(() => _status.Text = s);
+            int code = 0;
+            if (_waiting) code = await Task.Run(() => Setup.InstallForEveryone(_o, Status));
+            else await Task.Run(() => Setup.Install(_o, Status));
+            if (code != 0)
+            {
+                _status.Text = code == Setup.NotInstalled ? "Rock Preview was not installed." // that window said why
+                    : code is -1 or Setup.NoPermission
+                    ? "Administrator permission is needed to install for everyone. Choose \"Just me\" to install without it."
+                    : "Rock Preview was not installed: setup stopped before it was finished.";
+                return;
+            }
             _done = true;
+            _estimateCts.Cancel();
             _status.Text = _hotkey is not null
                 ? $"Rock Preview is installed. Press {_hotkey} anytime to open it, or find it in the Start menu."
                 : "Rock Preview is installed. You'll find it in the Start menu.";
@@ -443,15 +455,26 @@ internal sealed class SetupForm : Form
         }
         finally
         {
+            bool waited = _waiting;
+            _waiting = false;
             SetBusy(false);
-            if (_done)
+            if (_done || _o.OwnPartDone)
             {
                 foreach (Control c in new Control[] { _justMe, _everyone, _folder, _browse, _service, _desktop, _admin, _startup, _replace, _updates, _names, _documents, _pictures })
                     c.Enabled = false;
-                _launch.Enabled = true;
+                _launch.Enabled = _done;
                 _install.Focus();
             }
+            if (waited) Activate(); // the window that was in front of it has closed
         }
+        if (_done && _o.OwnPartDone) Close(); // the window that waits for this one goes on
+    }
+
+    /// <summary>Not while the elevated copy installs: the user's own part, which comes after it, would never be done.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (_waiting && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
     }
 
     void SetBusy(bool busy)

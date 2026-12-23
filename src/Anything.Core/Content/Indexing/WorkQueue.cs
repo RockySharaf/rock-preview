@@ -1,11 +1,71 @@
 namespace Anything.Core.Content.Indexing;
 
+/// <summary>FileIndex ids, one bit each (a million ids cost 125 KB), and how many there are.</summary>
+internal sealed class IdSet
+{
+    ulong[] _bits = new ulong[16];
+
+    /// <summary>Ids in the set.</summary>
+    public int Count { get; private set; }
+
+    /// <summary>Whether an id is in the set.</summary>
+    public bool Contains(int id) => (uint)id < (uint)(_bits.Length << 6) && (_bits[id >> 6] & (1UL << id)) != 0;
+
+    /// <summary>Adds an id; false when it was there already.</summary>
+    public bool Add(int id)
+    {
+        if (id < 0 || Contains(id)) return false;
+        int word = id >> 6;
+        if (word >= _bits.Length) Array.Resize(ref _bits, Math.Max(word + 1, _bits.Length * 2));
+        _bits[word] |= 1UL << id;
+        Count++;
+        return true;
+    }
+
+    /// <summary>Takes an id out; false when it wasn't there.</summary>
+    public bool Remove(int id)
+    {
+        if (!Contains(id)) return false;
+        _bits[id >> 6] &= ~(1UL << id);
+        Count--;
+        return true;
+    }
+
+    /// <summary>Takes out the first ids, at most <paramref name="max"/>.</summary>
+    public List<int> Take(int max)
+    {
+        var taken = new List<int>(Math.Min(max, Count));
+        for (int word = 0; word < _bits.Length && Count > 0 && taken.Count < max; word++)
+            while (_bits[word] != 0 && taken.Count < max)
+            {
+                int id = (word << 6) + System.Numerics.BitOperations.TrailingZeroCount(_bits[word]);
+                Remove(id);
+                taken.Add(id);
+            }
+        return taken;
+    }
+
+    /// <summary>Translates every id through a FileIndex.Compact remap; removed ids leave the set.</summary>
+    public void Remap(int[] remap)
+    {
+        foreach (int id in Take(Count))
+            if ((uint)id < (uint)remap.Length) Add(remap[id]);
+    }
+
+    /// <summary>Empties the set.</summary>
+    public void Clear()
+    {
+        Array.Clear(_bits);
+        Count = 0;
+    }
+}
+
 /// <summary>
 /// Files waiting to be read, by priority (most opened, newest, extractor upgrades, OCR later), local and network apart so
 /// the two lanes run side by side; network files round-robin over shares. It holds FileIndex ids of the follower's
 /// generation and a priority only (12 bytes a file): the key, path and stamp are worked out again at dispatch, so a
-/// queue of 850,000 files costs about 10 MB. A bitset says which ids are queued, so duplicates and removals are cheap
-/// (a removed id's heap entry is skipped when it comes up).
+/// queue of 850,000 files costs about 10 MB. Each heap knows which of its ids are queued, so duplicates and removals are
+/// cheap (a removed id's heap entry is skipped when it comes up), and how many files wait on each share is known.
 /// </summary>
 internal sealed class WorkQueue
 {
@@ -18,9 +78,6 @@ internal sealed class WorkQueue
     readonly Dictionary<string, Heap> _network = new(StringComparer.OrdinalIgnoreCase);
     readonly List<string> _shares = [];
     int _next;
-    ulong[] _queued = new ulong[1024];
-    ulong[] _isNetwork = new ulong[1024];
-    int _localCount, _networkCount;
 
     /// <summary>The priority of a file at a level, newer (by FILETIME) first within it; lower comes out sooner.</summary>
     public static long Priority(int level, long recencyFileTime)
@@ -30,16 +87,28 @@ internal sealed class WorkQueue
     public static int LevelOf(long priority) => (int)(priority >> LevelShift);
 
     /// <summary>Files queued.</summary>
-    public int Count => _localCount + _networkCount;
+    public int Count => LocalCount + NetworkCount;
 
     /// <summary>Local files queued.</summary>
-    public int LocalCount => _localCount;
+    public int LocalCount => _local.Queued.Count;
 
     /// <summary>Network files queued.</summary>
-    public int NetworkCount => _networkCount;
+    public int NetworkCount => NetworkCountOn(_ => true);
+
+    /// <summary>Files queued on the shares that <paramref name="ready"/> allows.</summary>
+    public int NetworkCountOn(Func<string, bool> ready)
+    {
+        int n = 0;
+        foreach (var (share, heap) in _network)
+            if (heap.Queued.Count > 0 && ready(share)) n += heap.Queued.Count;
+        return n;
+    }
+
+    /// <summary>The shares that have files queued.</summary>
+    public IEnumerable<string> Shares => _shares.Where(HasNetwork);
 
     /// <summary>Whether an id is queued.</summary>
-    public bool Contains(int id) => Bit(_queued, id);
+    public bool Contains(int id) => HeapOf(id) != null;
 
     /// <summary>
     /// Queues a file (network = its root's name, null for local). An id already queued keeps its place, unless the new
@@ -48,14 +117,10 @@ internal sealed class WorkQueue
     public void Enqueue(int id, long priority, string? networkRoot)
     {
         if (id < 0) return;
-        bool had = Contains(id);
-        if (had && LevelOf(priority) != Opened) return;
-        if (!had)
+        if (HeapOf(id) is { } had)
         {
-            Grow(id);
-            Set(_queued, id, true);
-            Set(_isNetwork, id, networkRoot != null);
-            if (networkRoot != null) _networkCount++; else _localCount++;
+            if (LevelOf(priority) == Opened) had.Push(priority, id);
+            return;
         }
         Heap heap;
         if (networkRoot == null) heap = _local;
@@ -65,6 +130,7 @@ internal sealed class WorkQueue
             _network[networkRoot] = heap;
             _shares.Add(networkRoot);
         }
+        heap.Queued.Add(id);
         heap.Push(priority, id);
     }
 
@@ -79,7 +145,7 @@ internal sealed class WorkQueue
             int i = (_next + tried) % _shares.Count;
             string s = _shares[i];
             var heap = _network[s];
-            if (heap.Entries == 0 || !ready(s)) continue;
+            if (heap.Queued.Count == 0 || !ready(s)) continue;
             if (TryPop(heap, out id, out priority))
             {
                 _next = (i + 1) % _shares.Count;
@@ -93,26 +159,17 @@ internal sealed class WorkQueue
         return false;
     }
 
-    /// <summary>Whether a share may have files queued (stale entries are dropped when it is asked for one).</summary>
-    public bool HasNetwork(string share) => _network.TryGetValue(share, out var h) && h.Entries > 0;
+    /// <summary>Whether a share has files queued.</summary>
+    public bool HasNetwork(string share) => _network.TryGetValue(share, out var h) && h.Queued.Count > 0;
 
-    /// <summary>Unqueues an id (its heap entry is skipped later).</summary>
-    public void Remove(int id)
-    {
-        if (!Contains(id)) return;
-        Set(_queued, id, false);
-        if (Bit(_isNetwork, id)) _networkCount--; else _localCount--;
-    }
+    /// <summary>Unqueues an id (its heap entry is skipped later); false when it wasn't queued.</summary>
+    public bool Remove(int id) => HeapOf(id)?.Queued.Remove(id) == true;
 
     /// <summary>Translates every id through a FileIndex.Compact remap; removed ids leave the queue.</summary>
     public void Remap(int[] remap)
     {
-        var oldQueued = _queued;
-        _queued = new ulong[Math.Max(16, (remap.Length >> 6) + 1)];
-        _isNetwork = new ulong[_queued.Length];
-        _localCount = _networkCount = 0;
-        _local.Remap(remap, oldQueued, this, network: false);
-        foreach (var heap in _network.Values) heap.Remap(remap, oldQueued, this, network: true);
+        _local.Remap(remap);
+        foreach (var heap in _network.Values) heap.Remap(remap);
     }
 
     /// <summary>Empties the queue (after Clear: a full reconcile queues again).</summary>
@@ -121,39 +178,26 @@ internal sealed class WorkQueue
         _local.Clear();
         _network.Clear();
         _shares.Clear();
-        Array.Clear(_queued);
-        Array.Clear(_isNetwork);
-        _localCount = _networkCount = 0;
+    }
+
+    /// <summary>The heap an id is queued in (a handful of shares at most); null when none.</summary>
+    Heap? HeapOf(int id)
+    {
+        if (_local.Queued.Contains(id)) return _local;
+        foreach (var heap in _network.Values)
+            if (heap.Queued.Contains(id)) return heap;
+        return null;
     }
 
     bool TryPop(Heap heap, out int id, out long priority)
     {
         while (heap.Pop(out priority, out id))
         {
-            if (!Contains(id)) continue;
-            Remove(id);
-            return true;
+            if (heap.Queued.Remove(id)) return true;
         }
         id = -1;
         priority = 0;
         return false;
-    }
-
-    void Grow(int id)
-    {
-        int need = (id >> 6) + 1;
-        if (need <= _queued.Length) return;
-        int size = Math.Max(need, _queued.Length * 2);
-        Array.Resize(ref _queued, size);
-        Array.Resize(ref _isNetwork, size);
-    }
-
-    static bool Bit(ulong[] bits, int id) => (uint)id < (uint)(bits.Length << 6) && (bits[id >> 6] & (1UL << id)) != 0;
-
-    static void Set(ulong[] bits, int id, bool on)
-    {
-        if (on) bits[id >> 6] |= 1UL << id;
-        else bits[id >> 6] &= ~(1UL << id);
     }
 
     /// <summary>A binary min-heap of (priority, id) in two parallel arrays.</summary>
@@ -163,8 +207,8 @@ internal sealed class WorkQueue
         int[] _ids = new int[64];
         int _n;
 
-        /// <summary>Heap entries, stale ones included.</summary>
-        public int Entries => _n;
+        /// <summary>The ids queued here (an id taken out leaves its entry behind).</summary>
+        public IdSet Queued { get; } = new();
 
         public void Push(long priority, int id)
         {
@@ -213,27 +257,30 @@ internal sealed class WorkQueue
             _ids[i] = v;
         }
 
-        public void Remap(int[] remap, ulong[] oldQueued, WorkQueue q, bool network)
+        public void Remap(int[] remap)
         {
+            // Entries first: an id that isn't queued any more, or a second entry of one, is dropped on the way.
             int k = 0;
             for (int i = 0; i < _n; i++)
             {
                 int id = _ids[i];
                 int to = (uint)id < (uint)remap.Length ? remap[id] : -1;
-                if (!Bit(oldQueued, id) || to < 0 || q.Contains(to)) continue;
-                q.Grow(to);
-                Set(q._queued, to, true);
-                Set(q._isNetwork, to, network);
-                if (network) q._networkCount++; else q._localCount++;
+                if (!Queued.Remove(id) || to < 0) continue;
                 _prio[k] = _prio[i];
                 _ids[k] = to;
                 k++;
             }
             _n = k;
+            Queued.Clear();
+            for (int i = 0; i < _n; i++) Queued.Add(_ids[i]);
             for (int i = (_n >> 1) - 1; i >= 0; i--) Sift(_prio[i], _ids[i], i);
         }
 
-        public void Clear() => _n = 0;
+        public void Clear()
+        {
+            _n = 0;
+            Queued.Clear();
+        }
     }
 }
 
@@ -285,6 +332,15 @@ internal sealed class SettleTable
         return next;
     }
 
+    /// <summary>Files that come due within their settle time, not those waiting minutes for their next read (RepeatLimiter).</summary>
+    public int CountSoon(long nowMs)
+    {
+        int n = 0;
+        foreach (var s in _items.Values)
+            if (s.Due <= nowMs + SettleMs) n++;
+        return n;
+    }
+
     /// <summary>Translates ids through a FileIndex.Compact remap.</summary>
     public void Remap(int[] remap)
     {
@@ -323,8 +379,16 @@ internal sealed class RetryTable
     /// <summary>The file was read (or recorded): forgets its failures.</summary>
     public void Succeeded(ulong key) => _items.Remove(key);
 
-    /// <summary>Whether a file must not be read yet.</summary>
-    public bool Waiting(ulong key, long nowMs) => _items.TryGetValue(key, out var r) && r.Due > nowMs;
+    /// <summary>
+    /// Whether a file must not be read yet; if so, it is queued by this id when it comes due (a save that replaced the file,
+    /// or a rescan, gave it a new one since the failure).
+    /// </summary>
+    public bool Waiting(ulong key, int fileId, long nowMs)
+    {
+        if (!_items.TryGetValue(key, out var r) || r.Due <= nowMs) return false;
+        if (r.FileId != fileId) _items[key] = r with { FileId = fileId };
+        return true;
+    }
 
     /// <summary>Attempts so far.</summary>
     public int Attempts(ulong key) => _items.TryGetValue(key, out var r) ? r.Attempts : 0;
@@ -373,7 +437,7 @@ internal sealed class RepeatLimiter
 {
     /// <summary>The least time between two reads of one file.</summary>
     public const long IntervalMs = 600_000;
-    readonly Dictionary<ulong, long> _lastRead = [];
+    readonly Dictionary<ulong, long> _lastRead = [], _lastDropped = [];
 
     /// <summary>The earliest time the file may be read again (0 = now).</summary>
     public long NotBefore(ulong key) => _lastRead.TryGetValue(key, out long last) ? last + IntervalMs : 0;
@@ -385,9 +449,21 @@ internal sealed class RepeatLimiter
         if (_lastRead.Count > 4096) Prune(nowMs);
     }
 
+    /// <summary>
+    /// What was read isn't kept: the file was replaced meanwhile. It may be read again at once, but the second time within
+    /// the interval counts as a read (a big file saved every few seconds would be read all the time).
+    /// </summary>
+    public void Dropped(ulong key, long nowMs)
+    {
+        if (_lastDropped.TryGetValue(key, out long last) && last + IntervalMs > nowMs) Read(key, nowMs);
+        _lastDropped[key] = nowMs;
+        if (_lastDropped.Count > 4096) Prune(nowMs);
+    }
+
     /// <summary>Drops reads older than the interval.</summary>
     public void Prune(long nowMs)
     {
-        foreach (var key in _lastRead.Where(p => p.Value + IntervalMs <= nowMs).Select(p => p.Key).ToArray()) _lastRead.Remove(key);
+        foreach (var times in new[] { _lastRead, _lastDropped })
+            foreach (var key in times.Where(p => p.Value + IntervalMs <= nowMs).Select(p => p.Key).ToArray()) times.Remove(key);
     }
 }

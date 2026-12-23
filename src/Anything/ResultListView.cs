@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Anything.Core;
 using Anything.Interop;
 
 namespace Anything;
@@ -171,6 +172,9 @@ internal sealed class ResultListView : ListView
 
     public void SetAllSelected(bool selected)
     {
+        // Asked for first: after Shift and an arrow key the list counts its selected rows only when asked, and until it
+        // has, "deselect every row" does nothing.
+        _ = SelectedIndices.Count;
         var item = new LVITEM { mask = LVIF_STATE, stateMask = LVIS_SELECTED, state = selected ? LVIS_SELECTED : 0 };
         SendMessageItem(Handle, LVM_SETITEMSTATE, (IntPtr)(-1), ref item);
     }
@@ -193,32 +197,182 @@ internal sealed class ResultListView : ListView
     public bool IsItemSelected(int index)
         => IsHandleCreated && ((uint)Native.SendMessage(Handle, LVM_GETITEMSTATE, (IntPtr)index, (IntPtr)LVIS_SELECTED) & LVIS_SELECTED) != 0;
 
-    /// <summary>Moves the focus rectangle to <paramref name="index"/> without touching the selection.</summary>
+    /// <summary>Moves the focus rectangle to <paramref name="index"/> (-1: to no row) without touching the selection.</summary>
     public void SetFocusedIndex(int index)
     {
-        var item = new LVITEM { mask = LVIF_STATE, stateMask = LVIS_FOCUSED, state = LVIS_FOCUSED };
+        var item = new LVITEM { mask = LVIF_STATE, stateMask = LVIS_FOCUSED, state = index >= 0 ? LVIS_FOCUSED : 0 };
         SendMessageItem(Handle, LVM_SETITEMSTATE, (IntPtr)index, ref item);
+    }
+
+    // ---- many rows at once ---------------------------------------------------------------------------
+
+    const int LVM_GETNEXTITEM = Native.LVM_FIRST + 12, LVNI_FOCUSED = 0x0001, LVNI_SELECTED = 0x0002;
+    const int WM_REFLECT_NOTIFY = 0x204E, LVN_ITEMCHANGED = -101, LVN_ODSTATECHANGED = -115, LVN_KEYDOWN = -155, LVN_GETDISPINFOW = -177;
+    const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
+
+    [DllImport("user32.dll")] static extern bool GetKeyboardState(byte[] keys);
+    [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] keys);
+
+    /// <summary>Changing this many rows or more, the list isn't drawn or asked what each shows until all are done.</summary>
+    const int ManyRows = 100;
+
+    int _changing;                              // rows are being changed together: one notice at the end stands for them all
+    bool _changingMany;                         // so many that the list isn't asked what each of them shows
+    IReadOnlyList<RowRun>? _selectedRuns;       // the selected rows as last read or set, until the list says they changed
+
+    int NextSelected(int after) => (int)Native.SendMessage(Handle, LVM_GETNEXTITEM, (IntPtr)after, (IntPtr)LVNI_SELECTED);
+    int FocusedRow => (int)Native.SendMessage(Handle, LVM_GETNEXTITEM, (IntPtr)(-1), (IntPtr)LVNI_FOCUSED);
+
+    /// <summary>The selected rows when they are one range (a Shift+click, Ctrl+A), found at once however long; null otherwise.</summary>
+    public RowRun? SelectedRange()
+    {
+        int count = IsHandleCreated ? SelectedIndices.Count : 0;
+        if (count == 0) return null;
+        int first = NextSelected(-1);
+        return NextSelected(first + count - 1) < 0 ? new RowRun(first, first + count - 1) : null; // no room for a gap
+    }
+
+    /// <summary>The selected rows, in order; a scattered selection is read row by row, once until it changes.</summary>
+    public IReadOnlyList<RowRun> SelectedRuns()
+    {
+        if (!IsHandleCreated) return [];
+        if (_selectedRuns is { } known && RowRuns.Count(known) == SelectedIndices.Count) return known; // the count: the list got shorter
+        if (SelectedRange() is { } range) return _selectedRuns = [range];
+        var runs = new List<RowRun>();
+        int first = NextSelected(-1);
+        for (int from = first, last = first, next; from >= 0; last = next)
+        {
+            next = NextSelected(last);
+            if (next == last + 1) continue;
+            runs.Add(new RowRun(from, last));
+            from = next;
+        }
+        return _selectedRuns = runs;
+    }
+
+    /// <summary>
+    /// Selects exactly these rows (in order, a gap between any two runs), leaving the focus and the scroll position as
+    /// they are, and tells of it once. A row at a time a long range took seconds (WinForms raises an event for each, and
+    /// asks for the row twice).
+    /// </summary>
+    public void SetSelection(IReadOnlyList<RowRun> runs)
+    {
+        if (!IsHandleCreated) return;
+        var (atOnce, changes) = RowRuns.Plan(runs);
+        bool many = changes >= ManyRows || atOnce is { Count: >= ManyRows };
+        ChangeRows(many, () =>
+        {
+            if (atOnce is not { } range || !SelectAtOnce(range)) { SetAllSelected(false); atOnce = null; }
+            foreach (var (row, selected) in RowRuns.Changes(runs, atOnce)) SetSelected(row, selected);
+            _selectedRuns = runs;
+        });
+    }
+
+    /// <summary>Changes rows together: the events the list raises for each wait for one at the end.</summary>
+    void ChangeRows(bool many, Action change)
+    {
+        if (many) BeginUpdate();
+        _changing++;
+        _changingMany |= many;
+        try { change(); }
+        finally
+        {
+            if (--_changing == 0) _changingMany = false;
+            if (many) EndUpdate();
+        }
+        if (_changing == 0) OnSelectedIndexChanged(EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Selects exactly one range in one go. The list has a message for one row or for all of them, none for a range, but
+    /// Shift and an arrow key select one however long it is: that key is given to the list itself, Shift down for it
+    /// alone. False when the selection isn't exactly those rows afterwards (or the range is short: row by row is as quick).
+    /// </summary>
+    bool SelectAtOnce(RowRun range)
+    {
+        if (range.From == 0 && range.To == VirtualListSize - 1)
+        {
+            SetAllSelected(true);
+            return true;
+        }
+        if (range.Count < ManyRows) return false;
+        var keys = new byte[256];
+        if (!GetKeyboardState(keys)) return false;
+        var shiftOnly = (byte[])keys.Clone();
+        (shiftOnly[VK_SHIFT], shiftOnly[VK_CONTROL], shiftOnly[VK_MENU]) = (0x80, 0, 0);
+        int focus = FocusedRow, mark = SelectionMark, top = TopRow, x = HorizontalScroll();
+        SetSelectionMark(range.From);
+        SetFocusedIndex(range.To - 1);
+        SetKeyboardState(shiftOnly);
+        try
+        {
+            var down = Message.Create(Handle, WM_KEYDOWN, (IntPtr)Keys.Down, IntPtr.Zero);
+            DefWndProc(ref down);
+        }
+        finally { SetKeyboardState(keys); }
+        // The key took the focus, the row Shift extends from and the scroll position with it: all as they were.
+        SetFocusedIndex(focus);
+        SetSelectionMark(mark);
+        ScrollToRow(top);
+        if (HorizontalScroll() is var now && now != x) Native.SendMessage(Handle, LVM_SCROLL, (IntPtr)(x - now), IntPtr.Zero);
+        return SelectedIndices.Count == range.Count && NextSelected(-1) == range.From && NextSelected(range.To) < 0;
+    }
+
+    /// <summary>
+    /// Scrolls until <paramref name="row"/> is the top one, or the last row shows. By a row at the edge of the view, not by
+    /// so many pixels (as TopItem does): that goes no further than the scroll bar, which isn't up to date until the list is
+    /// drawn again.
+    /// </summary>
+    public void ScrollToRow(int row)
+    {
+        if (!IsHandleCreated || VirtualListSize == 0) return;
+        row = Math.Clamp(row, 0, VirtualListSize - 1);
+        if (TopRow > row) EnsureVisible(row);
+        else if (TopRow < row) EnsureVisible(Math.Min(row + Math.Max(1, RowsPerPage), VirtualListSize) - 1);
+    }
+
+    /// <summary>
+    /// The list's notices about its rows, before WinForms sees them: true for those held back while rows are changed
+    /// together. A selection that changed is read again when it is next asked for.
+    /// </summary>
+    bool HoldRowNotice(IntPtr notice)
+    {
+        int code = Marshal.PtrToStructure<NoticeHeader>(notice).Code;
+        if (code == LVN_ODSTATECHANGED) _selectedRuns = null;
+        else if (code == LVN_ITEMCHANGED)
+        {
+            var change = Marshal.PtrToStructure<RowChangeNotice>(notice);
+            if (((change.NewState ^ change.OldState) & LVIS_SELECTED) != 0) _selectedRuns = null;
+        }
+        return _changing > 0 && (code is LVN_ITEMCHANGED or LVN_ODSTATECHANGED or LVN_KEYDOWN || (code == LVN_GETDISPINFOW && _changingMany));
     }
 
     /// <summary>Selects exactly the inclusive range <paramref name="from"/>..<paramref name="to"/>.</summary>
     public void SelectRange(int from, int to)
     {
-        SetAllSelected(false);
         if (from > to) (from, to) = (to, from);
-        for (int i = Math.Max(0, from); i <= to && i < VirtualListSize; i++) SetSelected(i, true);
+        (from, to) = (Math.Max(0, from), Math.Min(to, VirtualListSize - 1));
+        SetSelection(from <= to ? [new RowRun(from, to)] : []);
     }
+
+    /// <summary>Selects the rows that aren't selected, and none of those that are.</summary>
+    public void InvertSelection() => SetSelection(RowRuns.Others(SelectedRuns(), VirtualListSize));
 
     public int[] GetSelectedIndices(int max = int.MaxValue)
     {
-        int n = SelectedIndices.Count;
-        if (n == 0) return [];
-        var result = new List<int>(Math.Min(n, max));
-        foreach (int i in SelectedIndices)
+        int count = IsHandleCreated ? Math.Min(SelectedIndices.Count, max) : 0;
+        if (count <= 0) return [];
+        var rows = new int[count];
+        int n = 0;
+        if (max <= 1000 && _selectedRuns is null)
         {
-            result.Add(i);
-            if (result.Count >= max) break;
+            // The first few of what may be very many: no need to read them all.
+            for (int row = NextSelected(-1); row >= 0 && n < count; row = NextSelected(row)) rows[n++] = row;
         }
-        return result.ToArray();
+        else
+            foreach (var run in SelectedRuns())
+                for (int row = run.From; row <= run.To && n < count; row++) rows[n++] = row;
+        return n == count ? rows : rows[..n];
     }
 
     public int RowsPerPage => IsHandleCreated ? (int)Native.SendMessage(Handle, Native.LVM_GETCOUNTPERPAGE, IntPtr.Zero, IntPtr.Zero) : 0;
@@ -499,13 +653,17 @@ internal sealed class ResultListView : ListView
         int lo = marquee.First < 0 ? first : first < 0 ? marquee.First : Math.Min(first, marquee.First);
         int hi = marquee.Last < 0 ? last : last < 0 ? marquee.Last : Math.Max(last, marquee.Last);
         bool flip = (marquee.Keys & MK_CONTROL) != 0;
-        for (int i = Math.Max(0, lo); lo >= 0 && i <= hi && i < VirtualListSize; i++)
+        int changes = marquee.First < 0 || first < 0 ? hi - lo + 1 : Math.Abs(first - marquee.First) + Math.Abs(last - marquee.Last);
+        if (lo >= 0 && changes > 0) ChangeRows(changes >= ManyRows, () =>
         {
-            bool covered = first >= 0 && i >= first && i <= last;
-            bool was = marquee.First >= 0 && i >= marquee.First && i <= marquee.Last;
-            if (covered == was) continue;
-            SetSelected(i, flip ? !IsItemSelected(i) : covered);
-        }
+            for (int i = lo; i <= hi && i < VirtualListSize; i++)
+            {
+                bool covered = first >= 0 && i >= first && i <= last;
+                bool was = marquee.First >= 0 && i >= marquee.First && i <= marquee.Last;
+                if (covered == was) continue;
+                SetSelected(i, flip ? !IsItemSelected(i) : covered);
+            }
+        });
         if (last >= 0)
         {
             // The focus goes with the pointer's end of it, as in Explorer; Shift+click and Shift+arrows extend from
@@ -525,10 +683,10 @@ internal sealed class ResultListView : ListView
         bool ctrl = (keys & MK_CONTROL) != 0;
         if ((keys & MK_SHIFT) != 0)
         {
-            int mark = (int)Native.SendMessage(Handle, LVM_GETSELECTIONMARK, IntPtr.Zero, IntPtr.Zero);
+            int mark = SelectionMark;
             if (mark < 0 || mark >= VirtualListSize) mark = index;
-            if (!ctrl) SetAllSelected(false);
-            for (int i = Math.Min(mark, index); i <= Math.Max(mark, index); i++) SetSelected(i, true);
+            var range = new RowRun(Math.Min(mark, index), Math.Max(mark, index));
+            SetSelection(ctrl ? RowRuns.Add(SelectedRuns(), range) : [range]);
             SetFocusedIndex(index);
             SetSelectionMark(mark);
             return;
@@ -539,6 +697,8 @@ internal sealed class ResultListView : ListView
         SetSelectionMark(index);
     }
 
+    /// <summary>The row Shift+click and Shift+arrows extend from; -1 for none.</summary>
+    int SelectionMark => (int)Native.SendMessage(Handle, LVM_GETSELECTIONMARK, IntPtr.Zero, IntPtr.Zero);
     void SetSelectionMark(int index) => Native.SendMessage(Handle, LVM_SETSELECTIONMARK, IntPtr.Zero, (IntPtr)index);
 
     /// <summary>The results are a different list now (a new search, a new order): a rectangle being drawn ends.</summary>
@@ -551,9 +711,13 @@ internal sealed class ResultListView : ListView
     public void RowsReplacing()
     {
         if (_marquee is not { Shown: true } marquee) return; // a press not yet a rectangle has changed nothing
+        if (marquee.First < 0) return;
         bool flip = (marquee.Keys & MK_CONTROL) != 0;
-        for (int i = Math.Max(0, marquee.First); marquee.First >= 0 && i <= marquee.Last && i < VirtualListSize; i++)
-            SetSelected(i, flip && !IsItemSelected(i));
+        ChangeRows(marquee.Last - marquee.First >= ManyRows, () =>
+        {
+            for (int i = marquee.First; i <= marquee.Last && i < VirtualListSize; i++)
+                SetSelected(i, flip && !IsItemSelected(i));
+        });
     }
 
     /// <summary>
@@ -821,6 +985,7 @@ internal sealed class ResultListView : ListView
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WM_REFLECT_NOTIFY && HoldRowNotice(m.LParam)) return;
         if (ShellContextMenu.HandleMenuMessage(ref m)) return;
         if (_emptyLink is { Text: not null } && VirtualListSize == 0)
         {

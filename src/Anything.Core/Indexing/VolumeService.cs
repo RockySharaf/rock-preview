@@ -61,23 +61,25 @@ public static class VolumeService
     /// <summary>Serves clients until <paramref name="ct"/> is cancelled.</summary>
     /// <param name="asElevatedHelper">
     /// Served by the Microsoft Store copy's helper (Anything.IndexHelper), run elevated as the user, instead of by the
-    /// service as SYSTEM: see <see cref="CreateSecurity"/>. The service itself leaves it false and its pipe stays as it was.
+    /// service as SYSTEM: see <see cref="CreateSecurity"/>. The service itself leaves it false.
     /// </param>
     public static void Run(IReadOnlyCollection<SecurityIdentifier> allowedUsers, CancellationToken ct, bool asElevatedHelper = false) =>
         Run(PipeName, allowedUsers, ct, asElevatedHelper);
 
     /// <summary>
     /// <see cref="Run(IReadOnlyCollection{SecurityIdentifier}, CancellationToken, bool)"/> on <paramref name="pipeName"/> (the
-    /// tests' own names). As the Store copy's helper, it ends at once rather than serve a pipe it didn't make. A pipe's name
-    /// is the whole PC's, and every instance gets the rules of the pipe's first: a program that took the name first, with
-    /// rules that let anyone in, would have the helper's answers go to whoever they let in. So its first instance must be
-    /// the pipe's first, and every instance's owner the administrators group, which no program at a user's normal level
-    /// can set. The service keeps trying every second, as it always did.
+    /// tests' own names). Neither the service nor the Store copy's helper serves a pipe it didn't make. A pipe's name is the
+    /// whole PC's, and every instance gets the rules of the pipe's first: a program that took the name first, with rules
+    /// that let anyone in, would have the answers go to whoever they let in. So the first instance must be the pipe's first,
+    /// and the owner of every one after it an account no program at a user's normal level can name (<paramref name="owners"/>,
+    /// the tests' own). The helper ends at once when it isn't so. The service tries again every second, so it comes back by
+    /// itself: when that program lets go of the name, and after a restart in which the service before it was still closing.
     /// </summary>
-    internal static void Run(string pipeName, IReadOnlyCollection<SecurityIdentifier> allowedUsers, CancellationToken ct, bool asElevatedHelper)
+    internal static void Run(string pipeName, IReadOnlyCollection<SecurityIdentifier> allowedUsers, CancellationToken ct, bool asElevatedHelper,
+        SecurityIdentifier[]? owners = null)
     {
         var security = CreateSecurity(allowedUsers, asElevatedHelper);
-        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        owners ??= PipeOwners(asElevatedHelper);
         bool first = true;
         int active = 0;
         while (!ct.IsCancellationRequested)
@@ -85,7 +87,7 @@ public static class VolumeService
             NamedPipeServerStream pipe;
             try
             {
-                var options = asElevatedHelper && first ? PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance : PipeOptions.Asynchronous;
+                var options = first ? PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance : PipeOptions.Asynchronous;
                 pipe = NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte, options, 0, 0, security);
             }
@@ -95,12 +97,15 @@ public static class VolumeService
                 ct.WaitHandle.WaitOne(1000);
                 continue;
             }
-            first = false;
-            if (asElevatedHelper && !IsOwnedBy(pipe, administrators))
+            if ((asElevatedHelper || !first) && !IsOwnedBy(pipe, owners))
             {
-                pipe.Dispose(); // joined a pipe someone else made, between two of the helper's instances
-                return;
+                pipe.Dispose(); // joined a pipe someone else made, between two of these instances
+                if (asElevatedHelper) return;
+                first = true; // none of the service's own is left in it: the next has to be a new pipe's first
+                ct.WaitHandle.WaitOne(1000);
+                continue;
             }
+            first = false;
             try { pipe.WaitForConnectionAsync(ct).GetAwaiter().GetResult(); }
             catch (Exception) { pipe.Dispose(); continue; }
             if (Interlocked.Increment(ref active) > MaxConnections)
@@ -148,10 +153,22 @@ public static class VolumeService
         return s;
     }
 
-    /// <summary>Whether <paramref name="pipe"/>'s owner, the owner of every instance of it, is <paramref name="owner"/>.</summary>
-    internal static bool IsOwnedBy(PipeStream pipe, SecurityIdentifier owner)
+    /// <summary>
+    /// Who owns a pipe made here: the administrators group for the helper, which names it (<see cref="CreateSecurity"/>);
+    /// for the service what Windows gives its account by default, SYSTEM or that group.
+    /// </summary>
+    static SecurityIdentifier[] PipeOwners(bool asElevatedHelper)
     {
-        try { return owner.Equals(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))); }
+        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        if (asElevatedHelper) return [administrators];
+        using var me = WindowsIdentity.GetCurrent();
+        return [new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), administrators, .. me.Owner is { } mine ? new[] { mine } : []];
+    }
+
+    /// <summary>Whether <paramref name="pipe"/>'s owner, the owner of every instance of it, is one of <paramref name="owners"/>.</summary>
+    internal static bool IsOwnedBy(PipeStream pipe, params SecurityIdentifier[] owners)
+    {
+        try { return owners.Contains(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))); }
         catch (Exception) { return false; }
     }
 
