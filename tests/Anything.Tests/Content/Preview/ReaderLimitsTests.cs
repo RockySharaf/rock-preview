@@ -51,14 +51,17 @@ public sealed class ReaderLimitsTests : IDisposable
     {
         // 64 MB of zeros pack to 64 KB, and a gzip file may be made of any number of such parts.
         byte[] zeros = Gzip(new byte[64 << 20]);
-        const int Parts = 40;
+        const int Parts = 200;
         string path = _dir.File("a.tgz", [.. Gzip(Header("zeros", '0', Parts * (64L << 20))), .. Enumerable.Repeat(zeros, Parts).SelectMany(p => p), .. Gzip(Tar(TarEntryFormat.Ustar, ("last.txt", 0)))]);
         using var r = ArchivePreview.RenderTar(path, CancellationToken.None, limitMs: 100);
         Assert.Equal(["zeros"], r!.Table!.Rows.Select(row => row[0]));
         Assert.Equal("1+", r.GetMeta("Entries"));
 
-        using var stop = new CancellationTokenSource(100); // another file was selected
+        using var stop = new CancellationTokenSource();
+        var other = new Thread(() => { Thread.Sleep(50); stop.Cancel(); }); // another file is selected (a timer would wait for a free thread)
+        other.Start();
         Assert.Throws<OperationCanceledException>(() => ArchivePreview.RenderTar(path, stop.Token, limitMs: int.MaxValue));
+        other.Join();
     }
 
     static byte[] Tar(TarEntryFormat format, params (string Name, int Size)[] files)

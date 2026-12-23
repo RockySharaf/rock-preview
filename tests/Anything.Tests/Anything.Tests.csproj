@@ -6,6 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- Tests run on the thread pool and many of them wait there. With one thread per processor, all of them were taken
+         for seconds, and what a test had started waited behind them (31 jobs in line, two 10 s waits missed). -->
+    <ThreadPoolMinThreads>64</ThreadPoolMinThreads>
   </PropertyGroup>
 
   <ItemGroup>

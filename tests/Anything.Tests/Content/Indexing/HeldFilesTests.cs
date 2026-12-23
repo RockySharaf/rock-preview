@@ -250,8 +250,9 @@ public class LetGoTests : IDisposable
         using var names = new IndexManager { DriveSource = () => [], LetterSource = () => 0 };
         var settings = Harness.DefaultSettings();
         settings.Folders = [_dir];
-        // The temp folder as a drive of its own: the program folders above it are never read inside.
-        var content = new ContentIndex(() => store.Reopen(), source, roots: null, NoPowerPolicy.Instance, new ContentIndexOptions
+        // The temp folder as a drive of its own: the program folders above it are never read inside. Nor is anything while
+        // running as administrator, as GitHub's runner does.
+        var content = new ContentIndex(() => store.Reopen(), source, roots: null, NoPowerPolicy.Instance, new ContentIndexOptions(IgnoreElevation: true)
         {
             VolumeResolver = p => p.StartsWith(_dir, StringComparison.OrdinalIgnoreCase) ? ("path:T:", p[_dir.Length..].Trim('\\'), @"T:\") : Harness.Resolve(p),
             RecentItems = () => [],
