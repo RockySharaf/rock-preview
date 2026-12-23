@@ -495,6 +495,7 @@ public sealed class PhoneServerTests : IDisposable
     public async Task FilesOfOneNameCanComeSideBySide()
     {
         var server = Serve();
+        Assert.Equal(200, (await AskAsync(server, Get(server, "")))!.Status); // the page first, as on a phone: until then a caller gets four connections
         var answers = await Task.WhenAll(Enumerable.Range(0, 6).Select(i => AskAsync(server, Send(server, "photo.jpg", 100_000), Enumerable.Repeat((byte)i, 100_000).ToArray())));
         Assert.All(answers, a => Assert.Equal(200, a!.Status));
         Assert.Equal(["photo (2).jpg", "photo (3).jpg", "photo (4).jpg", "photo (5).jpg", "photo (6).jpg", "photo.jpg"], Received());
