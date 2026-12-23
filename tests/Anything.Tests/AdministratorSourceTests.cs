@@ -56,9 +56,10 @@ public sealed class AdministratorSourceTests
     {
         // A bare name is looked for in other folders than Windows' own too. (shell:AppsFolder names no file.)
         Assert.Empty(SourcesWith("""(ProcessStartInfo|Process\.Start)\(\s*[$@]*"(?!shell:AppsFolder)"""));
-        string helper = Method(Source("Setup.cs"), "static void StartDeleteHelper(");
-        Assert.Contains("Path.Combine(system, \"cmd.exe\")", helper);
-        Assert.Contains("Path.Combine(system, \"ping.exe\")", helper);
+        Assert.Contains("Process.Start(Anything.Core.DeleteHelper.For(exe, folder))", Method(Source("Setup.cs"), "static void StartDeleteHelper("));
+        var helper = Anything.Core.DeleteHelper.For("a.exe", "a");
+        Assert.Equal(Path.Combine(Environment.SystemDirectory, "cmd.exe"), helper.FileName);
+        Assert.Contains($"\"{Path.Combine(Environment.SystemDirectory, "ping.exe")}\"", helper.Arguments);
     }
 
     /// <summary>

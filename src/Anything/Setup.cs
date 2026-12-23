@@ -953,26 +953,12 @@ internal static partial class Setup
     }
 
     /// <summary>
-    /// Deletes the running uninstaller's own program file once this process has ended: a helper tries every second for
-    /// half a minute. Started after the last message is closed, so the time isn't used up while it's still on screen.
+    /// Deletes the running uninstaller's own program file once this process has ended. Started after the last message is
+    /// closed, so the helper's half minute isn't used up while it's still on screen.
     /// </summary>
     static void StartDeleteHelper(string exe, string folder)
     {
-        // An update's renamed old program ("RockPreview.exe.old") goes too, or the folder couldn't be removed. ping is named
-        // in full and nothing runs from the temp folder: a command prompt looks for a program where it stands first, and
-        // this one can have administrator rights.
-        string system = Environment.SystemDirectory;
-        string script = $"/d /c for /l %i in (1,1,30) do @(\"{Path.Combine(system, "ping.exe")}\" -n 2 127.0.0.1 >nul & del /f /q \"{exe}\" \"{exe}.old*\" >nul 2>&1 & " +
-                        $"if not exist \"{exe}\" (rmdir \"{folder}\" >nul 2>&1 & exit /b))";
-        try
-        {
-            Process.Start(new ProcessStartInfo(Path.Combine(system, "cmd.exe"), script)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = system,
-            })?.Dispose();
-        }
+        try { Process.Start(Anything.Core.DeleteHelper.For(exe, folder))?.Dispose(); }
         catch (Win32Exception ex) { Log(ex); }
     }
 
