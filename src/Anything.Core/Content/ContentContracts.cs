@@ -259,6 +259,14 @@ public interface IContentIndex : IDisposable
     /// </summary>
     void Checkpoint(TimeSpan wait);
     /// <summary>
+    /// Closes its files, because the drive they are on is about to be taken out: reading stops and what fits within the wait
+    /// is committed; nothing is found inside files until <see cref="ReopenFiles"/>. Returns once closed. Not for the UI
+    /// thread.
+    /// </summary>
+    void ReleaseFiles(TimeSpan wait) { }
+    /// <summary>The drive stayed or is back: goes on after <see cref="ReleaseFiles"/>, with the settings as they are now.</summary>
+    void ReopenFiles() { }
+    /// <summary>
     /// Stops within the wait: cancels reading, commits what fits, releases files; committed work is kept. Thread-safe,
     /// idempotent and final: later calls and commands are ignored.
     /// </summary>

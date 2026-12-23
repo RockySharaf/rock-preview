@@ -13,6 +13,8 @@ internal sealed partial class AnythingApp
 {
     IContentIndex _content = new NoContentIndex();
     SnippetResolver? _snippets;
+    /// <summary>While the text index is on a drive that can be taken out (database_path in the settings file): closes it when that drive is about to be ejected.</summary>
+    Anything.Core.Indexing.DriveUse? _contentDrive;
     ContentMode _contentMode;
     int _contentStatusPending, _contentChangePending, _offerStatePending, _snippetsPending;
     KeptIndex? _kept;
@@ -59,6 +61,8 @@ internal sealed partial class AnythingApp
         if (SearchEngine is DemoContentEngine demo) demo.ContentOn = () => ContentOn;
         try { _content.Start(IndexManager, Settings.Content); }
         catch (Exception) { }
+        if (!IsDemo && Anything.Core.Indexing.DriveUse.CanBeTakenOut(Settings.ContentFolder))
+            _contentDrive = new(Settings.ContentFolder, () => _content.ReleaseFiles(TimeSpan.FromSeconds(10)), _content.ReopenFiles);
         _contentMode = AppliedMode(Settings.Content);
         NetworkDrivesApplied = Settings.Content.ReadNetworkDrives;
         IndexManager.StateChanged += OnOfferStateBackground;
@@ -78,6 +82,7 @@ internal sealed partial class AnythingApp
         SystemEvents.SessionEnding -= OnSessionEnding;
         IndexManager.StateChanged -= OnOfferStateBackground;
         _snippets?.Dispose();
+        _contentDrive?.Dispose();
         try { _content.Stop(TimeSpan.FromMilliseconds(800)); } catch (Exception) { }
         try { _content.Dispose(); } catch (Exception) { }
     }

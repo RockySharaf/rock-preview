@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,7 +12,7 @@ namespace Anything.Core.Indexing;
 /// </summary>
 internal sealed unsafe class DeviceWatcher : IDisposable
 {
-    const int WM_DEVICECHANGE = 0x0219, WM_CLOSE = 0x0010, WM_APP_REGISTER = 0x8000 + 41;
+    const int WM_DEVICECHANGE = 0x0219, WM_CLOSE = 0x0010, WM_APP_REGISTER = 0x8000 + 41, WM_APP_RUN = 0x8000 + 42;
     const int DBT_DEVICEARRIVAL = 0x8000, DBT_DEVICEQUERYREMOVE = 0x8001, DBT_DEVICEQUERYREMOVEFAILED = 0x8002,
         DBT_DEVICEREMOVEPENDING = 0x8003, DBT_DEVICEREMOVECOMPLETE = 0x8004, DBT_CUSTOMEVENT = 0x8006;
     const int DBT_DEVTYP_VOLUME = 2, DBT_DEVTYP_HANDLE = 6;
@@ -36,6 +37,7 @@ internal sealed unsafe class DeviceWatcher : IDisposable
     readonly Thread _thread;
     readonly ManualResetEventSlim _ready = new();
     readonly Dictionary<nint, Watch> _watches = [];
+    readonly ConcurrentQueue<Action> _posted = [];
     readonly object _gate = new();
     WndProc? _proc; // kept alive while the window exists
     nint _hwnd;
@@ -48,6 +50,13 @@ internal sealed unsafe class DeviceWatcher : IDisposable
         _thread = new Thread(Run) { IsBackground = true, Name = "Rock Preview device notifications" };
         _thread.Start();
         _ready.Wait(5000);
+    }
+
+    /// <summary>Runs <paramref name="action"/> on the watcher's thread, in line with the notifications.</summary>
+    internal void Post(Action action)
+    {
+        _posted.Enqueue(action);
+        if (_hwnd != 0) PostMessageW(_hwnd, WM_APP_RUN, 0, 0);
     }
 
     /// <summary>The hidden window that receives the notifications (0 if it couldn't be created).</summary>
@@ -150,6 +159,11 @@ internal sealed unsafe class DeviceWatcher : IDisposable
         {
             if (msg == WM_APP_REGISTER) return Register((Watch)GCHandle.FromIntPtr(wParam).Target!) ? 1 : 0;
             if (msg == WM_DEVICECHANGE && lParam != 0) return OnDeviceChange((int)wParam, (DEV_BROADCAST_HDR*)lParam);
+            if (msg == WM_APP_RUN)
+            {
+                if (_posted.TryDequeue(out var action)) action();
+                return 0;
+            }
             if (msg == WM_CLOSE) { DestroyWindow(hwnd); PostQuitMessage(0); return 0; }
         }
         catch (Exception) { /* never let an exception cross into Windows */ }

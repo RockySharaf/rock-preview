@@ -52,6 +52,7 @@ internal sealed partial class AnythingApp
         // Raised on the store's writer: the windows hear of it on the UI thread.
         ThumbHost.StoreBecameFull += () => Post(OnThumbStoreFull);
         _ = ThumbHost.Choose(StoreOpener());
+        WatchThumbDrive();
         EstimateThumbnails();
         RemoveThumbLeftovers();
         ScheduleThumbWarm();
@@ -106,6 +107,18 @@ internal sealed partial class AnythingApp
         _thumbWarmTimer = null;
     }
 
+    /// <summary>While the store is on a drive that can be taken out: closes it when that drive is about to be ejected.</summary>
+    Anything.Core.Indexing.DriveUse? _thumbDrive;
+
+    /// <summary>The store was chosen, moved or turned off: watches the drive it is on now, if that is one that can be taken out.</summary>
+    void WatchThumbDrive()
+    {
+        _thumbDrive?.Dispose();
+        _thumbDrive = !IsDemo && Settings.ThumbnailStore && Anything.Core.Indexing.DriveUse.CanBeTakenOut(Settings.ThumbnailStoreFolder)
+            ? new(Settings.ThumbnailStoreFolder, ThumbHost.LetGoOfStore, ThumbHost.TakeUpStore)
+            : null;
+    }
+
     /// <summary>How the store is opened under the settings now (a worker calls it); null with the option off or in the demo.</summary>
     Func<ThumbStore>? StoreOpener()
     {
@@ -139,6 +152,7 @@ internal sealed partial class AnythingApp
         Settings.ThumbnailStoreLeftovers.RemoveAll(f => AppSettings.SamePath(f, Settings.ThumbnailStoreFolder));
         Settings.Save();
         _ = ThumbHost.Choose(StoreOpener());
+        WatchThumbDrive();
         foreach (var w in _windows)
         {
             w.HideThumbStoreBar();
@@ -172,6 +186,7 @@ internal sealed partial class AnythingApp
         string folder = Settings.ThumbnailStoreFolder;
         Settings.ThumbnailStore = false;
         Settings.Save();
+        WatchThumbDrive();
         HideThumbStoreFullBars();
         bool closed;
         try { closed = await ThumbHost.Choose(null); } catch (Exception) { closed = false; }
@@ -205,6 +220,7 @@ internal sealed partial class AnythingApp
         Settings.Save();
         if (Settings.ThumbnailStore)
         {
+            WatchThumbDrive();
             bool closed;
             try { closed = await ThumbHost.Choose(StoreOpener()); } catch (Exception) { closed = false; }
             if (!closed)

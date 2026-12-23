@@ -12,6 +12,9 @@ namespace Anything;
 /// </summary>
 internal static class ThumbHost
 {
+    // The choice and what the service is told of it change together: the drive's watcher opens the store again on a thread
+    // of its own (TakeUpStore), and must not do so after the option was turned off.
+    static readonly object _choice = new();
     static Func<ThumbStore>? _open;
     static bool _started;
     static ThumbKeep _keep = ThumbKeep.All;
@@ -76,7 +79,7 @@ internal static class ThumbHost
                 _started = true;
                 service.StoreKeep = _keep;
                 service.StoreBecameFull += () => StoreBecameFull?.Invoke();
-                if (_open != null) service.UseStore(_open);
+                lock (_choice) if (_open != null) service.UseStore(_open);
             }
             return service;
         }
@@ -130,8 +133,28 @@ internal static class ThumbHost
     /// </summary>
     public static Task<bool> Choose(Func<ThumbStore>? open)
     {
-        _open = open;
-        return _started ? ThumbnailService.Shared.UseStore(open) : Task.FromResult(true);
+        lock (_choice)
+        {
+            _open = open;
+            return _started ? ThumbnailService.Shared.UseStore(open) : Task.FromResult(true);
+        }
+    }
+
+    /// <summary>
+    /// The drive the store is on is about to be ejected: closes it, and returns once it is closed (10 s at most). Thumbnails
+    /// go on the normal way until <see cref="TakeUpStore"/>. Any thread but the UI's.
+    /// </summary>
+    public static void LetGoOfStore()
+    {
+        Task<bool>? closed = null;
+        lock (_choice) if (Volatile.Read(ref _started)) closed = ThumbnailService.Shared.UseStore(null);
+        closed?.Wait();
+    }
+
+    /// <summary>The drive stayed or is back: the store chosen now is used again. Any thread; opens it on the next thumbnail asked for.</summary>
+    public static void TakeUpStore()
+    {
+        lock (_choice) if (_open != null && Volatile.Read(ref _started)) ThumbnailService.Shared.UseStore(_open);
     }
 
     /// <summary>What the open store takes now; -1 when none is open.</summary>

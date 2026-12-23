@@ -28,7 +28,7 @@ internal sealed class ContentIndex : ContentSource, IContentIndex, IFollowerHost
     ContentSettings _settings = new();
     // The last status of a follower that gave up (errors in a row), shown until a new one starts.
     ContentStatus? _failedStatus;
-    bool _started, _stopped, _deleting, _keptKnown;
+    bool _started, _stopped, _deleting, _keptKnown, _released;
     KeptIndex? _kept;
     Task _control = Task.CompletedTask;
     long _lastStatusRaise = -1_000_000;
@@ -494,8 +494,63 @@ internal sealed class ContentIndex : ContentSource, IContentIndex, IFollowerHost
             }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
+    public void ReleaseFiles(TimeSpan wait)
+    {
+        Task closed;
+        lock (_gate)
+        {
+            if (_stopped || _released) return;
+            _released = true;
+        }
+        // In line with the other changes: one under way (a new store being opened) ends first.
+        Control(() =>
+        {
+            ContentFollower? old;
+            IRootGate? oldGate;
+            lock (_gate)
+            {
+                if (_stopped || !_released) return;
+                old = _follower;
+                _follower = null;
+                oldGate = _rootGate;
+                _rootGate = null;
+                if (old != null) _failedStatus = old.Status with { Phase = ContentPhase.Stopped, Remaining = null, Reason = DriveAway };
+            }
+            if (old != null)
+            {
+                Detach();
+                old.Stop(wait);
+                old.WaitForExit(wait);
+            }
+            (oldGate as IDisposable)?.Dispose();
+            _cache.Clear(); // searches' cached sets hold views of the store
+            RaiseStatus();
+        });
+        lock (_gate) closed = _control;
+        try { closed.Wait(wait); } catch (AggregateException) { }
+    }
+
+    public void ReopenFiles()
+    {
+        lock (_gate)
+        {
+            if (!_released) return;
+            _released = false;
+            if (!_started || _stopped) return;
+        }
+        Control(() =>
+        {
+            ContentSettings s;
+            lock (_gate) s = _settings;
+            Transition(s);
+        });
+    }
+
+    const string DriveAway = "Search inside files waits for the drive its index is on";
+
     void Transition(ContentSettings s)
     {
+        lock (_gate) if (_released) return; // the settings are kept: applied when its files can be opened again
         if (s.Mode == ContentMode.NamesOnly)
         {
             ContentFollower? old;
