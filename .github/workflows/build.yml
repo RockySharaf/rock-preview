@@ -50,6 +50,18 @@ jobs:
           dotnet test tests/Anything.Tests -c Release --no-build --logger "console;verbosity=normal" --filter $filter
           exit $LASTEXITCODE
 
+      # A program comes to the front by itself only while its window is its first, so these tests run in a process of their own.
+      - name: Test with a real mouse and keyboard
+        shell: pwsh
+        env:
+          RP_SCREEN_IT: 1
+        run: |
+          dotnet test tests/Anything.Tests -c Release --no-build --logger "console;verbosity=normal" --filter Needs=screen
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          Write-Host "::warning title=Tests run again::Tests with a real mouse and keyboard failed once"
+          dotnet test tests/Anything.Tests -c Release --no-build --logger "console;verbosity=normal" --filter Needs=screen
+          exit $LASTEXITCODE
+
       - name: Publish single-file builds
         shell: pwsh
         run: ./build/Publish.ps1

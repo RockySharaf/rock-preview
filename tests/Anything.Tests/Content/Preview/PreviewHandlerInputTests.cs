@@ -1,0 +1,423 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+using Anything.Preview.Interop;
+using Xunit;
+using static Anything.Tests.Content.Preview.PreviewFixtures;
+
+namespace Anything.Tests.Content.Preview;
+
+/// <summary>A test that moves the real mouse and types: only with RP_SCREEN_IT=1, as in GitHub's build (build.yml).</summary>
+public sealed class ScreenTheoryAttribute : TheoryAttribute
+{
+    internal static readonly string? Reason =
+        Environment.GetEnvironmentVariable("RP_SCREEN_IT") == "1" ? null : "Uses the screen, the mouse and the keyboard: set RP_SCREEN_IT=1 to run it.";
+    public ScreenTheoryAttribute() => Skip = Reason;
+}
+
+public sealed class ScreenFactAttribute : FactAttribute
+{
+    public ScreenFactAttribute() => Skip = ScreenTheoryAttribute.Reason;
+}
+
+/// <summary>
+/// Windows ties the mouse and the keyboard of a window to those of a program with a window in it. Before that was seen to
+/// (InputTie), a click beside a previewer that hangs waited nine seconds, or for as long as it hung (measured on GitHub).
+/// </summary>
+public sealed partial class PreviewHandlerHostTests
+{
+    const int AtOnce = 1500;
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("nowhere")]
+    [InlineData("preview")] // hangs while it loads
+    [InlineData("later")]   // while it shows
+    [InlineData("rect 2")]  // when the pane changes its size
+    [InlineData("unload")]  // when the next file is chosen
+    public void Real_clicks_and_keys_go_on_beside_a_previewer_that_hangs(string place)
+    {
+        Guid id = Start(place), good = Start("nowhere");
+        bool hangsShowing = place is "later" or "rect 2";
+        Play(new(GiveUpMs: 6000), s =>
+        {
+            Assert.Equal(place != "preview", s.Load(id, 2000));
+            if (place == "rect 2") s.Form.Invoke(() => s.Host.Size = new Size(310, 210));
+            Thread.Sleep(300);
+            s.ClickPreview();
+            if (hangsShowing) Assert.True(Until(() => s.Stopped == 1, 15_000));
+            if (place == "unload") Assert.True(s.Load(good));
+            s.Goes(AtOnce, 'b');
+            s.ClickPreview();
+            s.Goes(AtOnce, 'c');
+            Assert.Equal(hangsShowing ? 1 : 0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(2600)] // the click and the letter come before it hangs,
+    [InlineData(2720)] // on either side of that,
+    [InlineData(3000)] // or after
+    public void Keys_reach_a_previewer_and_a_click_beside_it_goes_on_at_once_when_it_hangs_meanwhile(int clickedAt)
+    {
+        Guid slow = Start("later 25 4000");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x');
+            Until(() => s.Loaded.ElapsedMilliseconds > clickedAt, 5000);
+            s.Goes(AtOnce, 'b');
+            Until(() => s.Loaded.ElapsedMilliseconds > 9000, 9000); // it has answered again since
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'c');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(1, false)] // before the mouse leaves it,
+    [InlineData(2, false)] // before the button is clicked,
+    [InlineData(3, false)] // before the mouse leaves that,
+    [InlineData(4, false)] // before the box is clicked,
+    [InlineData(5, false)] // or before the letter
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(4, true)]
+    [InlineData(5, true)]
+    public void Clicks_and_keys_go_on_whenever_a_previewer_begins_to_hang(int step, bool waits)
+    {
+        Guid slow = Start("told 1 4000" + (waits ? " waits" : ""));
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x');
+            s.HangsAtStep = step;
+            s.Goes(3000, 'b');
+            s.Goes(AtOnce, 'c');
+            Thread.Sleep(7000); // it answers again
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("later 15 4000")]
+    [InlineData("later 15 8000")] // it is taken out of the window meanwhile
+    public void The_keyboard_goes_back_to_a_previewer_that_answers_again(string place)
+    {
+        Guid slow = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x');
+            Thread.Sleep(12_000);
+            s.TypeInPreview('y', click: false);
+            s.Goes(AtOnce, 'b');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("left 1 4000", 1)] // hangs as it loses the keyboard
+    [InlineData("left 1 4000", 2)] // (and a double click)
+    [InlineData("left 1 4000", 0)] // (and a click as soon as it answers)
+    [InlineData("later 4 4000 waits", 1)]
+    [InlineData("later 4 4000 waits", 2)]
+    public void A_click_into_a_previewer_that_answers_again_gives_it_the_keyboard(string place, int clicks)
+    {
+        Guid slow = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x');
+            if (place.EndsWith("waits"))
+            {
+                Until(() => s.Loaded.ElapsedMilliseconds > 700, 5000);
+                s.ClickPreview();
+            }
+            s.Goes(5000, 'b', againEvery: 500);
+            if (clicks == 0) Assert.True(Until(s.Answers, 9000));
+            else Thread.Sleep(7000);
+            if (clicks == 2) s.ClickPreview();
+            s.TypeInPreview('y', pause: clicks == 0 ? 1500 : 50);
+            s.Goes(AtOnce, 'c');
+            s.TypeInPreview('z');
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenFact, Trait("Needs", "screen")]
+    public void Clicks_go_on_beside_a_previewer_that_waits_for_something_and_still_answers()
+    {
+        Guid waiting = Start("later 10 9000 waits");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(waiting));
+            Until(() => s.Loaded.ElapsedMilliseconds > 1300, 5000);
+            s.ClickPreview(); // holds up all that come after it
+            s.Goes(5000, 'b', againEvery: 500);
+            s.Goes(AtOnce, 'c');
+            Until(() => s.Loaded.ElapsedMilliseconds > 12_000, 15_000);
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenFact, Trait("Needs", "screen")]
+    public void One_can_come_back_from_another_programs_window_to_one_with_a_previewer_that_hangs()
+    {
+        Guid hanging = Start("later 15 15000");
+        _programs.Add(Process.Start(new ProcessStartInfo(Program.Value, "window") { UseShellExecute = false })!);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(hanging));
+            s.TypeInPreview('x');
+            Until(() => s.Loaded.ElapsedMilliseconds > 1700, 5000);
+            Click(new Point(300, 640)); // the other window
+            Thread.Sleep(7000);
+            s.Goes(AtOnce, 'b');
+            s.ClickPreview();
+            s.Goes(AtOnce, 'c');
+            Until(() => s.Loaded.ElapsedMilliseconds > 18_500, 15_000); // it has answered again since
+            s.TypeInPreview('y');
+            Click(new Point(300, 640));
+            Thread.Sleep(300);
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    /// <summary>Shows a window with a preview, a button and a text box, and does to it what a person does, from another thread.</summary>
+    static void Play(PreviewHandlerHost.HangRules hang, Action<Stage> what)
+    {
+        Exception? failure = null;
+        OnWindowThread(() =>
+        {
+            var stage = new Stage(hang);
+            stage.Form.Shown += (_, _) => new Thread(() =>
+            {
+                try
+                {
+                    stage.Prepare();
+                    Assert.True(stage.Press() < 15_000 && stage.Type('a') < 15_000, "The real mouse and keyboard don't reach a window here. " + stage.Where());
+                    what(stage);
+                }
+                catch (Exception e) { failure = e; }
+                finally { stage.Form.BeginInvoke(stage.Form.Close); }
+            }) { IsBackground = true }.Start();
+            using (stage.Form) Application.Run(stage.Form);
+            Console.WriteLine(stage.Said);
+        });
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+
+    sealed class Stage
+    {
+        readonly TextBox _box = new() { Bounds = new Rectangle(400, 40, 200, 30) };
+        readonly Button _button = new() { Bounds = new Rectangle(400, 120, 120, 40), Text = "press" };
+        Point _atBox, _atButton, _atPreview;
+        IntPtr _window;
+        int _pressed, _stopped;
+        string _text = "";
+
+        public readonly Form Form = new() { TopMost = true, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(150, 150, 700, 400) };
+        public readonly PreviewHandlerHost Host;
+        public readonly StringBuilder Said = new();
+        public readonly Stopwatch Loaded = new();
+        public int Stopped => Volatile.Read(ref _stopped);
+
+        public Stage(PreviewHandlerHost.HangRules hang)
+        {
+            Host = New(hang: hang);
+            Host.Location = new Point(10, 10);
+            _button.Click += (_, _) => Interlocked.Increment(ref _pressed);
+            _box.TextChanged += (_, _) => Volatile.Write(ref _text, _box.Text);
+            Host.Stopped += (_, _) => Interlocked.Increment(ref _stopped);
+            Form.Controls.AddRange([Host, _box, _button]);
+        }
+
+        public void Prepare() => Form.Invoke(() =>
+        {
+            if (GetForegroundWindow() != Form.Handle)
+            {
+                // Windows lets a program come to the front by itself only while Alt is down, once another one is in front.
+                keybd_event(0x12, 0, 0, 0);
+                SetForegroundWindow(Form.Handle);
+                keybd_event(0x12, 0, 2, 0);
+                Form.TopMost = false;
+                Form.TopMost = true;
+            }
+            Point Middle(Control c) => c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
+            (_atBox, _atButton, _atPreview) = (Middle(_box), Middle(_button), Middle(Host));
+        });
+
+        static string Tell(nint w)
+        {
+            if (w == 0) return "nothing";
+            var type = new StringBuilder(100);
+            var text = new StringBuilder(100);
+            GetClassNameW(w, type, 100);
+            GetWindowTextW(w, text, 100);
+            GetWindowThreadProcessId(w, out uint program);
+            string name = "";
+            try { name = Process.GetProcessById((int)program).ProcessName; } catch (ArgumentException) { }
+            return $"{name} \"{text}\" {type}";
+        }
+
+        /// <summary>What is where the button should be.</summary>
+        public string Where()
+        {
+            GetCursorPos(out var mouse);
+            nint there = WindowFromPoint(_atButton);
+            return $"Mouse at {mouse}, button at {_atButton}, there: {Tell(there)} in {Tell(GetAncestor(there, 2))}; in front: {Tell(GetForegroundWindow())}; screen {Screen.PrimaryScreen?.Bounds}; "
+                + (string)Form.Invoke(() => $"ours: {Form.Bounds}, visible {Form.Visible} {IsWindowVisible(Form.Handle)}, {Form.WindowState}, styles {GetWindowLongW(Form.Handle, -16):X} {GetWindowLongW(Form.Handle, -20):X}, above it: {Above()}");
+
+            string Above()
+            {
+                var said = new StringBuilder();
+                for (nint w = GetWindow(Form.Handle, 3); w != 0; w = GetWindow(w, 3))
+                    if (IsWindowVisible(w)) said.Append(Tell(w)).Append($" {GetWindowLongW(w, -20):X}; ");
+                return said.ToString();
+            }
+        }
+
+        /// <summary>Who has the keyboard.</summary>
+        public string Focus() => (string)Form.Invoke(() =>
+        {
+            uint theirs = GetWindowThreadProcessId(_window, 0), ours = GetWindowThreadProcessId(Form.Handle, 0);
+            string Of(uint thread)
+            {
+                var info = new GuiInfo { Size = Marshal.SizeOf<GuiInfo>() };
+                GetGUIThreadInfo(thread, ref info);
+                string Name(nint w) => w == 0 ? "none" : w == Form.Handle ? "ours" : w == _box.Handle ? "the box" : w == Host.Handle ? "the pane" : w == _window ? "the previewer" : GetWindowThreadProcessId(w, 0) == theirs ? "another of the previewer's" : "another";
+                return $"active {Name(info.Active)}, focus {Name(info.Focus)}";
+            }
+            object? tie = typeof(PreviewHandlerHost).GetField("_tie", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(Host);
+            string fields = tie == null ? "no tie" : string.Join(", ", tie.GetType().GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                .Select(f => f.GetValue(tie) is System.Collections.ICollection c ? $"{f.Name} {c.Count}" : $"{f.Name} {f.GetValue(tie)}"));
+            return $"in our box \"{_box.Text}\"; our thread: {Of(ours)}; the previewer's: {Of(theirs)}; in front {(GetForegroundWindow() == Form.Handle ? "ours" : Tell(GetForegroundWindow()))}; at {Loaded.ElapsedMilliseconds}; stopped {Stopped} {Host.Error}; {fields}";
+        });
+
+        public bool Load(Guid previewer, int patience = 15_000)
+        {
+            bool loaded = (bool)Form.Invoke(() => Host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, patience));
+            Loaded.Restart();
+            _window = loaded ? Window(Host) : 0;
+            return loaded;
+        }
+
+        /// <summary>Clicks the button until it was pressed; for how long.</summary>
+        public long Press(int againEvery = int.MaxValue, bool moves = false)
+        {
+            int before = Volatile.Read(ref _pressed);
+            var clock = Stopwatch.StartNew();
+            for (long next = 0; Volatile.Read(ref _pressed) == before && clock.ElapsedMilliseconds < 15_000; Thread.Sleep(5))
+            {
+                if (clock.ElapsedMilliseconds >= next) { Click(_atButton); next = clock.ElapsedMilliseconds + againEvery; }
+                else if (moves && clock.ElapsedMilliseconds > 500) mouse_event(1, (uint)(clock.ElapsedMilliseconds / 10 % 2 == 0 ? 1 : -1), 0, 0, 0);
+            }
+            Said.Append($"pressed {clock.ElapsedMilliseconds} ms, ");
+            return clock.ElapsedMilliseconds;
+        }
+
+        /// <summary>The step of a click on the button and a letter for the box before which a "told" previewer stops answering.</summary>
+        public int HangsAtStep;
+
+        void Step()
+        {
+            if (--HangsAtStep != 0) return;
+            PostMessageW(_window, 0x8000, 0, 0);
+            Thread.Sleep(50);
+        }
+
+        void Click(Point at)
+        {
+            Step();
+            Move(at);
+            Step();
+            PressMouse();
+        }
+
+        /// <summary>Types a letter into the box; how long it took to get there.</summary>
+        public long Type(char letter)
+        {
+            var clock = Stopwatch.StartNew();
+            Click(_atBox);
+            Thread.Sleep(50);
+            Step();
+            Key(letter);
+            Until(() => Volatile.Read(ref _text).Contains(letter), 15_000);
+            Said.Append($"typed {clock.ElapsedMilliseconds} ms; ");
+            return clock.ElapsedMilliseconds;
+        }
+
+        public void Goes(int withinMs, char letter, int againEvery = int.MaxValue) =>
+            Assert.True(Press(againEvery) < withinMs & Type(letter) < Math.Max(withinMs, AtOnce), $"{Said}{Focus()}");
+
+        public void ClickPreview() => Click(_atPreview);
+
+        public bool Answers() => InputTie.Answers(_window, 100);
+
+        public void TypeInPreview(char letter, bool click = true, int pause = 50)
+        {
+            if (click) ClickPreview();
+            Thread.Sleep(pause);
+            Key(letter);
+            var text = new StringBuilder(100);
+            Assert.True(Until(() => SendMessageTimeoutW(_window, 0xD, 100, text, 2, 500, out _) != 0 && text.ToString().Contains(letter), 3000), $"{Said}{letter} is not in \"{text}\"; {Focus()}");
+        }
+    }
+
+    static bool Until(Func<bool> what, int ms)
+    {
+        for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < ms; Thread.Sleep(5)) if (what()) return true;
+        return what();
+    }
+
+    static void Click(Point at)
+    {
+        Move(at);
+        PressMouse();
+    }
+
+    static void Move(Point to)
+    {
+        SetCursorPos(to.X, to.Y);
+        Thread.Sleep(30);
+    }
+
+    static void PressMouse()
+    {
+        mouse_event(2, 0, 0, 0, 0);
+        mouse_event(4, 0, 0, 0, 0);
+        Thread.Sleep(30);
+    }
+
+    static void Key(char letter)
+    {
+        byte key = (byte)char.ToUpperInvariant(letter);
+        keybd_event(key, 0, 0, 0);
+        keybd_event(key, 0, 2, 0);
+    }
+
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(nint window);
+    [DllImport("user32.dll")] static extern int GetWindowLongW(nint window, int which);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point at);
+    [DllImport("user32.dll")] static extern nint WindowFromPoint(Point at);
+    [DllImport("user32.dll")] static extern nint GetAncestor(nint window, uint which);
+    [DllImport("user32.dll")] static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint window);
+    [DllImport("user32.dll")] static extern bool PostMessageW(nint window, uint message, nint w, nint l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint window, StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(nint window, StringBuilder text, int size);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(nint window, out uint process);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint x, uint y, uint data, nint extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, nint extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint SendMessageTimeoutW(nint window, uint message, nint size, StringBuilder text, uint flags, uint ms, out nint result);
+}

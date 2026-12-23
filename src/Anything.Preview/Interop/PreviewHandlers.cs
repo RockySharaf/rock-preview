@@ -225,7 +225,7 @@ internal sealed class CallLimit : IDisposable
     [DllImport("ole32.dll")] private static extern int CoDisableCallCancellation(IntPtr reserved);
     [DllImport("ole32.dll")] private static extern int CoCancelCall(uint thread, uint timeoutSeconds);
 
-    private readonly uint _thread = PreviewHandlerHost.GetCurrentThreadId();
+    private readonly uint _thread = InputTie.GetCurrentThreadId();
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private readonly object _gate = new();
     private readonly System.Threading.Timer _timer;
@@ -235,7 +235,8 @@ internal sealed class CallLimit : IDisposable
     {
         Ms = ms;
         CoEnableCallCancellation(0);
-        _timer = new System.Threading.Timer(_ => Cancel(), null, ms, 100);
+        _timer = new System.Threading.Timer(_ => Cancel());
+        _timer.Change(ms, 100); // not before the field is set
     }
 
     public int Ms { get; }
@@ -267,15 +268,20 @@ internal sealed class CallLimit : IDisposable
 /// WinForms host for a shell IPreviewHandler (Office, Outlook, Visio, PowerToys, Adobe…). Must live on the UI STA
 /// thread. Tries out-of-process activation first (prevhost.exe surrogate, like Explorer), then in-process.
 /// Initialization order: IInitializeWithFile → IInitializeWithStream → IInitializeWithItem.
-/// A handler in a process of its own that stops answering is given up on (<see cref="CallLimit"/>), and left behind with
-/// the window it was given.
+/// A handler in a process of its own that stops answering is given up on (<see cref="CallLimit"/>, <see cref="Watch"/>)
+/// and left behind with the window it was given.
 /// </summary>
 internal sealed class PreviewHandlerHost : Control
 {
     private IPreviewHandler? _handler;
     private bool _ownProcess;   // the handler runs in a process of its own: calls to it can be given up on
-    private bool _silent;       // it was given up on: nothing more is asked of it
+    private bool _asking;       // a call to it is under way
+    private bool _silent;       // it doesn't answer: nothing is asked of it
+    private int _patienceMs;    // what it had to load the file, and has when it hangs later on
+    private InputTie? _tie;     // while a handler in a process of its own shows a file
+    private readonly System.Windows.Forms.Timer _watch = new();
     private IntPtr _frame;      // the window the handler puts its own into
+    private bool _aside;        // the frame is out of our window until the handler answers again
     private ReadOnlyComStream? _stream;
     private object? _shellItem;
 
@@ -288,16 +294,12 @@ internal sealed class PreviewHandlerHost : Control
     [DllImport("ole32.dll")]
     private static extern int CoGetInterfaceAndReleaseStream(IntPtr stream, ref Guid iid, out IntPtr ppv);
 
-    [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr CreateWindowExW(uint exStyle, string cls, string? name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool repaint);
     [DllImport("user32.dll")] private static extern IntPtr SetParent(IntPtr window, IntPtr parent);
-    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint which);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
-    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+    [DllImport("user32.dll")] private static extern bool InSendMessage();
 
     private const uint CLSCTX_INPROC_SERVER = 1, CLSCTX_LOCAL_SERVER = 4;
     private static readonly Guid IID_IUnknown = new("00000000-0000-0000-C000-000000000046");
@@ -306,12 +308,17 @@ internal sealed class PreviewHandlerHost : Control
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         BackColor = Color.White;
+        _watch.Tick += (_, _) => Watch();
     }
+
+    /// <summary>The handler that showed the file hangs or has ended: nothing shows here any more, and <see cref="Error"/> says why.</summary>
+    public event EventHandler? Stopped;
 
     public string? LoadedPath { get; private set; }
     public string? Error { get; private set; }
 
-    /// <summary>The last Load got its handler (it may still have failed on the file); false when it could not be created.</summary>
+    /// <summary>The last Load got its handler (it may still have failed on the file), or ran out of time while its program was
+    /// starting (the next file may find it running); false when it could not be created.</summary>
     public bool Started { get; private set; }
 
     /// <summary>The last Load failed because the handler's program answered busy.</summary>
@@ -333,13 +340,14 @@ internal sealed class PreviewHandlerHost : Control
         Started = false;
         Busy = false;
         BusyProgram = null;
+        _patienceMs = patienceMs;
         if (!IsHandleCreated) CreateControl();
         object? obj = null;
         var limit = new CallLimit(patienceMs);
         try
         {
             obj = Create(clsid, outOfProcess, limit, out int localHr, out int inprocHr, out _ownProcess);
-            if (obj == null) { Error = limit.Over ? PreviewHandlerRules.NoAnswer(patienceMs) : CreateError(clsid, localHr, inprocHr); return false; }
+            if (obj == null) { Started = limit.Over; Error = limit.Over ? PreviewHandlerRules.NoAnswer(patienceMs) : CreateError(clsid, localHr, inprocHr); return false; }
             Started = true;
             if (!_ownProcess) { limit.Dispose(); limit = null; } // its code runs on this very thread
             bool ok = false;
@@ -380,6 +388,12 @@ internal sealed class PreviewHandlerHost : Control
             _handler.SetRect(ref r);
             _handler.DoPreview();
             LoadedPath = path;
+            if (_ownProcess)
+            {
+                _tie = new InputTie(_frame, Hang.AskMs, Hang.AnswerMs);
+                _watch.Interval = Hang.WatchMs;
+                _watch.Start();
+            }
             return true;
         }
         catch (Exception ex)
@@ -515,32 +529,121 @@ internal sealed class PreviewHandlerHost : Control
         {
             var r = ClientRect();
             if (_frame != 0) MoveWindow(_frame, 0, 0, r.Right, r.Bottom, false);
-            Ask(h => h.SetRect(ref r));
+            Fit();
         }
+    }
+
+    /// <summary>Tells the handler the size it has.</summary>
+    private void Fit()
+    {
+        var r = ClientRect();
+        Ask(h => h.SetRect(ref r));
     }
 
     /// <summary>The time the handler has to follow the pane's size, or to put the file away.</summary>
     internal int ShortPatienceMs { get; init; } = PreviewHandlerRules.ShortPatienceMs;
 
-    /// <summary>Asks something of the loaded handler, unless it stopped answering; it is given up on when it does so now.</summary>
+    /// <summary>
+    /// A handler that shows a file: how often its program is asked whether it still answers, and how long it has for that; how
+    /// often the results are looked at; for how long it may hang before it is put aside, and before it is given up on (null:
+    /// as long as it had to load the file).
+    /// </summary>
+    internal sealed record HangRules(int AskMs = 1000, int AnswerMs = 2000, int WatchMs = 1000, int AsideMs = 5000, int? GiveUpMs = null);
+    internal HangRules Hang { get; init; } = new();
+
+    /// <summary>Asks something of the loaded handler, unless it doesn't answer (any more).</summary>
     private void Ask(Action<IPreviewHandler> what)
     {
-        if (_handler == null || _silent) return;
-        using var limit = _ownProcess ? new CallLimit(ShortPatienceMs) : null;
-        try { what(_handler); }
-        catch { _silent = limit is { Over: true }; }
+        if (_handler == null || (_silent |= _tie is { SilentMs: > 0 })) return;
+        Call(() => what(_handler), ShortPatienceMs);
     }
+
+    private void Call(Action what, int withinMs)
+    {
+        using var limit = _ownProcess ? new CallLimit(withinMs) : null;
+        _asking = true;
+        try { what(); }
+        catch when (limit is { Over: true })
+        {
+            _silent = true;
+            _tie?.Unanswered(withinMs);
+        }
+        catch { }
+        finally { _asking = false; }
+    }
+
+    /// <summary>
+    /// Once a second, while a handler in a process of its own shows a file. Whatever Windows has to tell a window inside ours
+    /// (that it lost the focus, that keyboard cues show now), our thread waits until that was taken. So the frame of one that
+    /// hangs for some seconds is taken out of our window, and put back when it answers again.
+    /// </summary>
+    private void Watch()
+    {
+        if (_tie is not { } tie || _asking) return; // a timer's message can come through while a call is under way
+        tie.Look();
+        _watch.Interval = tie.Suspicious ? 100 : Hang.WatchMs;
+        long silent = tie.SilentMs;
+        if (tie.Gone) { GiveUp("closed while it showed the file"); return; }
+        if (silent > 0)
+        {
+            _silent = true;
+            if (silent >= (Hang.GiveUpMs ?? _patienceMs)) GiveUp("stopped answering");
+            else if (silent >= Hang.AsideMs && !_aside) SetAside(true);
+            return;
+        }
+        if (_aside) SetAside(false);
+        tie.Refocus();
+        if (!_silent) return;
+        _silent = false;
+        Fit(); // the last size may have passed it by
+        if (_silent) GiveUp("stopped answering");
+    }
+
+    private void SetAside(bool aside)
+    {
+        _aside = aside;
+        SetParent(_frame, aside ? HWND_MESSAGE : Handle);
+        Invalidate();
+    }
+
+    private void GiveUp(string why)
+    {
+        Unload();
+        Error = why;
+        Stopped?.Invoke(this, EventArgs.Empty);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (_aside)
+            TextRenderer.DrawText(e.Graphics, "The previewer isn't answering. Waiting for it…", Font, ClientRectangle, Color.FromArgb(96, 96, 96), BackColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        // Windows passes these up from a window in the frame as its program takes a click or a move of the mouse.
+        bool click = m.Msg == WM_MOUSEACTIVATE || m.Msg == WM_PARENTNOTIFY && (ushort)m.WParam >= WM_MOUSEFIRST;
+        if ((click || m.Msg == WM_SETCURSOR) && InSendMessage() && _tie is { } tie && tie.Takes(click)) _watch.Interval = 50;
+        base.WndProc(ref m);
+    }
+
+    private const int WM_SETCURSOR = 0x20, WM_MOUSEACTIVATE = 0x21, WM_MOUSEFIRST = 0x200, WM_PARENTNOTIFY = 0x210;
 
     public void Unload()
     {
-        Ask(h => h.Unload());
+        _watch.Stop();
+        _silent |= _tie is { SilentMs: > 0 };
+        _tie?.Dispose();
+        _tie = null;
         if (_handler is { } handler)
         {
+            // Letting go of it is a call as well. One that doesn't answer is sent both without waiting: they are there when it
+            // comes round. (No call may be left for later. The end of the program would wait for it.)
             _handler = null;
-            // Letting go of it is a call as well. Of one that doesn't answer, it is over at once.
-            using var limit = _ownProcess ? new CallLimit(_silent ? 1 : ShortPatienceMs) : null;
-            Release(handler);
-            _silent |= limit is { Over: true };
+            Call(handler.Unload, _silent ? 1 : ShortPatienceMs);
+            Call(() => Marshal.FinalReleaseComObject(handler), _silent ? 1 : ShortPatienceMs);
         }
         DropFrame();
         _silent = false;
@@ -555,28 +658,29 @@ internal sealed class PreviewHandlerHost : Control
     /// </summary>
     private void DropFrame()
     {
+        uint ours = InputTie.GetCurrentThreadId();
         lock (Aside)
             for (int i = Aside.Count - 1; i >= 0; i--)
-                if (Aside[i].Thread == GetCurrentThreadId() && GetWindow(Aside[i].Frame, GW_CHILD) == 0) // it came round and went
+                if (Aside[i].Thread == ours && InputTie.Inside(Aside[i].Frame, ours).Count == 0) // it came round and went
                 {
                     DestroyWindow(Aside[i].Frame);
                     Aside.RemoveAt(i);
                 }
         IntPtr frame = _frame;
         _frame = 0;
+        _aside = false;
         if (frame == 0) return;
-        IntPtr inside = GetWindow(frame, GW_CHILD);
-        if (inside == 0 || !_silent && SendMessageTimeoutW(inside, 0, 0, 0, SMTO_ABORTIFHUNG, 500, out _) != 0)
+        var inside = InputTie.Inside(frame, ours);
+        if (inside.Count == 0 || !_silent && inside.TrueForAll(w => InputTie.Answers(w, 500)))
         {
             DestroyWindow(frame);
             return;
         }
         SetParent(frame, HWND_MESSAGE);
-        AttachThreadInput(GetWindowThreadProcessId(inside, 0), GetCurrentThreadId(), false);
-        lock (Aside) Aside.Add((frame, GetCurrentThreadId()));
+        foreach (IntPtr window in inside) InputTie.Cut(InputTie.GetWindowThreadProcessId(window, 0), ours);
+        lock (Aside) Aside.Add((frame, ours));
     }
 
-    private const uint GW_CHILD = 5, SMTO_ABORTIFHUNG = 2;
     private static readonly IntPtr HWND_MESSAGE = -3;
 
     /// <summary>The frames put aside, and the threads that made them (only those can destroy them).</summary>
@@ -601,7 +705,11 @@ internal sealed class PreviewHandlerHost : Control
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) Unload();
+        if (disposing)
+        {
+            Unload();
+            _watch.Dispose();
+        }
         base.Dispose(disposing);
     }
 }

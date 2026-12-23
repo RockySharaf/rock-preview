@@ -407,11 +407,7 @@ public sealed class PreviewPane : UserControl
                 // which would move a match scrolled into view meanwhile.
                 ShowView(dv);
                 dv.SetDocument(r, _match?.Find);
-                if (dv.CutShort)
-                {
-                    r.AddMeta("Preview", "the beginning of the document (the rest takes too long to load)");
-                    SetFooter(r, window: null);
-                }
+                TellWhetherCut(r, dv);
                 break;
             }
             case PreviewKind.Table:
@@ -435,7 +431,7 @@ public sealed class PreviewPane : UserControl
             }
             case PreviewKind.HostedHandler:
             {
-                string handler = string.IsNullOrEmpty(r.HandlerName) ? "The file's own previewer" : r.HandlerName;
+                string handler = HandlerName(r);
                 string? why = null; // why there is no such preview
                 // One that kept the window waiting before isn't started again, if Rock Preview can show the file itself
                 // and the user didn't ask for it.
@@ -446,7 +442,12 @@ public sealed class PreviewPane : UserControl
                 PreviewHandlerHost? host = null;
                 if (before == null)
                 {
-                    host = Ensure(ref _handlerHost, () => new PreviewHandlerHost());
+                    host = Ensure(ref _handlerHost, () =>
+                    {
+                        var h = new PreviewHandlerHost();
+                        h.Stopped += (_, _) => HandlerStopped(h);
+                        return h;
+                    });
                     ShowView(host);
                     host.Update();
                     // The handler loads on this thread, which draws nothing until it is done: say so first.
@@ -461,28 +462,7 @@ public sealed class PreviewPane : UserControl
                 }
                 if (before != null || why != null)
                 {
-                    // No handler: fall back to the built-in providers ("Loading…" stays, or comes, until they are done).
-                    if (!_loading.Visible) _loadingTimer.Start();
-                    var target = TargetSize();
-                    var options = OptionsFor(allowHandler: false);
-                    _renderedWith = options;
-                    PreviewResult fallback;
-                    try
-                    {
-                        fallback = await Task.Run(() => PreviewRenderer.RenderAsync(r.Path, target, options, ct), ct);
-                    }
-                    catch (OperationCanceledException) { return; }
-                    if (gen != _generation) { fallback.Dispose(); return; }
-                    if (before != null) _handlerLeftOut = (handler, before);
-                    else
-                    {
-                        // Named in plain words, as the user reads this line in the tooltip and on the info card.
-                        fallback.Diagnostics.Insert(0, HandlerFailedLine(handler, why!));
-                        _handlerFallback = (fallback, handler, host!.Busy, host.BusyProgram);
-                    }
-                    r.Dispose();
-                    _result = null;
-                    await DisplayAsync(fallback, gen, ct);
+                    await ShowWithoutHandlerAsync(r, before, why, host, gen, ct);
                     return;
                 }
                 break;
@@ -497,6 +477,45 @@ public sealed class PreviewPane : UserControl
         }
         ApplyMatch(r, gen);
         PreviewShown?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static string HandlerName(PreviewResult r) => string.IsNullOrEmpty(r.HandlerName) ? "The file's own previewer" : r.HandlerName;
+
+    /// <summary>
+    /// Shows the file with the built-in providers, where its own previewer isn't asked again (<paramref name="before"/>:
+    /// what happened then) or failed now (<paramref name="why"/>). "Loading…" stays, or comes, until they are done.
+    /// </summary>
+    private async Task ShowWithoutHandlerAsync(PreviewResult r, string? before, string? why, PreviewHandlerHost? host, int gen, CancellationToken ct)
+    {
+        if (!_loading.Visible) _loadingTimer.Start();
+        var target = TargetSize();
+        var options = OptionsFor(allowHandler: false);
+        _renderedWith = options;
+        PreviewResult fallback;
+        try
+        {
+            fallback = await Task.Run(() => PreviewRenderer.RenderAsync(r.Path, target, options, ct), ct);
+        }
+        catch (OperationCanceledException) { return; }
+        if (gen != _generation) { fallback.Dispose(); return; }
+        if (before != null) _handlerLeftOut = (HandlerName(r), before);
+        else
+        {
+            // Named in plain words, as the user reads this line in the tooltip and on the info card.
+            fallback.Diagnostics.Insert(0, HandlerFailedLine(HandlerName(r), why!));
+            _handlerFallback = (fallback, HandlerName(r), host!.Busy, host.BusyProgram);
+        }
+        r.Dispose();
+        _result = null;
+        await DisplayAsync(fallback, gen, ct);
+    }
+
+    /// <summary>The previewer that showed the file hangs or has ended: the file is shown without it.</summary>
+    private void HandlerStopped(PreviewHandlerHost host)
+    {
+        if (_active != host || _result is not { Kind: PreviewKind.HostedHandler } r || _cts is not { } cts) return;
+        HandlerMemory.Session.Note(r.HandlerClsid, r.Path, started: true, loaded: false, PreviewHandlerRules.PatienceMs);
+        _ = ShowWithoutHandlerAsync(r, before: null, host.Error, host, _generation, cts.Token);
     }
 
     /// <summary>
@@ -532,6 +551,7 @@ public sealed class PreviewPane : UserControl
             // pptx and ppt text have a "Slide N" heading before each slide (RenderPptxText, RenderPpt).
             string? anchor = m is { Page: > 0 } && r.FormatName is "PowerPoint presentation" or "PowerPoint 97-2003 presentation" ? $"Slide {m.Page}" : null;
             _docView.Highlight(m?.Find, anchor);
+            TellWhetherCut(r, _docView); // it may have been loaded again
         }
         else if (_active != null && _active == _tableView && r.Kind == PreviewKind.Table) _tableView.Highlight(m?.Find);
         else if (_active != null && _active == _imageView && r.Kind == PreviewKind.Image && r.Provider is "PDF" or "Illustrator (PDF)")
@@ -544,6 +564,15 @@ public sealed class PreviewPane : UserControl
             var cts = _matchCts = new CancellationTokenSource();
             _ = ShowPdfMatchAsync(r, m, page, gen, mg, cts.Token);
         }
+    }
+
+    private void TellWhetherCut(PreviewResult r, DocumentView view)
+    {
+        const string Fact = "Preview";
+        if (view.CutShort == r.Metadata.Exists(kv => kv.Key == Fact)) return;
+        if (view.CutShort) r.AddMeta(Fact, "the beginning of the document (the rest takes too long to load)");
+        else r.Metadata.RemoveAll(kv => kv.Key == Fact);
+        SetFooter(r, window: null);
     }
 
     private void UpdateBanner(PreviewResult r, PreviewMatch? m)
