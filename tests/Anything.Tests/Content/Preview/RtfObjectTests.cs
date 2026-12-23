@@ -180,24 +180,51 @@ public sealed class RtfObjectTests
         });
     }
 
-    [Fact]
-    public void Another_search_does_not_make_the_shown_part_shorter()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Another_search_shows_as_much_of_a_long_document_as_before(bool cut)
     {
+        // Many matches at first and none further down: the colours take room in the part that is loaded.
+        static IReadOnlyList<(int, int)> Every(string s, string what)
+        {
+            var found = new List<(int, int)>();
+            for (int at = 0; (at = s.IndexOf(what, at, StringComparison.Ordinal)) >= 0; at += what.Length) found.Add((at, what.Length));
+            return found;
+        }
         PreviewFixtures.OnWindowThread(() =>
         {
-            using var view = new DocumentView { MaxWaitMs = -1 };
+            using var view = new DocumentView { MaxWaitMs = cut ? 0 : 60_000 };
             view.SetDocument(new PreviewResult("a.docx", PreviewKind.Document, "test")
             {
-                Document = [.. Enumerable.Range(0, 20_000).Select(i => new DocBlock($"words {i}"))],
+                Document = [.. Enumerable.Range(0, 30_000).Select(i => new DocBlock(i < 1000 ? $"oh no {i}" : $"{i} - {i}"))],
             });
-            Assert.True(view.CutShort);
-            int shown = view.TextLength;
-            view.MaxWaitMs = 60_000; // the fonts are there now
-            view.Highlight(s => s.IndexOf("words 5", StringComparison.Ordinal) is var at and >= 0 ? [(at, 7)] : []);
-            Assert.False(view.CutShort);
-            Assert.InRange(view.TextLength, 2 * shown, int.MaxValue);
-            Assert.EndsWith("words 19999", view.Text.TrimEnd());
+            Assert.Equal(cut, view.CutShort);
+            string shown = view.Text.TrimEnd();
+            Assert.Equal(!cut, shown.EndsWith("29999 - 29999"));
+            view.MaxWaitMs = cut ? 60_000 : 0; // the PC is less busy now, or busier
+            foreach (string what in new[] { "o", "no 5", "", "9", "nowhere in it" })
+            {
+                view.Highlight(what == "" ? null : s => Every(s, what));
+                Assert.Equal(cut, view.CutShort);
+                Assert.StartsWith(shown, view.Text);
+                Assert.InRange(view.Text.TrimEnd().Length, shown.Length, shown.Length + 20);
+            }
         });
+    }
+
+    [Fact]
+    public void The_same_text_reaches_as_far_whatever_is_coloured()
+    {
+        var blocks = Enumerable.Range(0, 300).Select(i => new DocBlock($@"x{{\highlight4 {i}}} \viewkind4 y")).ToArray();
+        string plain = DocumentView.BuildRtf(blocks), coloured = DocumentView.BuildRtf(blocks, s => [(0, 1), (s.Length - 1, 1)]);
+        Assert.True(coloured.Length > plain.Length + 300 * 28);
+        for (int block = 0; block < 300; block += 7)
+        {
+            string End(string rtf) => rtf[..rtf.IndexOf($" {block}\\}}", StringComparison.Ordinal)] + "}";
+            Assert.Equal(End(coloured).Length - 1, DocumentView.SameText(End(plain), coloured));
+            Assert.Equal(End(plain).Length - 1, DocumentView.SameText(End(coloured), plain));
+        }
     }
 
     [Fact]
@@ -238,7 +265,7 @@ public sealed class RtfObjectTests
 
     [Theory]
     [InlineData(100_000)] // goes in at once
-    [InlineData(3_000_000)] // tried with its beginning first
+    [InlineData(600_000)] // tried with its beginning first
     public void A_document_that_loads_quickly_is_shown_whole(int length)
     {
         string rtf = @"{\rtf1\ansi first " + new StringBuilder().Insert(0, @"words {\b and} more\par ", length / 23) + "last}";

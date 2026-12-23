@@ -191,10 +191,11 @@ internal static class FontPreview
         {
             // CFF-flavoured OpenType: GDI+ can't load all of it; WPF can (needs an STA thread).
             string name = Path.GetFileNameWithoutExtension(path);
+            string? own = kind == "Font" ? path : null; // WPF reads no packed ones
             // The thumbnail service's threads are STA already and keep off the preview pane's pool.
             var r = Thumbnails.ThumbnailService.IsServiceThread
-                ? RenderWpf(data, name, width)
-                : await StaPool.Shared.RunAsync(() => RenderWpf(data, name, width), ct, true, 15000).ConfigureAwait(false);
+                ? RenderWpf(data, name, width, own)
+                : await StaPool.Shared.RunAsync(() => RenderWpf(data, name, width, own), ct, true, 15000).ConfigureAwait(false);
             if (r?.Bitmap == null) return null;
             bmp = r.Bitmap;
             family = r.Family;
@@ -343,13 +344,15 @@ internal static class FontPreview
         return crop;
     }
 
-    private sealed record WpfFontResult(Bitmap? Bitmap, string? Family);
+    internal sealed record WpfFontResult(Bitmap? Bitmap, string? Family);
 
-    private static WpfFontResult RenderWpf(byte[] data, string name, int width)
+    /// <param name="own">The file the font is in, if WPF can read it.</param>
+    /// <param name="folder">Tests: for the copies.</param>
+    internal static WpfFontResult RenderWpf(byte[] data, string name, int width, string? own, string? folder = null)
     {
         // WPF keeps a font file it has opened in use until the program ends: nobody could replace the font, or eject the drive.
         // So it gets a copy, which can be deleted all the same.
-        string folder = Path.Combine(Path.GetTempPath(), "Rock Preview fonts");
+        folder ??= Path.Combine(Path.GetTempPath(), "Rock Preview fonts");
         string copy = Path.Combine(folder, Guid.NewGuid().ToString("N") +
             (Bytes.StartsWithAscii(data, "ttcf") ? ".ttc" : Bytes.StartsWithAscii(data, "OTTO") ? ".otf" : ".ttf"));
         try
@@ -357,9 +360,22 @@ internal static class FontPreview
             foreach (var old in Directory.CreateDirectory(folder).GetFiles())
                 if (DateTime.UtcNow - old.LastWriteTimeUtc > TimeSpan.FromMinutes(5)) TryDelete(old.FullName); // the program was ended first
             File.WriteAllBytes(copy, data);
+            return RenderWpf(copy, name, width);
+        }
+        catch (Exception e) when (own != null && e is IOException or UnauthorizedAccessException) // no room for a copy, say
+        {
+            return RenderWpf(own, name, width);
+        }
+        finally { TryDelete(copy); }
+    }
+
+    private static WpfFontResult RenderWpf(string file, string name, int width)
+    {
+        try
+        {
             // Through the families in the file: opened by its address (new GlyphTypeface(uri)), WPF in .NET 10 takes the first
             // font file of a run and fails on every one after it, unless the font is installed.
-            var gt = System.Windows.Media.Fonts.GetTypefaces(copy)
+            var gt = System.Windows.Media.Fonts.GetTypefaces(file)
                 .Select(face => face.TryGetGlyphTypeface(out var found) ? found : null)
                 .FirstOrDefault(g => g is { StyleSimulations: System.Windows.Media.StyleSimulations.None });
             if (gt == null) return new WpfFontResult(null, null);
@@ -382,7 +398,6 @@ internal static class FontPreview
         {
             return new WpfFontResult(null, null);
         }
-        finally { TryDelete(copy); }
     }
 
     private static void TryDelete(string file)

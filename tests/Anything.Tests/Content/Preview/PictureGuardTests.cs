@@ -172,6 +172,20 @@ public sealed class PictureGuardTests : IDisposable
     }
 
     [Fact]
+    public void A_font_shows_even_without_room_for_a_copy()
+    {
+        string font = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "segoeui.ttf"), nowhere = Path.Combine(font, "no folder");
+        byte[] data = File.ReadAllBytes(font);
+        PreviewFixtures.OnWindowThread(() =>
+        {
+            using var picture = FontPreview.RenderWpf(data, "Segoe", 600, own: font, folder: nowhere).Bitmap;
+            Assert.NotNull(picture);
+            // A packed one can't be drawn from its own file: that failed, and may work next time.
+            Assert.ThrowsAny<IOException>(() => FontPreview.RenderWpf(data, "Segoe", 600, own: null, folder: nowhere));
+        });
+    }
+
+    [Fact]
     public async Task A_packed_font_with_only_a_wrong_checksum_shows()
     {
         byte[] font = Font();

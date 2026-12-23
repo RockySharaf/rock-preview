@@ -389,24 +389,32 @@ internal sealed class DocumentView : RichTextBox
             next = (int)Math.Min(4L * part, rtf.Length);
             try
             {
-                bool slow = Slow(LoadPart(rtf, part));
-                if (slow && !CutShort) slow = Slow(LoadPart(rtf, part)); // the first document in a script waits for its fonts too
+                bool slow = Slow(LoadPart(rtf, part, MaxWaitMs));
+                if (slow && !CutShort) slow = Slow(LoadPart(rtf, part, MaxWaitMs)); // the first document in a script waits for its fonts too
                 if (CutShort |= slow) return;
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { } // for how the part ends: the next one may do
             bool Slow(long ms) => ms * next / part > MaxWaitMs;
         }
-        LoadPart(rtf, rtf.Length);
+        LoadPart(rtf, rtf.Length, MaxLoadMs);
+    }
+
+    /// <summary>Loads the same paragraphs with other matches coloured: as much of them as before, however busy the PC is now.</summary>
+    private void LoadAgain(string rtf)
+    {
+        int length = CutShort && _shownRtf != null ? SameText(_shownRtf, rtf) : rtf.Length;
+        try { LoadPart(rtf, length, MaxLoadMs); }
+        catch (Exception e) when (CutShort && e is ArgumentException or InvalidOperationException) { Load(rtf); } // for how the part ends
     }
 
     /// <summary>
     /// Loads the first <paramref name="length"/> characters or so, and returns how long that took. The bytes go in as they
     /// were in the file: the Rtf property would turn them into this PC's code page first, and stop at the first zero.
     /// </summary>
-    private long LoadPart(string rtf, int length)
+    private long LoadPart(string rtf, int length, int withinMs)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        using (var stream = new RtfStream(rtf, length < rtf.Length ? MaxWaitMs : MaxLoadMs, length))
+        using (var stream = new RtfStream(rtf, withinMs, length))
         {
             LoadFile(stream, RichTextBoxStreamType.RichText);
             CutShort |= stream.OutOfTime;
@@ -455,7 +463,7 @@ internal sealed class DocumentView : RichTextBox
             _builtWith = find;
             try
             {
-                Load(BuildRtf(_blocks, find));
+                LoadAgain(BuildRtf(_blocks, find));
                 reloaded = true;
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
@@ -548,7 +556,7 @@ internal sealed class DocumentView : RichTextBox
             {
                 try
                 {
-                    LoadPart(_shownRtf, _shownRtf.Length);
+                    LoadPart(_shownRtf, _shownRtf.Length, MaxLoadMs);
                     return;
                 }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
@@ -978,18 +986,18 @@ internal sealed class DocumentView : RichTextBox
         AppendColor(sb, colors.DocHeading);
         AppendColor(sb, colors.DocCaption);
         // \highlight4 is the match colour; a set with its own text colour on matches adds that as \cf5.
-        string matchGroup = @"{\highlight4 ";
+        string matchGroup = MatchGroup + " ";
         if (find != null)
         {
             AppendColor(sb, PreviewColors.Match);
             if (colors.MatchText is { } onMatch)
             {
                 AppendColor(sb, onMatch);
-                matchGroup = @"{\highlight4\cf5 ";
+                matchGroup = MatchGroup + @"\cf5 ";
             }
         }
         sb.Append('}');
-        sb.Append(@"\viewkind4\uc1\f0\fs20\cf1\sa120 ");
+        sb.Append(TextStart + @"\uc1\f0\fs20\cf1\sa120 ");
         int left = MaxChars;
         foreach (var b in blocks)
         {
@@ -1013,6 +1021,23 @@ internal sealed class DocumentView : RichTextBox
         }
         sb.Append('}');
         return sb.ToString();
+    }
+
+    // Neither can stand in the text itself, where braces and backslashes are escaped.
+    private const string MatchGroup = @"{\highlight4", TextStart = @"\viewkind4";
+
+    /// <summary>
+    /// How far the text in <paramref name="shown"/>, a document cut short, reaches in <paramref name="rtf"/>, both built of the
+    /// same paragraphs with different matches coloured (<see cref="BuildRtf"/>): as far, but for what the colours take.
+    /// </summary>
+    internal static int SameText(string shown, string rtf)
+    {
+        int at = shown.Length - 1 - shown.IndexOf(TextStart, StringComparison.Ordinal) + rtf.IndexOf(TextStart, StringComparison.Ordinal);
+        for (int i = 0; (i = shown.IndexOf(MatchGroup, i, StringComparison.Ordinal)) >= 0; i++) at -= Group(shown, i);
+        for (int i = 0; (i = rtf.IndexOf(MatchGroup, i, StringComparison.Ordinal)) >= 0 && i < at; i++) at += Group(rtf, i);
+        return Math.Clamp(at, 0, rtf.Length);
+
+        static int Group(string s, int i) => s.IndexOf(' ', i) + 1 - i + 1; // its opening and its brace
     }
 
     private static void AppendColor(StringBuilder sb, Color c) =>

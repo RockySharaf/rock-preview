@@ -54,7 +54,9 @@ public sealed class FolderEventTests : IDisposable
         {
             for (int i = 0; i < 40; i++) Write(At($@"pkg.tmp\lib\f{i}.js"));
             Write(At(@"pkg.tmp\new\deep\g.js"));
-            Directory.Move(At("pkg.tmp"), At("pkg"));
+            for (int tries = 0; Directory.Exists(At("pkg.tmp")); tries++)
+                try { Directory.Move(At("pkg.tmp"), At("pkg")); }
+                catch (IOException) when (tries < 100) { Thread.Sleep(10); } // a virus scanner has a file in it open for a moment
             Assert.True(WaitFor(() => Paths(host.Index).SequenceEqual(OnDisk())), string.Join('\n', OnDisk().Except(Paths(host.Index)).Take(5)));
         }
     }

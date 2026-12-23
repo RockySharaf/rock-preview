@@ -138,7 +138,7 @@ public sealed unsafe class DriveUseTests : IDisposable
         drive = Path.Combine(_dir, "not there");
         Send(use, notify, Custom, Lock);
         Send(use, notify, Custom, Dismount);
-        Thread.Sleep(700);
+        Thread.Sleep(1500); // it has looked by then, after four times as long as usual, and again
         Assert.Equal("closed opened closed", Said);
         drive = _dir;
         Says("closed opened closed opened");
@@ -175,7 +175,7 @@ public sealed unsafe class DriveUseTests : IDisposable
         use.Dispose();
         Send(use, notify, away ? QueryRemoveFailed : QueryRemove);
         Arrive(use);
-        Thread.Sleep(400);
+        Thread.Sleep(600);
         use.Dispose();
         Assert.Equal(away ? "closed" : "", said);
         Assert.Equal(said, Said);

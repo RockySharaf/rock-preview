@@ -94,7 +94,7 @@ public sealed class DriveUse : IDisposable
         if (_disposed || _away) return;
         _away = true;
         _letGo();
-        Again();
+        _again.Change(4 * _againMs, Timeout.Infinite); // Windows may be asking other programs still, slow ones
     }
 
     /// <summary>The drive stays after all. Its watch ended with that notification.</summary>

@@ -33,7 +33,7 @@ internal sealed class RtfStream(string rtf, int limitMs, int length = int.MaxVal
         string from = Cut ?? rtf;
         int end = _at;
         // Whole words and symbols only, so that it can stop after any piece; a "word" longer than the piece is no RTF.
-        while (end < from.Length && end - _at < count)
+        while (end < from.Length && end - _at < count && (Cut != null || end < length))
         {
             int next = After(from, end);
             if (next - _at > count)
