@@ -249,6 +249,30 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [Fact]
+    public void A_click_that_the_previewer_takes_only_after_a_later_one_elsewhere_leaves_the_keyboard_there()
+    {
+        Guid previewer = Start("preview 1 300 +hidden");
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            var host = form.Host;
+            Assert.True(host.Load(File1, previewer, outOfProcess: true, 20_000), host.Error);
+            uint its = ThreadOf(Window(host)), ours = ThreadOf(host.Handle);
+            SetFocus(form.Box.Handle);
+            PostMessageW(form.Box.Handle, 0x201, 1, 0);
+            PostMessageW(form.Box.Handle, 0x202, 0, 0);
+            Pump(() => false, 50);
+            _ = Task.Run(() => SendMessageW(host.Handle, 0x210, 0x201, 0)); // as Windows tells of a click in the previewer's window
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 1500; Thread.Sleep(5))
+            {
+                Application.DoEvents();
+                Assert.Equal(form.Box.Handle, GetFocus());
+            }
+            Assert.Equal(0, Ties(its, ours));
+        });
+    }
+
+    [Fact]
     public void The_keyboard_stays_where_the_user_put_it_when_one_that_hung_answers_again()
     {
         Guid slow = Start("later 10 2500 +focus");

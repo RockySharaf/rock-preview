@@ -41,6 +41,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private int _wellMs = WellMs;                     // for how long they have to before they are tied again
     private IntPtr _focus;                            // the window that had the focus when its tie was cut
     private long _clicked;                            // when one of the programs last took a click while its tie was cut
+    private bool _beside;                             // since it was cut, a window of ours has taken one
     private long _empty;                              // since when there is no window in the frame any more
     private bool _held, _ended, _had;
     private int _heldTimes;
@@ -259,7 +260,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         lock (_gate)
         {
             lock (Untied) _cut.RemoveWhere(tie => !Untied.ContainsKey(tie)); // another pane has tied them again
-            if (_cut.Count == 0) _held = false;
+            if (_cut.Count == 0) (_held, _beside) = (false, false);
             if (_heldTimes >= HeldTimes)
             {
                 _heldTimes = 0;
@@ -299,6 +300,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     /// <summary>
     /// One of the programs takes what the mouse does in its window, so it is well. True: the next <see cref="Look"/> is to come
     /// soon, and ties it again. (Tied in the middle of the click, no window at all would be in front, and no key arrive anywhere.)
+    /// If it was busy, the click may be an old one, and the user has clicked elsewhere since: then that is where the keyboard stays.
     /// </summary>
     public bool Takes(bool click)
     {
@@ -310,10 +312,13 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                         _cut.UnionWith(Untied.Keys.Where(tie => programs.Contains(tie.Thread)));
             if (_cut.Count == 0) return false;
             _held = false;
-            if (click) _clicked = Environment.TickCount64;
+            if (click && (!_beside || UnderTheMouse() != 0)) _clicked = Environment.TickCount64;
             return click || !_apart;
         }
     }
+
+    /// <summary>The window in the frame that the mouse is over; 0 when it is elsewhere.</summary>
+    private IntPtr UnderTheMouse() => GetCursorPos(out var at) && WindowFromPoint(at) is var there && IsChild(_frame, there) ? there : 0;
 
     private bool JustClicked => Environment.TickCount64 - _clicked < 1000;
 
@@ -321,6 +326,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     public bool PreFilterMessage(ref Message m)
     {
         if (_keep.Enabled && m.Msg is WM_KEYDOWN or WM_SYSKEYDOWN or WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY) Keep();
+        _beside |= m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN;
         if (m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY &&
             ThreadOf(GetFocus()) is var program && program != 0 && program != _ours && Inside(_frame, _ours).Exists(window => ThreadOf(window) == program) &&
             !Answers(GetFocus(), ClickPatienceMs))
@@ -364,7 +370,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     {
         if (_cut.Count == 0 || _silentSince != 0) return;
         // A click gives the keyboard to the window under the mouse, or to the one its program has chosen since.
-        IntPtr wants = JustClicked && GetCursorPos(out var at) && WindowFromPoint(at) is var there && IsChild(_frame, there) ? there : 0;
+        IntPtr wants = JustClicked ? UnderTheMouse() : 0;
         if (wants != 0)
             foreach (var (thread, _) in _cut)
                 if (FocusOf(thread) is var its && IsChild(_frame, its)) wants = its;

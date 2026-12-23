@@ -75,7 +75,7 @@ public sealed partial class PreviewHandlerHostTests
             var load = s.Loads(slow, ms < 0 ? 6000 : 30_000);
             foreach (char letter in "bcd") { s.Keeps(letter); Thread.Sleep(300); }
             s.Goes(AtOnce, 'e');
-            s.ClickPreview(); // nobody takes this one yet
+            s.ClickPreview(); // nobody takes this one yet, and once somebody does, it counts no more
             s.Goes(AtOnce, 'f');
             s.Keeps('g');
             Assert.Equal(place == "shown", load.IsCompleted);
@@ -85,7 +85,7 @@ public sealed partial class PreviewHandlerHostTests
             {
                 Assert.True(Until(s.Answers, 9000));
                 Thread.Sleep(1500); // tied by now, unless it would take the keyboard
-                s.Goes(AtOnce, 'i'); // the click from before may have given it to the previewer
+                s.Keeps('i');
                 s.TypeInPreview('y', pause: 300);
             }
             s.Goes(AtOnce, 'j');
