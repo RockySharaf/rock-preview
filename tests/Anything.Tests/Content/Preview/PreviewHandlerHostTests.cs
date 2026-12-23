@@ -160,7 +160,363 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             Pump(() => Inside(host) == new Size(460, 210), 6000);
             Assert.Equal(new Size(460, 210), Inside(host));
             Assert.Equal(window, Window(host));
+            Pump(() => SharesInput(host, window), 2000);
             Assert.True(SharesInput(host, window));
+        });
+    }
+
+    [Theory]
+    [InlineData(900)]  // for as long as it takes to ask it once,
+    [InlineData(1800)] // twice,
+    [InlineData(1200)] // or something between
+    public void One_that_is_busy_again_and_again_is_not_given_up_on(int ms)
+    {
+        Guid busy = Start($"later 1 {ms} +again"); // as one that goes on loading behind its first page
+        OnWindowThread(() =>
+        {
+            using var host = New(giveUp: 4000);
+            host.Stopped += (_, _) => Assert.Fail("given up on");
+            Assert.True(host.Load(@"C:\some\file.doc", busy, outOfProcess: true, 20_000), host.Error);
+            Pump(() => false, 9000);
+            Assert.NotNull(host.LoadedPath);
+        });
+    }
+
+    [Fact]
+    public void One_that_is_slow_with_each_new_size_is_told_it_only_once()
+    {
+        Guid slow = Start("rect 2 900 +again");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            host.Stopped += (_, _) => Assert.Fail("given up on");
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            host.Size = new Size(400, 200);
+            host.Size = new Size(410, 200); // while it doesn't answer
+            Pump(() => Inside(host) == new Size(410, 200), 6000);
+            Assert.Equal(new Size(410, 200), Inside(host));
+            Pump(() => false, 2500);
+            Assert.Equal(3, GetPropW(window, "Told")); // the first one, and these two
+            Assert.NotNull(host.LoadedPath);
+        });
+    }
+
+    [Fact]
+    public void A_new_size_that_comes_from_another_program_reaches_the_previewer_as_well()
+    {
+        Guid previewer = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = host.Handle;
+            var other = Task.Run(() => SetWindowPos(window, 0, 0, 0, 420, 200, 0x16)); // Windows lets us call nobody while we deal with it
+            Pump(() => Inside(host) == new Size(420, 200), 5000);
+            Assert.True(other.IsCompleted);
+            Assert.Equal(new Size(420, 200), Inside(host));
+        });
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("+three")]
+    [InlineData("+owned")]
+    [InlineData("+three+owned")]
+    public void After_a_hang_the_ties_are_as_before_and_none_outlives_the_preview(string windows)
+    {
+        Guid slow = Start("later 8 2500 " + windows);
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            uint its = ThreadOf(window), ours = ThreadOf(host.Handle);
+            int before = Ties(its, ours);
+            Assert.Equal((windows.Contains("three") ? 3 : 1) + (windows.Contains("owned") ? 1 : 0), before);
+            SetFocus(window); // ours owns its window for the keyboard now
+            Pump(() => false, 200);
+            Pump(() => !SharesInput(host, window), 4000);
+            Assert.False(SharesInput(host, window));
+            Pump(() => SharesInput(host, window), 6000);
+            Assert.True(SharesInput(host, window));
+            Assert.Equal(before, Ties(its, ours));
+            host.Unload();
+            Pump(() => !IsWindow(window), 3000);
+            Assert.Equal(0, Ties(its, ours));
+        });
+    }
+
+    [Fact]
+    public void One_that_has_a_new_window_after_the_hang_is_tied_by_that_one()
+    {
+        Guid slow = Start("later 8 2500 +replaces");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr before = Window(host);
+            Pump(() => !SharesInput(host, before), 4000);
+            Pump(() => !IsWindow(before) && Window(host) != 0, 6000);
+            IntPtr window = Window(host);
+            Assert.False(IsWindow(before));
+            Assert.NotEqual(0, window);
+            Pump(() => SharesInput(host, window), 3000);
+            Assert.True(SharesInput(host, window));
+            Pump(() => false, 500);
+            Assert.Equal(1, Ties(ThreadOf(window), ThreadOf(host.Handle)));
+        });
+    }
+
+    [Fact]
+    public void One_that_leaves_its_window_to_us_leaves_no_tie()
+    {
+        Guid previewer = Start("nowhere +leaves");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.True(host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, 20_000), host.Error);
+                uint its = ThreadOf(Window(host)), ours = ThreadOf(host.Handle);
+                Assert.Equal(1, Ties(its, ours));
+                host.Unload();
+                Assert.Equal(0, Ties(its, ours));
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("+late")]
+    [InlineData("+swaps")] // while the next one is being loaded
+    public void The_next_file_keeps_the_keyboard_when_the_window_of_the_one_before_goes_late(string goes)
+    {
+        Guid slow = Start("later 3 2500 " + goes);
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr before = Window(host);
+            Pump(() => !SharesInput(host, before), 4000);
+            Assert.True(host.Load(@"C:\some\other.doc", slow, outOfProcess: true, 20_000), host.Error);
+            Assert.Equal(goes == "+late", IsWindow(before));
+            IntPtr window = Window(host);
+            Pump(() => !IsWindow(before), 3000);
+            Assert.False(IsWindow(before));
+            Assert.True(SharesInput(host, window));
+            uint its = ThreadOf(window), ours = ThreadOf(host.Handle);
+            Assert.Equal(1, Ties(its, ours));
+            host.Unload();
+            Pump(() => !IsWindow(window), 3000);
+            Assert.Equal(0, Ties(its, ours));
+        });
+    }
+
+    [Fact]
+    public void Two_panes_with_one_program_that_hangs_get_on_without_each_other()
+    {
+        Guid slow = Start("later 8 3000"), good = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using PreviewHandlerHost one = New(), other = New();
+            Assert.True(one.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), one.Error);
+            Assert.True(other.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), other.Error);
+            IntPtr window = Window(other);
+            uint its = ThreadOf(window), ours = ThreadOf(other.Handle);
+            Assert.Equal((2, its), (Ties(its, ours), ThreadOf(Window(one))));
+            Pump(() => !SharesInput(other, window), 4000);
+            Pump(() => false, 900); // both have noticed
+            Assert.True(one.Load(@"C:\some\other.doc", good, outOfProcess: true, 20_000), one.Error);
+            Assert.False(SharesInput(other, window));
+            Pump(() => SharesInput(other, window), 6000);
+            Pump(() => false, 500);
+            Assert.Equal(1, Ties(its, ours));
+            other.Unload();
+            Pump(() => !IsWindow(window), 3000);
+            Assert.Equal(0, Ties(its, ours));
+        });
+    }
+
+    [Fact]
+    public void A_pane_that_noticed_nothing_gets_its_tie_back_when_the_one_that_cut_it_has_moved_on()
+    {
+        Guid slow = Start("later 8 2500"), good = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using PreviewHandlerHost one = New(), other = New(hang: new(AskMs: 100_000, WatchMs: 200));
+            Assert.True(one.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), one.Error);
+            Assert.True(other.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), other.Error);
+            IntPtr window = Window(other);
+            uint its = ThreadOf(window), ours = ThreadOf(other.Handle);
+            Pump(() => !SharesInput(other, window), 4000);
+            Assert.False(SharesInput(other, window));
+            Assert.True(one.Load(@"C:\some\other.doc", good, outOfProcess: true, 20_000), one.Error);
+            Assert.False(SharesInput(other, window));
+            Pump(() => SharesInput(other, window), 6000);
+            Pump(() => false, 300);
+            Assert.Equal(1, Ties(its, ours));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void What_one_pane_keeps_cut_another_ties_again_once_that_one_has_gone_or_its_own_was_clicked(bool clicked)
+    {
+        Guid told = Start("told 1 1200");
+        OnWindowThread(() =>
+        {
+            using var host = New(hang: new(AskMs: 100_000, WatchMs: 100));
+            Assert.True(host.Load(@"C:\some\file.doc", told, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            using var tie = new InputTie(GetWindow(host.Handle, 5), 100_000, 100); // as another pane's would be
+            SetFocus(window);
+            PostMessageW(window, 0x8000, 0, 0);
+            Thread.Sleep(200);
+            var click = Message.Create(host.Handle, 0x201, 0, 0);
+            tie.PreFilterMessage(ref click);
+            Assert.False(SharesInput(host, window));
+            Pump(() => InputTie.Answers(window, 50), 3000);
+            Pump(() => SharesInput(host, window), 1000);
+            Assert.False(SharesInput(host, window));
+            if (clicked) _ = Task.Run(() => SendMessageW(host.Handle, 0x210, 0x201, 0)); // so Windows tells of one in the previewer's window
+            else tie.Dispose();
+            Pump(() => SharesInput(host, window), 3000);
+            Assert.Equal(1, Ties(ThreadOf(window), ThreadOf(host.Handle)));
+        });
+    }
+
+    [Fact]
+    public void The_keyboard_comes_back_to_the_pane_it_was_in_and_never_goes_to_another()
+    {
+        Guid slow = Start("later 12 2500");
+        OnWindowThread(() =>
+        {
+            using PreviewHandlerHost one = New(), other = New();
+            Assert.True(other.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), other.Error); // so it is the first to notice
+            Assert.True(one.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), one.Error);
+            ComesBack(Window(one), () => Assert.NotEqual(other.Handle, GetFocus()));
+        });
+    }
+
+    [Fact]
+    public void The_keyboard_comes_back_to_a_third_programs_window_when_the_one_around_it_hung()
+    {
+        Guid slow = Start("later 12 2500 +inner");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => GetWindow(window, 5) != 0, 1000);
+            ComesBack(GetWindow(window, 5), () => { });
+        });
+    }
+
+    /// <summary>Gives a window the keyboard and waits until it was taken from it and given back.</summary>
+    static void ComesBack(IntPtr window, Action meanwhile)
+    {
+        SetFocus(window);
+        Assert.Equal(window, GetFocus());
+        bool taken = false;
+        Pump(() =>
+        {
+            meanwhile();
+            taken |= GetFocus() != window;
+            return taken && GetFocus() == window;
+        }, 9000);
+        Assert.True(taken);
+        Assert.Equal(window, GetFocus());
+    }
+
+    [Fact]
+    public void A_click_is_held_against_the_previewer_that_hangs_and_not_another_panes()
+    {
+        Guid good = Start("nowhere"), told = Start("told 1 3500");
+        OnWindowThread(() =>
+        {
+            using PreviewHandlerHost one = New(), other = New(hang: new(AskMs: 100_000)); // nothing but the click tells
+            Assert.True(one.Load(@"C:\some\file.doc", good, outOfProcess: true, 20_000), one.Error);
+            Assert.True(other.Load(@"C:\some\file.doc", told, outOfProcess: true, 20_000), other.Error);
+            IntPtr well = Window(one), hanging = Window(other);
+            SetFocus(hanging);
+            PostMessageW(hanging, 0x8000, 0, 0);
+            Thread.Sleep(200);
+            PostMessageW(one.Handle, 0x201, 0, 0);
+            PostMessageW(one.Handle, 0x202, 0, 0);
+            Within(2000, () => { Application.DoEvents(); SetFocus(one.Handle); return true; });
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 2200; Thread.Sleep(10))
+            {
+                Assert.True(SharesInput(one, well));
+                Assert.False(SharesInput(other, hanging));
+                Application.DoEvents();
+            }
+        });
+    }
+
+    [Fact]
+    public void A_tie_that_is_cut_stays_cut_for_as_long_as_the_program_hangs()
+    {
+        Guid hanging = Start("later 5 2500 +inner +both"); // two of them, so that asking them goes on for a while after the first cut
+        OnWindowThread(() =>
+        {
+            using var host = New(hang: new(AskMs: 100_000)); // the one here asks instead
+            Assert.True(host.Load(@"C:\some\file.doc", hanging, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => GetWindow(window, 5) != 0, 3000);
+            using var tie = new InputTie(GetWindow(host.Handle, 5), 20, 100);
+            Stopwatch? cut = null;
+            for (var clock = Stopwatch.StartNew(); (cut?.ElapsedMilliseconds ?? 0) < 1500 && clock.ElapsedMilliseconds < 6000; tie.Look())
+                for (var pause = Stopwatch.StartNew(); pause.ElapsedMilliseconds < 10;)
+                {
+                    bool shares = SharesInput(host, window);
+                    Assert.False(shares && cut != null, $"tied again after {cut?.ElapsedMilliseconds} ms");
+                    if (!shares) cut ??= Stopwatch.StartNew();
+                }
+            Assert.NotNull(cut);
+        });
+    }
+
+    [Theory]
+    [InlineData("", 1)]
+    [InlineData("+elsewhere", 2)] // it has a window in one that isn't in ours, too
+    public void A_third_program_that_hangs_inside_the_previewer_is_cut_off_alone(string more, int ties)
+    {
+        Guid previewer = Start("inner 20 2500 +inner" + more);
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => GetWindow(window, 5) != 0, 3000);
+            IntPtr inner = GetWindow(window, 5);
+            Assert.NotEqual(ThreadOf(window), ThreadOf(inner));
+            Assert.True(SharesInput(host, inner));
+            Pump(() => !SharesInput(host, inner), 6000);
+            Assert.False(SharesInput(host, inner));
+            Assert.True(SharesInput(host, window));
+            Pump(() => SharesInput(host, inner), 6000);
+            Assert.True(SharesInput(host, inner));
+            Assert.Equal((ties, 0), (Ties(ThreadOf(inner), ThreadOf(window)), Ties(ThreadOf(inner), ThreadOf(host.Handle))));
+        });
+    }
+
+    [Fact]
+    public void The_hotkey_does_not_wait_for_a_previewer_that_hangs()
+    {
+        Guid told = Start("told 1 4000");
+        OnWindowThread(() =>
+        {
+            using var host = New(hang: new(AskMs: 100_000)); // nothing else notices it
+            Assert.True(host.Load(@"C:\some\file.doc", told, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            SetFocus(window);
+            Assert.Equal(window, GetFocus());
+            PostMessageW(window, 0x8000, 0, 0);
+            Thread.Sleep(200);
+            PostMessageW(host.Handle, 0x312, 0, 0); // what it does then is take the focus
+            Within(2000, () => { Application.DoEvents(); SetFocus(host.Handle); return true; });
+            Assert.Equal(host.Handle, GetFocus());
         });
     }
 
@@ -204,7 +560,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     [Fact]
     public void A_window_that_never_answers_deep_inside_a_previewer_is_no_sign_of_trouble()
     {
-        Guid previewer = Start("mute");
+        Guid previewer = Start("nowhere +mute");
         OnWindowThread(() =>
         {
             using var host = New(giveUp: 1000);
@@ -216,6 +572,23 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             Pump(() => false, 3500);
             Assert.True(SharesInput(host, window));
             Within(3000, () => { host.Unload(); return true; });
+        });
+    }
+
+    [Fact]
+    public void Windows_that_never_answer_deep_inside_a_previewer_do_not_keep_it_waiting_after_a_hang()
+    {
+        Guid slow = Start("later 12 2500 +mute");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => !SharesInput(host, window), 5000);
+            Assert.False(SharesInput(host, window));
+            Pump(() => InputTie.Answers(window, 50), 5000);
+            Pump(() => SharesInput(host, window), 2000);
+            Assert.True(SharesInput(host, window));
         });
     }
 
@@ -245,6 +618,17 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     static void Pump(Func<bool> until, int ms)
     {
         for (var clock = Stopwatch.StartNew(); !until() && clock.ElapsedMilliseconds < ms; Thread.Sleep(10)) Application.DoEvents();
+    }
+
+    static uint ThreadOf(IntPtr window) => GetWindowThreadProcessId(window, 0);
+
+    /// <summary>How often Windows has tied the input of one thread to another's.</summary>
+    static int Ties(uint thread, uint with)
+    {
+        int ties = 0;
+        while (AttachThreadInput(thread, with, false)) ties++;
+        for (int i = 0; i < ties; i++) AttachThreadInput(thread, with, true);
+        return ties;
     }
 
     /// <summary>The previewer's window inside the host.</summary>
@@ -279,8 +663,12 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
     /// <summary>
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
-    /// milliseconds; "later 5": by itself, half a second after it showed the file; "told": when its window gets message 0x8000;
-    /// "... waits": but answers calls and sent messages meanwhile); its class.
+    /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the
+    /// file; "told": when its window gets message 0x8000; "... waits": but answers calls and sent messages meanwhile; "+three":
+    /// it has three windows in the frame, "+owned": one that ours owns, "+inner": another thread's in its own, "+both": which hangs when it does; "+replaces": it has a new window after the
+    /// hang; "+mute": four threads that never answer have windows in its own; "+elsewhere": the other thread has a window in another
+    /// one of its own; when the file is put away, "+leaves": it leaves its windows to us, "+late": it destroys them later, "+swaps":
+    /// with the next file); its class.
     /// </summary>
     Guid Start(string place)
     {
@@ -328,29 +716,74 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 static extern IntPtr CreateWindowEx(uint ex, string type, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
                 [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool repaint);
                 [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
-                IntPtr _window;
+                [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string name, IntPtr value);
+                IntPtr _window, _frame;
+                int _told;
+                readonly System.Collections.Generic.List<IntPtr> _more = new System.Collections.Generic.List<IntPtr>();
 
                 public void Initialize(string path, uint mode) { Program.At("init"); }
                 public void SetWindow(IntPtr window, ref RECT r)
                 {
+                    _frame = window;
                     _window = CreateWindowEx(0, "EDIT", "", 0x50000000, 0, 0, r.Right, r.Bottom, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                     new Left().AssignHandle(_window);
+                    if (Program.Has("+three")) for (int i = 0; i < 2; i++) _more.Add(CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                    if (Program.Has("+owned")) _more.Add(CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                    IntPtr elsewhere = Program.Has("+elsewhere") ? CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) : IntPtr.Zero;
+                    if (Program.Has("+inner")) new Thread(delegate()
+                    {
+                        if (elsewhere != IntPtr.Zero) CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, elsewhere, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                        CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                        var inner = new System.Windows.Forms.Timer { Interval = 100 };
+                        inner.Tick += delegate { Program.At("inner"); while (Program.Has("+both") && Program.Hangs) Thread.Sleep(10); };
+                        inner.Start();
+                        Application.Run();
+                    }) { IsBackground = true }.Start();
                     Program.At("window");
-                    if (Program.Place == "mute") new Thread(delegate()
+                    if (Program.Has("+mute")) for (int i = 0; i < 4; i++) new Thread(delegate()
                     {
                         CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                         Thread.Sleep(-1);
-                    }).Start();
+                    }) { IsBackground = true }.Start();
                 }
-                public void SetRect(ref RECT r) { MoveWindow(_window, 0, 0, r.Right, r.Bottom, true); Program.At("rect"); }
+                public void SetRect(ref RECT r)
+                {
+                    SetProp(_window, "Told", (IntPtr)(++_told));
+                    MoveWindow(_window, 0, 0, r.Right, r.Bottom, true);
+                    Program.At("rect");
+                }
                 public void DoPreview()
                 {
+                    if (Program.Before != null) { Program.Before(); Program.Before = null; }
                     Program.At("preview");
                     var later = new System.Windows.Forms.Timer { Interval = Program.Place == "left" ? 10 : 100 };
-                    later.Tick += delegate { Program.At("later"); if (Program.Leaving) Program.At("left"); };
+                    later.Tick += delegate
+                    {
+                        if (Program.At("later") && Program.Has("+replaces"))
+                        {
+                            IntPtr before = _window;
+                            _window = CreateWindowEx(0, "EDIT", "", 0x50000000, 0, 0, 300, 200, _frame, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                            DestroyWindow(before);
+                        }
+                        if (Program.Leaving) Program.At("left");
+                    };
                     later.Start();
                 }
-                public void Unload() { Program.At("unload"); if (Program.Place != "mute") DestroyWindow(_window); }
+                public void Unload()
+                {
+                    Program.At("unload");
+                    if (Program.Has("+leaves")) return;
+                    if (Program.Has("+swaps")) { Program.Before = Destroy; return; }
+                    if (!Program.Has("+late")) { Destroy(); return; }
+                    var late = new System.Windows.Forms.Timer { Interval = 700 };
+                    late.Tick += delegate { late.Stop(); Destroy(); };
+                    late.Start();
+                }
+                void Destroy()
+                {
+                    foreach (IntPtr more in _more) DestroyWindow(more);
+                    if (!Program.Has("+mute")) DestroyWindow(_window); // it would wait for them
+                }
                 public void SetFocus() { }
                 public void QueryFocus(out IntPtr window) { window = IntPtr.Zero; }
                 public int TranslateAccelerator(IntPtr message) { return 1; }
@@ -389,19 +822,25 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             static class Program
             {
                 public static bool Leaving;
+                public static Action Before;
+                public static volatile bool Hangs;
                 [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
                 [DllImport("ole32.dll")]
                 static extern int CoRegisterClassObject(ref Guid type, [MarshalAs(UnmanagedType.IUnknown)] object factory, uint context, uint flags, out uint cookie);
                 public static string Place { get { return _place; } }
-                static string _place;
+                static string _place, _options = "";
                 static int _times, _ms;
+                public static bool Has(string option) { return _options.Contains(option); }
                 static bool _waits;
 
-                public static void At(string place)
+                public static bool At(string place)
                 {
-                    if (place != _place || --_times != 0) return;
+                    if (place != _place || (Has("+again") ? --_times > 0 : --_times != 0)) return false;
+                    Hangs = true;
                     if (_waits) new ManualResetEventSlim().Wait(_ms); // answers calls and sent messages meanwhile, as .NET does there
                     else Thread.Sleep(_ms);
+                    Hangs = false;
+                    return true;
                 }
 
                 [STAThread]
@@ -413,6 +852,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                         Application.Run(new Form { TopMost = true, StartPosition = FormStartPosition.Manual, Bounds = new System.Drawing.Rectangle(150, 560, 300, 120), Text = "other" });
                         return 0;
                     }
+                    foreach (string a in args) if (a[0] == '+') _options += a;
+                    args = Array.FindAll(args, a => a[0] != '+');
                     _waits = args[args.Length - 1] == "waits";
                     if (_waits) Array.Resize(ref args, args.Length - 1);
                     _place = args[1];
@@ -453,6 +894,10 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
     [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr GetFocus();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool attached);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint how);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetPropW(IntPtr window, string name);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
 
     [StructLayout(LayoutKind.Sequential)]

@@ -277,6 +277,7 @@ internal sealed class PreviewHandlerHost : Control
     private bool _ownProcess;   // the handler runs in a process of its own: calls to it can be given up on
     private bool _asking;       // a call to it is under way
     private bool _silent;       // it doesn't answer: nothing is asked of it
+    private Size _told;         // the size it was last told, by a call that may still have been given up on
     private int _patienceMs;    // what it had to load the file, and has when it hangs later on
     private InputTie? _tie;     // while a handler in a process of its own shows a file
     private readonly System.Windows.Forms.Timer _watch = new();
@@ -382,14 +383,17 @@ internal sealed class PreviewHandlerHost : Control
                 return false;
             }
             _handler = h;
-            var r = ClientRect();
+            var (size, r) = (ClientSize, ClientRect());
             _frame = CreateWindowExW(0, "STATIC", null, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | SS_WHITERECT, 0, 0, r.Right, r.Bottom, Handle, 0, 0, 0);
+            PreviewFrames.Add(_frame);
             _handler.SetWindow(_frame, ref r);
             _handler.SetRect(ref r);
+            _told = size;
             _handler.DoPreview();
             LoadedPath = path;
             if (_ownProcess)
             {
+                foreach (uint program in Programs(_frame)) InputTie.Again(program);
                 _tie = new InputTie(_frame, Hang.AskMs, Hang.AnswerMs);
                 _watch.Interval = Hang.WatchMs;
                 _watch.Start();
@@ -533,12 +537,22 @@ internal sealed class PreviewHandlerHost : Control
         }
     }
 
-    /// <summary>Tells the handler the size it has.</summary>
+    /// <summary>Tells the handler the size it has, unless it was told: one that was given up on still follows, only later.</summary>
     private void Fit()
     {
+        var size = ClientSize;
+        if (size == _told || size.Width <= 0 || size.Height <= 0) return;
         var r = ClientRect();
-        Ask(h => h.SetRect(ref r));
+        Ask(h =>
+        {
+            _told = size;
+            try { h.SetRect(ref r); }
+            catch (COMException e) when (PreviewHandlerRules.IsBusy(e.HResult) || e.HResult == RPC_E_CANTCALLOUT_ININPUTSYNCCALL) { _told = default; } // it never got there
+        });
     }
+
+    /// <summary>Windows lets no call out while another program's message is being dealt with, as when one changes our window's size.</summary>
+    private const int RPC_E_CANTCALLOUT_ININPUTSYNCCALL = unchecked((int)0x8001010D);
 
     /// <summary>The time the handler has to follow the pane's size, or to put the file away.</summary>
     internal int ShortPatienceMs { get; init; } = PreviewHandlerRules.ShortPatienceMs;
@@ -593,10 +607,8 @@ internal sealed class PreviewHandlerHost : Control
         }
         if (_aside) SetAside(false);
         tie.Refocus();
-        if (!_silent) return;
         _silent = false;
         Fit(); // the last size may have passed it by
-        if (_silent) GiveUp("stopped answering");
     }
 
     private void SetAside(bool aside)
@@ -637,6 +649,7 @@ internal sealed class PreviewHandlerHost : Control
         _silent |= _tie is { SilentMs: > 0 };
         _tie?.Dispose();
         _tie = null;
+        var programs = Programs(_frame);
         if (_handler is { } handler)
         {
             // Letting go of it is a call as well. One that doesn't answer is sent both without waiting: they are there when it
@@ -646,7 +659,9 @@ internal sealed class PreviewHandlerHost : Control
             Call(() => Marshal.FinalReleaseComObject(handler), _silent ? 1 : ShortPatienceMs);
         }
         DropFrame();
+        foreach (uint program in programs) InputTie.End(program, InputTie.GetCurrentThreadId());
         _silent = false;
+        _told = default;
         ReleaseExtras();
         LoadedPath = null;
         Invalidate();
@@ -659,13 +674,8 @@ internal sealed class PreviewHandlerHost : Control
     private void DropFrame()
     {
         uint ours = InputTie.GetCurrentThreadId();
-        lock (Aside)
-            for (int i = Aside.Count - 1; i >= 0; i--)
-                if (Aside[i].Thread == ours && InputTie.Inside(Aside[i].Frame, ours).Count == 0) // it came round and went
-                {
-                    DestroyWindow(Aside[i].Frame);
-                    Aside.RemoveAt(i);
-                }
+        foreach (IntPtr left in PreviewFrames.Mine(left: true))
+            if (InputTie.Inside(left, ours).Count == 0) Destroy(left); // it came round and went
         IntPtr frame = _frame;
         _frame = 0;
         _aside = false;
@@ -673,18 +683,24 @@ internal sealed class PreviewHandlerHost : Control
         var inside = InputTie.Inside(frame, ours);
         if (inside.Count == 0 || !_silent && inside.TrueForAll(w => InputTie.Answers(w, 500)))
         {
-            DestroyWindow(frame);
+            Destroy(frame);
             return;
         }
         SetParent(frame, HWND_MESSAGE);
-        foreach (IntPtr window in inside) InputTie.Cut(InputTie.GetWindowThreadProcessId(window, 0), ours);
-        lock (Aside) Aside.Add((frame, ours));
+        PreviewFrames.Leave(frame);
+        foreach (IntPtr window in inside) InputTie.Cut(InputTie.ThreadOf(window), ours);
     }
 
-    private static readonly IntPtr HWND_MESSAGE = -3;
+    private static void Destroy(IntPtr frame)
+    {
+        DestroyWindow(frame);
+        PreviewFrames.Remove(frame);
+    }
 
-    /// <summary>The frames put aside, and the threads that made them (only those can destroy them).</summary>
-    private static readonly List<(IntPtr Frame, uint Thread)> Aside = new();
+    /// <summary>The threads of other programs with a window in a frame.</summary>
+    private static List<uint> Programs(IntPtr frame) => InputTie.Inside(frame, InputTie.GetCurrentThreadId()).ConvertAll(InputTie.ThreadOf);
+
+    private static readonly IntPtr HWND_MESSAGE = -3;
 
     private void ReleaseExtras()
     {
