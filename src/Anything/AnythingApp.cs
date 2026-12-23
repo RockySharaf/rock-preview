@@ -529,8 +529,7 @@ internal sealed partial class AnythingApp : ApplicationContext
         _messageWindow.DestroyHandle();
         StopThumbnailEstimate();
         StopContent();
-        try { IndexManager.Save(); } catch { }
-        try { IndexManager.Dispose(); } catch { }
+        try { IndexManager.End(); } catch { }
         // The Store copy's helper goes now, its drives let go of: not later, with this process (which can linger over the
         // shell's work), where a restarted copy could find it still answering.
         StopIndexHelper();

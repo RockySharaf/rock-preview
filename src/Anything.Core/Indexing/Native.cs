@@ -11,6 +11,7 @@ internal static unsafe partial class Native
     public const uint FILE_SHARE_ALL = 0x1 | 0x2 | 0x4;
     public const uint OPEN_EXISTING = 3;
     public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 
     public const uint FSCTL_ENUM_USN_DATA = 0x000900B3;
     public const uint FSCTL_READ_USN_JOURNAL = 0x000900BB;
@@ -67,6 +68,10 @@ internal static unsafe partial class Native
     public static partial bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, void* buffer, int size);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleInformation info);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial nint OpenThread(uint access, int inherit, uint threadId);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
@@ -121,6 +126,35 @@ internal static unsafe partial class Native
         return false;
     }
 
+    /// <summary>
+    /// The same, with the number of the file's record in the drive's file table (NTFS): whether what is at the path is the
+    /// file that was meant, not another that has its place now.
+    /// </summary>
+    public static bool TryGetMetadata(string path, out long record, out FileAttributes attributes, out long size, out long modified, out long created,
+        out long accessed, out int error)
+    {
+        using var h = CreateFile(LongPath(path), 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0);
+        if (!h.IsInvalid && GetFileInformationByHandle(h, out var d))
+        {
+            record = RecordOf(d);
+            attributes = (FileAttributes)d.FileAttributes;
+            size = (attributes & FileAttributes.Directory) != 0 ? -1 : ((long)d.FileSizeHigh << 32) | d.FileSizeLow;
+            modified = d.LastWriteTime;
+            created = d.CreationTime;
+            accessed = d.LastAccessTime;
+            error = 0;
+            return true;
+        }
+        error = Marshal.GetLastPInvokeError();
+        record = -1; attributes = 0; size = 0; modified = 0; created = 0; accessed = 0;
+        return false;
+    }
+
+    /// <summary>The number of an open file's (or folder's) record in the drive's file table (NTFS); -1 when Windows doesn't say.</summary>
+    public static long RecordOf(SafeFileHandle handle) => GetFileInformationByHandle(handle, out var d) ? RecordOf(d) : -1;
+
+    static long RecordOf(in ByHandleInformation d) => ((long)d.FileIndexHigh << 32 | d.FileIndexLow) & 0x0000FFFFFFFFFFFF;
+
     /// <summary>Date accessed of one path, read from the disk; on failure <paramref name="error"/> is the Win32 error.</summary>
     public static bool TryGetAccessed(string path, out long accessed, out int error)
     {
@@ -145,6 +179,21 @@ internal struct Win32FileAttributeData
     public long LastWriteTime;
     public uint FileSizeHigh;
     public uint FileSizeLow;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+internal struct ByHandleInformation
+{
+    public uint FileAttributes;
+    public long CreationTime;
+    public long LastAccessTime;
+    public long LastWriteTime;
+    public uint VolumeSerialNumber;
+    public uint FileSizeHigh;
+    public uint FileSizeLow;
+    public uint NumberOfLinks;
+    public uint FileIndexHigh;
+    public uint FileIndexLow;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 4, CharSet = CharSet.Unicode)]

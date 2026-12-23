@@ -57,7 +57,8 @@ like PSD, AI or CorelDRAW that take ages to launch. Rock Preview fixes both:
 ## Features
 
 ### Instant search
-- Indexes NTFS volumes from the Master File Table and keeps up with changes through the USN change journal.
+- Indexes NTFS volumes from the Master File Table and keeps up with changes through the USN change journal. Once a month,
+  while nobody uses the PC, each drive is read again, so that nothing stays wrong for long.
   Without administrator rights it falls back to fast folder scanning and file-system notifications.
 - Every drive, not just the internal ones: exFAT, FAT32 and ReFS drives (Dev Drives too), USB sticks and memory cards
   while they're plugged in (they can still be safely removed), CDs and DVDs, disks mounted in a folder, and mapped
@@ -609,9 +610,9 @@ internet, and only the first phone that opens the random address in the QR code 
 the two, not encrypted, so use a network you trust. Rock Preview keeps no record of it: not the code, the phone or the
 files' names. Closing the window ends it.
 
-The Microsoft Store version connects to nothing at all: the Store updates it. Windows keeps the files it creates in the
-app's own storage (under `%LOCALAPPDATA%\Packages`) and deletes them when it's uninstalled. On a PC that also has the
-GitHub version, the Store version uses that version's settings and index, and they stay. Its instant-indexing helper
+Apart from RShare, the Microsoft Store version connects to nothing at all: the Store updates it. Windows keeps the
+files it creates in the app's own storage (under `%LOCALAPPDATA%\Packages`) and deletes them when it's uninstalled. On
+a PC that also has the GitHub version, the Store version uses that version's settings and index, and they stay. Its instant-indexing helper
 (off unless you turn it on) is Rock Preview itself, started with Windows' permission: it answers only your account,
 only on this PC, never over the network, returns the same file names, folders, sizes and dates as the service below,
 and ends when you exit Rock Preview. It writes nothing, and it stops at once, answering no one, if another program has

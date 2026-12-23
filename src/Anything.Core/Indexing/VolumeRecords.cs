@@ -31,14 +31,9 @@ public sealed class RecordMap
         _primary[rec] = id;
     }
 
-    /// <param name="index">
-    /// When given, an id it has removed makes way for the new one: a folder that leaves the index takes everything in it
-    /// along, and the records in it still have their old ids here when it comes back.
-    /// </param>
-    public void Add(long rec, int id, FileIndex? index = null)
+    public void Add(long rec, int id)
     {
-        int had = Get(rec);
-        if (had < 0 || (index != null && !index.IsAlive(had))) { Set(rec, id); return; }
+        if (Get(rec) < 0) { Set(rec, id); return; }
         _extra ??= [];
         if (!_extra.TryGetValue(rec, out var list)) _extra[rec] = list = new List<int>(1);
         list.Add(id);

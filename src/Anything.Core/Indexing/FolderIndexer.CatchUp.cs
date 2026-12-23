@@ -133,7 +133,7 @@ internal sealed partial class FolderIndexer
     /// For the database (called with Sync held): when everything was last read. Not known while folders are still to be tried
     /// again: closed before that, the app has them compared with all the others after its next start.
     /// </summary>
-    internal long WholeReadUtc => _unread.Count > 0 ? 0 : _wholeReadUtc;
+    internal override long WholeReadUtc => _unread.Count > 0 ? 0 : _wholeReadUtc;
 
     /// <summary>Test hook (with Sync held): the next look compares all folders with the disk.</summary>
     internal void ForgetWholeReadForTest() => (_wholeReadUtc, _nextCheckAt) = (0, long.MinValue);

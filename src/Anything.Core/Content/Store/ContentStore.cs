@@ -1011,8 +1011,9 @@ internal sealed class ContentStore : IContentStore
                 }
                 catch (Exception e) when (e is IOException or PlatformNotSupportedException)
                 {
-                    File.Move(path, prev, overwrite: true);
-                    File.Move(tmp, path);
+                    // A virus scanner can have one of them open for a moment.
+                    FileRetry.Run(() => File.Move(path, prev, overwrite: true), 10, () => Thread.Sleep(50));
+                    FileRetry.Run(() => File.Move(tmp, path), 10, () => Thread.Sleep(50));
                 }
                 _prevIds = _currentIds;
                 // manifest.prev is now the manifest just replaced: if that was still the one from before a DeleteAll (it

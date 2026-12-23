@@ -29,6 +29,8 @@ public sealed class NtfsVolumeIndexerLifecycleTests
     internal sealed unsafe class FakeVolume(string kind = "local") : IVolumeSource
     {
         public Func<CancellationToken, VolumeRecords> Records = _ => Sample();
+        /// <summary>How the records were read: "USN" when the file table couldn't be, and they have no sizes.</summary>
+        public string Method = "MFT";
         public bool ThrowDisposedOnJournalRead;
         public int JournalReads, RecordReads;
         public volatile bool Disposed;
@@ -41,29 +43,51 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         /// <summary>Asked at every read (its number), when set: the error it gives, 0 for none.</summary>
         public Func<int, int>? JournalErrors;
         public volatile bool NoJournal;
+        /// <summary>What the journal holds, when set: each read gets the records from its start on, however often it is read.</summary>
+        public volatile (long Usn, byte[] Record)[]? Held;
+        /// <summary>Where the journal ends, and how much of it Windows keeps.</summary>
+        public long JournalEnd = 100, JournalSize = 1 << 20;
+        /// <summary>The oldest record Windows still has.</summary>
+        public long JournalStart;
         public readonly List<(ulong JournalId, long Start)> JournalStarts = [];
 
         public string Kind => kind;
 
         public bool TryQueryJournal(bool create, out UsnJournalInfo info)
         {
-            info = NoJournal ? default : new UsnJournalInfo(7, 0, 100, 0, long.MaxValue, 1 << 20, 1 << 16);
+            info = NoJournal ? default : new UsnJournalInfo(7, JournalStart, Volatile.Read(ref JournalEnd), 0, long.MaxValue, (ulong)JournalSize, 1 << 16);
             return !NoJournal;
         }
 
         public VolumeRecords ReadRecords(long highUsn, CancellationToken ct, Action<int> progress, out string method)
         {
             Interlocked.Increment(ref RecordReads);
-            method = "MFT";
+            method = Method;
             return Records(ct);
         }
 
         public int ReadJournal(ulong journalId, long start, byte* buffer, int size)
         {
+            // A scan looks for where to follow the journal from: from its end, where records come by the number of the read.
+            if (size == 4096 && Held == null) return -87;
+            if (size == 4096 && start % 4096 != 0) throw new ArgumentException($"{start} is not the start of a page");
             int read = Interlocked.Increment(ref JournalReads);
             if (ThrowDisposedOnJournalRead || Disposed) throw new ObjectDisposedException("volume");
-            lock (JournalStarts) JournalStarts.Add((journalId, start));
+            if (size > 4096) lock (JournalStarts) JournalStarts.Add((journalId, start));
             if ((JournalErrors?.Invoke(read) ?? JournalError) is var error and not 0) return -error;
+            if (Held is { } held)
+            {
+                int used = 8;
+                long next = Math.Max(start, Volatile.Read(ref JournalEnd));
+                foreach (var (usn, record) in held.Where(r => r.Usn >= start))
+                {
+                    if (used + record.Length > size) { next = usn; break; }
+                    record.CopyTo(new Span<byte>(buffer + used, size - used));
+                    used += record.Length;
+                }
+                *(long*)buffer = next;
+                return used;
+            }
             var pending = Journal?.Invoke(read) ?? Interlocked.Exchange(ref PendingJournal, null);
             if (pending != null)
             {
@@ -336,6 +360,7 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         try
         {
             Write(Path.Combine(dir, "Proj", "src", "a.txt"));
+            long proj = NtfsCatchUpTests.Number(Path.Combine(dir, "Proj"));
             var host = new Host();
             var volume = new FakeVolume { Records = _ => { var r = new VolumeRecords(); r.EnsureRoot(); return r; } };
             using var root = new NtfsVolumeIndexer(host, dir, volume);
@@ -343,8 +368,8 @@ public sealed class NtfsVolumeIndexerLifecycleTests
             const FileAttributes Folder = FileAttributes.Directory;
             byte[] Move(long from, string old, long to, string name) =>
             [
-                .. UsnRecordBytes(50, from, 100, old, UsnReason.RenameOldName, Folder),
-                .. UsnRecordBytes(50, to, 101, name, UsnReason.RenameNewName | UsnReason.Close, Folder),
+                .. UsnRecordBytes(proj, from, 100, old, UsnReason.RenameOldName, Folder),
+                .. UsnRecordBytes(proj, to, 101, name, UsnReason.RenameNewName | UsnReason.Close, Folder),
             ];
             long src = -1, a = -1;
             volume.Journal = read =>
@@ -385,8 +410,9 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         {
             var files = Enumerable.Range(10, 40).Select(i => $@"Moved\{i}.txt").ToArray();
             foreach (string f in files) Write(Path.Combine(dir, f));
-            var movedOut = UsnRecordBytes(50, 900, 140, "$R1", UsnReason.RenameOldName, FileAttributes.Directory);
-            var movedIn = UsnRecordBytes(50, VolumeRecords.RootRecord, 150, "Moved", UsnReason.RenameNewName | UsnReason.Close, FileAttributes.Directory);
+            long moved = NtfsCatchUpTests.Number(Path.Combine(dir, "Moved"));
+            var movedOut = UsnRecordBytes(moved, 900, 140, "$R1", UsnReason.RenameOldName, FileAttributes.Directory);
+            var movedIn = UsnRecordBytes(moved, VolumeRecords.RootRecord, 150, "Moved", UsnReason.RenameNewName | UsnReason.Close, FileAttributes.Directory);
             var host = new Host();
             var volume = new FakeVolume
             {
@@ -476,7 +502,8 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         finally { Directory.Delete(dir, true); }
     }
 
-    internal static byte[] UsnRecordBytes(long record, long parent, long usn, string name, UsnReason reason, FileAttributes attributes = FileAttributes.Archive)
+    internal static byte[] UsnRecordBytes(long record, long parent, long usn, string name, UsnReason reason, FileAttributes attributes = FileAttributes.Archive,
+        long time = 0)
     {
         int len = (0x3C + name.Length * 2 + 7) & ~7;
         var b = new byte[len];
@@ -485,7 +512,7 @@ public sealed class NtfsVolumeIndexerLifecycleTests
         BitConverter.GetBytes((ulong)record | 1UL << 48).CopyTo(b, 8);
         BitConverter.GetBytes((ulong)parent | 1UL << 48).CopyTo(b, 16);
         BitConverter.GetBytes(usn).CopyTo(b, 24);
-        BitConverter.GetBytes(0L).CopyTo(b, 32);
+        BitConverter.GetBytes(time).CopyTo(b, 32);
         BitConverter.GetBytes((uint)reason).CopyTo(b, 40);
         BitConverter.GetBytes((uint)attributes).CopyTo(b, 52);
         BitConverter.GetBytes((ushort)(name.Length * 2)).CopyTo(b, 56);

@@ -92,13 +92,14 @@ public sealed unsafe class CloudFolderTests : IDisposable
         const long Elsewhere = 900; // a folder that isn't indexed
         // As the drive has them. Asked by its path, Windows leaves out the mark.
         var folder = new DirectoryInfo(_root).EnumerateDirectories(name).Single().Attributes;
+        long number = NtfsCatchUpTests.Number(At(name));
         var volume = new NtfsVolumeIndexerLifecycleTests.FakeVolume
         {
             Records = _ => { var r = new VolumeRecords(); r.EnsureRoot(); return r; },
             Journal = read => read != 1 ? null :
             [
-                .. NtfsVolumeIndexerLifecycleTests.UsnRecordBytes(50, Elsewhere, 100, name, UsnReason.RenameOldName, folder),
-                .. NtfsVolumeIndexerLifecycleTests.UsnRecordBytes(50, VolumeRecords.RootRecord, 101, name, UsnReason.RenameNewName | UsnReason.Close, folder),
+                .. NtfsVolumeIndexerLifecycleTests.UsnRecordBytes(number, Elsewhere, 100, name, UsnReason.RenameOldName, folder),
+                .. NtfsVolumeIndexerLifecycleTests.UsnRecordBytes(number, VolumeRecords.RootRecord, 101, name, UsnReason.RenameNewName | UsnReason.Close, folder),
             ],
         };
         using var root = new NtfsVolumeIndexer(host, _root, volume);
@@ -108,6 +109,13 @@ public sealed unsafe class CloudFolderTests : IDisposable
         Assert.Contains(At(name), Paths(host.Index));
         Assert.Equal(again ? 1 : 0, host.Rescans);
         if (!again) Assert.Equal(Expected(_root, "plain", @"plain\link", @"plain\sub", @"plain\sub\a.txt"), Paths(host.Index));
+        // Saved before it was read again, the next start reads everything: the journal has nothing of what is in it.
+        lock (root.Sync) Assert.Equal(again, root.JournalPosition == default);
+        if (again)
+        {
+            root.Scan(CancellationToken.None);
+            lock (root.Sync) Assert.NotEqual(default, root.JournalPosition);
+        }
         // For the clean-up.
         if (name == "work") Directory.Move(At(@"work\OneDrive - Test"), _sync);
         else if (name == "plain") Directory.Delete(At(@"plain\link"));

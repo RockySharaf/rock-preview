@@ -196,6 +196,12 @@ public interface IIndexManager : IDisposable
     /// </summary>
     void Apply(IndexSettings settings) => Start(settings);
     void Save();
+    /// <summary>Saves, then closes for good: how the app ends (<see cref="IDisposable.Dispose"/> saves after all it waits for).</summary>
+    void End()
+    {
+        try { Save(); } catch { }
+        Dispose();
+    }
 
     /// <summary>The indexed roots with their item counts. Walks the whole index, so call it off the UI thread.</summary>
     IReadOnlyList<IndexedRootInfo> GetRoots() => [];

@@ -159,6 +159,12 @@ internal abstract class RootIndexer : IDisposable
     /// <summary>Persistence info; called with <see cref="Sync"/> held.</summary>
     public virtual (ulong JournalId, long NextUsn) JournalPosition => (0, 0);
 
+    /// <summary>
+    /// For the database: when everything in it was last read, or compared with the disk (FILETIME UTC), 0 = not known;
+    /// called with <see cref="Sync"/> held.
+    /// </summary>
+    internal virtual long WholeReadUtc => 0;
+
     /// <summary>Index id → FRN map for the database (NTFS only); called with <see cref="Sync"/> held.</summary>
     public virtual long[]? BuildIdToFrn(int indexCount) => null;
 

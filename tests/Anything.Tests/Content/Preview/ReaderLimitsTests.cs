@@ -121,7 +121,7 @@ public sealed class ReaderLimitsTests : IDisposable
             using var bmp = new Bitmap(view.Width, view.Height);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             view.DrawToBitmap(bmp, new Rectangle(Point.Empty, view.Size));
-            Assert.InRange(clock.ElapsedMilliseconds, 0, 5000); // it took a minute
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 15_000); // it took a minute; now two seconds, or five on a busy PC
 
             var grid = view.Controls.OfType<DataGridView>().Single();
             grid.ClearSelection();

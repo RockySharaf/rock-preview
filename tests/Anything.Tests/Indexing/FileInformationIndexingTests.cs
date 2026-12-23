@@ -193,6 +193,7 @@ public sealed class FileInformationIndexingTests : IDisposable
 
         public int ReadJournal(ulong journalId, long start, byte* buffer, int size)
         {
+            if (size == 4096) return -87; // from how far back it can be followed: here from where the scan began only
             *(long*)buffer = start;
             lock (Reads)
             {

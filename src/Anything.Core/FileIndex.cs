@@ -358,8 +358,12 @@ public sealed class FileIndex
         _recent?.TryRemove(id, out _);
     }
 
+    /// <summary>Test hook: how often the whole index was gone through for what is in folders that go.</summary>
+    internal int TreePasses { get; private set; }
+
     void RemoveTrees(IReadOnlyCollection<int> tops)
     {
+        TreePasses++;
         // One linear pass: resolve each entry's ancestry once, memoizing per slot
         // (0 = unknown, 1 = inside a removed subtree, 2 = outside).
         var state = new byte[_count];

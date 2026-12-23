@@ -42,6 +42,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     readonly Dictionary<RootIndexer, Task> _rescans = [];
     /// <summary>Those of them that work quietly, for minutes perhaps: they keep nobody waiting, and nothing shows (under _rescans).</summary>
     readonly HashSet<RootIndexer> _quiet = [];
+    /// <summary>How many have left it and still save what they found (test hook: <see cref="WaitForBackgroundWork"/>).</summary>
+    int _ending;
     readonly Dictionary<RootIndexer, IDisposable> _removalWatches = [];
     readonly Dictionary<RootIndexer, long> _lastProbe = [];
     readonly Dictionary<RootIndexer, long> _lastWatchAttempt = [];
@@ -79,6 +81,8 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     long _lastServiceLook;
     long _lastCompactLook;
     long _lastSaveTicks;
+    /// <summary>When the save after a start comes (Environment.TickCount64), 0 = none to come.</summary>
+    long _saveAt;
     bool _disposed;
     bool _started;
 
@@ -142,6 +146,10 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     static readonly TimeSpan Away = TimeSpan.FromMinutes(5);
     /// <summary>Test hook: the clock scanned roots pace themselves by.</summary>
     internal Func<long> RootTicks { get; set; } = () => Environment.TickCount64;
+    /// <summary>How long after a start that scanned nothing the index is saved: the drives are done catching up by then.</summary>
+    internal long SaveAfterStartMs { get; set; } = 15_000;
+    /// <summary>Test hook: reads an NTFS drive (null: the drive itself, or the service).</summary>
+    internal Func<string, IVolumeSource?>? VolumeSource { get; set; }
 
     ExclusionFilter IIndexerHost.Filter => _filter;
     bool IIndexerHost.RecentChangesFromJournal => _settings.RecentChangesFromJournal;
@@ -345,6 +353,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     void StopAllNoLock(bool saveFirst)
     {
         _settled = false;
+        Volatile.Write(ref _saveAt, 0);
         _cts.Cancel();
         try { _worker?.Wait(TimeSpan.FromSeconds(30)); } catch { }
         WaitForRootTasks();
@@ -431,6 +440,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             _serviceAvailable = null;
             if (plan.Exists(x => x.Volume && x.Kind == DriveKind.Fixed)) AwaitService(ct);
             var pending = new List<RootIndexer>();
+            var routine = new List<RootIndexer>();
             var background = new List<RootIndexer>();
             foreach (var planned in plan)
             {
@@ -458,7 +468,13 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 // Scanned roots go to their own tasks: a network share can take long or not answer at all, and a big
                 // exFAT or ReFS drive has no journal to catch up from, so neither holds up the NTFS drives.
                 if (root is FolderIndexer) background.Add(root);
-                else if (current) root.StartMonitoring(); // replays the journal from the saved USN (catch-up)
+                else if (current)
+                {
+                    root.StartMonitoring(); // replays the journal from the saved USN (catch-up)
+                    // Saved by a version before 1.7.37, which could lose the sizes of files that were new just then (they
+                    // showed as empty for good): read once more.
+                    if (match!.WholeReadUtc == 0) routine.Add(root);
+                }
                 else pending.Add(root);
             }
             // Roots that are no longer configured.
@@ -470,13 +486,17 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
 
             foreach (var root in background) StartScannedRoot(root, startup: !forceRescan);
 
-            if (pending.Count > 0) SetState(IndexState.Scanning, "Scanning...");
-            foreach (var root in pending)
+            if (pending.Count + routine.Count > 0) SetState(IndexState.Scanning, "Scanning...");
+            foreach (var root in pending.Concat(routine))
             {
                 ct.ThrowIfCancellationRequested();
-                ScanRoot(root, ct);
+                ScanRoot(root, ct, routine.Contains(root));
+                // What it read, and the entries it replaced: gone before the next drive's, or the memory for all of them adds up.
+                CompactIfWorthwhile(releaseMemory: true);
             }
-            if ((pending.Count > 0 || loadDatabase) && !ct.IsCancellationRequested) TrySave();
+            if (pending.Count + routine.Count > 0 && !ct.IsCancellationRequested) TrySave();
+            // Nothing new but what the drives are just catching up on, and that would wait for the save: a bit later then.
+            else if (loadDatabase) Volatile.Write(ref _saveAt, Environment.TickCount64 + SaveAfterStartMs);
             _settled = true;
             if (Volatile.Read(ref _scans.Active) > 0 || background.Count > 0 && _state == IndexState.Loading)
                 SetState(IndexState.Scanning, "Scanning...");
@@ -571,6 +591,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     /// <summary>An NTFS volume's records: directly as administrator, else through the Rock Preview service (checked once).</summary>
     IVolumeSource? OpenVolume(string drive)
     {
+        if (VolumeSource != null) return VolumeSource(drive);
         _serviceAvailable ??= !IsElevated && ServicePipe() == VolumePipe.Answers;
         return IsElevated ? LocalVolumeSource.TryOpen(drive) : _serviceAvailable == true ? ServiceVolumeSource.TryConnect(drive, 3000) : null;
     }
@@ -584,9 +605,10 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
 
     /// <summary>
     /// Scans one root. Never twice at once for the same root: a request that comes while it scans (a watcher overflow)
-    /// makes the running scan go once more when it finishes.
+    /// makes the running scan go once more when it finishes. <paramref name="routine"/>: an NTFS drive whose entries are
+    /// current is read again (<see cref="NtfsVolumeIndexer.ReadDue"/>), and stays as it is when that fails.
     /// </summary>
-    void ScanRoot(RootIndexer root, CancellationToken ct)
+    void ScanRoot(RootIndexer root, CancellationToken ct, bool routine = false)
     {
         if (Interlocked.CompareExchange(ref root.ScanBusy, 1, 0) != 0)
         {
@@ -607,7 +629,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 root.RescanPending = false;
                 rules = root.Filter.Stamp;
                 long before = root.LastScanUtc;
-                root.Scan(linked.Token);
+                if (routine && root is NtfsVolumeIndexer drive) drive.Scan(linked.Token, routine);
+                else root.Scan(linked.Token);
+                routine = false; // once more: for a reason
                 // A scan that completed (not one that found the root offline) built the entries with these rules.
                 if (root.LastScanUtc != before) root.RulesStamp = rules;
                 root.RetryAtTicks = 0;
@@ -622,9 +646,12 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         catch (Exception ex)
         {
             LastError = ex;
-            root.Detail = ex.Message;
             // Keep what it has (and its journal, if that still works), and try again in a while.
-            root.RetryAtTicks = Environment.TickCount64 + RetryFailedScanMs;
+            if (!routine)
+            {
+                root.Detail = ex.Message;
+                root.RetryAtTicks = Environment.TickCount64 + RetryFailedScanMs;
+            }
             try { if (!root.Lifetime.IsCancellationRequested) root.StartMonitoring(); } catch { }
         }
         finally
@@ -670,6 +697,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 catch (Exception ex) { LastError = ex; }
                 finally
                 {
+                    Interlocked.Increment(ref _ending);
                     lock (_rescans)
                     {
                         if (_rescans.TryGetValue(root, out var t) && t.Id == Task.CurrentId)
@@ -681,6 +709,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                     if (!ct.IsCancellationRequested && root.RescanPending && !root.Lifetime.IsCancellationRequested)
                         RunRootTask(root, $"Rescanning {root.RootPath}", c => ScanRoot(root, c), rescan: true);
                     else if (!ct.IsCancellationRequested) AfterRootWork(quiet);
+                    Interlocked.Decrement(ref _ending);
                 }
             });
             _rescans[root] = task;
@@ -789,6 +818,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                 _lastCompactLook = now;
                 CompactIfWorthwhile(releaseMemory: false);
             }
+            if (Volatile.Read(ref _saveAt) is not 0 and long due && now >= due) TrySave();
         }
         catch (Exception ex) { LastError = ex; }
         finally { Volatile.Write(ref _driveTickBusy, 0); }
@@ -956,6 +986,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
     {
         RootIndexer[] roots;
         lock (_roots) roots = [.. _roots.Where(r => !r.Released)];
+        bool reading = false;
         foreach (var root in roots)
         {
             EnsureRemovalWatch(root, now);
@@ -999,6 +1030,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             }
             else if (root is FolderIndexer { KeepUpDue: true } followed)
                 RunRootTask(root, null, ct => KeepUp(followed, ct), quiet: true);
+            // One drive after the other, while nobody is there: rows chosen in the results are let go of.
+            else if (root is NtfsVolumeIndexer { ReadDue: true } && !reading && Volatile.Read(ref _scans.Active) == 0 && IdleTime() >= Away)
+                reading = RunRootTask(root, null, ct => ScanRoot(root, ct, routine: true), quiet: true);
         }
     }
 
@@ -1220,14 +1254,16 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
                         NextUsn = usn,
                         RulesStamp = r.RulesStamp,
                         HasDateAccessed = r.HasDateAccessed,
-                        WholeReadUtc = (r as FolderIndexer)?.WholeReadUtc ?? 0,
+                        WholeReadUtc = r.WholeReadUtc,
                         RootId = r.RootId,
                         IdToFrn = r.Kind == RootKind.Ntfs ? r.BuildIdToFrn(count) : null,
                     });
                 }
                 _unsaved = false;
+                Volatile.Write(ref _saveAt, 0);
                 _lastSaveTicks = Environment.TickCount64;
                 IndexDatabase.Save(_settings.DatabasePath, Index, infos);
+                Saves++;
                 foreach (var r in roots) (r as FolderIndexer)?.Saved();
             }
             finally
@@ -1242,7 +1278,26 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         try { Save(); } catch (Exception ex) { LastError = ex; }
     }
 
-    public void Dispose()
+    /// <summary>
+    /// Saves at once, then closes. Closed by Windows, the app has a few seconds, and closing can take longer (a server that
+    /// doesn't answer). Not saved a second time after that, as <see cref="Dispose"/> does, unless a scan ended meanwhile:
+    /// what changed since then is in the drives' journals, or read again at the next start.
+    /// </summary>
+    public void End()
+    {
+        bool saved = false;
+        try
+        {
+            Save();
+            saved = true;
+        }
+        catch (Exception ex) { LastError = ex; }
+        Close(save: !saved);
+    }
+
+    public void Dispose() => Close(save: true);
+
+    void Close(bool save)
     {
         lock (_gate)
         {
@@ -1256,7 +1311,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
             lock (_roots) roots = [.. _roots];
             foreach (var r in roots) { try { r.Lifetime.Cancel(); } catch (ObjectDisposedException) { } }
             foreach (var r in roots) { try { r.StopMonitoring(); } catch { } }
-            TrySave();
+            if (save || _unsaved) TrySave();
             foreach (var r in roots) { UnwatchRemoval(r); try { r.Dispose(); } catch { } }
             lock (_saveGate)
             {
@@ -1269,6 +1324,9 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         try { _devices?.Dispose(); } catch { }
         _cts.Dispose();
     }
+
+    /// <summary>Test hook: how often the index was saved.</summary>
+    internal int Saves { get; private set; }
 
     /// <summary>Test hook: applies queued folder-watcher events immediately.</summary>
     internal void FlushPendingChanges()
@@ -1293,7 +1351,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         DriveGone(root);
     }
 
-    /// <summary>Test hook: waits until no root task is running.</summary>
+    /// <summary>Test hook: waits until no root task is running, nor the save after one.</summary>
     internal bool WaitForBackgroundWork(int timeoutMs)
     {
         var until = Environment.TickCount64 + timeoutMs;
@@ -1301,7 +1359,7 @@ public sealed class IndexManager : IIndexManager, IIndexerHost
         {
             Task[] running;
             lock (_rescans) running = [.. _rescans.Values];
-            if (running.Length == 0 && (_worker?.IsCompleted ?? true)) return true;
+            if (running.Length == 0 && Volatile.Read(ref _ending) == 0 && (_worker?.IsCompleted ?? true)) return true;
             try { Task.WaitAll(running, 100); } catch { }
             Thread.Sleep(10);
         }
