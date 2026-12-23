@@ -439,7 +439,10 @@ public sealed class PreviewPane : UserControl
                 string? why = null; // why there is no such preview
                 // One that kept the window waiting before isn't started again, if Rock Preview can show the file itself
                 // and the user didn't ask for it.
-                string? before = _showOriginal || !PreviewRenderer.PrefersTextForMatch(r.Path) ? null : HandlerMemory.Session.WhyNot(r.HandlerClsid, r.Path);
+                bool ownView = PreviewRenderer.PrefersTextForMatch(r.Path);
+                string? before = HandlerMemory.Session.WhyNot(r.HandlerClsid, r.Path);
+                int patience = PreviewHandlerRules.Patience(_showOriginal, ownView, before != null);
+                if (_showOriginal || !ownView) before = null;
                 PreviewHandlerHost? host = null;
                 if (before == null)
                 {
@@ -451,7 +454,7 @@ public sealed class PreviewPane : UserControl
                     _loading.BringToFront();
                     foreach (var label in new[] { _sub, _footer, _loading }) label.Update();
                     var clock = System.Diagnostics.Stopwatch.StartNew();
-                    if (!host.Load(r.Path, r.HandlerClsid, r.HandlerOutOfProcess)) why = host.Error ?? "failed";
+                    if (!host.Load(r.Path, r.HandlerClsid, r.HandlerOutOfProcess, patience)) why = host.Error ?? "failed";
                     if (gen != _generation) { host.Unload(); return; }
                     if (!host.Busy) HandlerMemory.Session.Note(r.HandlerClsid, r.Path, host.Started, why == null, clock.ElapsedMilliseconds);
                     if (why == null) _loading.Visible = false;

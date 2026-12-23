@@ -54,6 +54,15 @@ public sealed class PictureGuardTests : IDisposable
             byte[] from = text.GetBytes("Arial"), to = text.GetBytes("Qwert");
             for (int at; (at = ttf.AsSpan().IndexOf(from)) >= 0;) to.CopyTo(ttf, at);
         }
+        // Its tables' checksums again, as a program that renames fonts writes them.
+        for (int i = 0, o = 12; i < BinaryPrimitives.ReadUInt16BigEndian(ttf.AsSpan(4)); i++, o += 16)
+        {
+            int at = (int)BinaryPrimitives.ReadUInt32BigEndian(ttf.AsSpan(o + 8)), length = (int)BinaryPrimitives.ReadUInt32BigEndian(ttf.AsSpan(o + 12));
+            byte[] table = [.. ttf[at..(at + length)], .. new byte[3]];
+            uint sum = 0;
+            for (int n = 0; n < length; n += 4) sum += BinaryPrimitives.ReadUInt32BigEndian(table.AsSpan(n));
+            BinaryPrimitives.WriteUInt32BigEndian(ttf.AsSpan(o + 4), sum);
+        }
         return ttf;
     }
 
@@ -94,6 +103,90 @@ public sealed class PictureGuardTests : IDisposable
         for (int i = 0; i < 40; i++)
             foreach (string f in bad) Assert.Null(await Show(f));
         foreach (string f in good) Assert.Equal("Font (GDI+): Qwert", await Show(f));
+    }
+
+    /// <summary>The font with a table's contents replaced by noise; its list of tables stays as it is.</summary>
+    static byte[] Damaged(byte[] font, string table)
+    {
+        byte[] b = [.. font];
+        int o = b.AsSpan(0, 1000).IndexOf(Encoding.ASCII.GetBytes(table));
+        int at = (int)BinaryPrimitives.ReadUInt32BigEndian(b.AsSpan(o + 8)), length = (int)BinaryPrimitives.ReadUInt32BigEndian(b.AsSpan(o + 12));
+        new Random(14).NextBytes(b.AsSpan(at, length));
+        return b;
+    }
+
+    [Fact]
+    public async Task A_font_damaged_inside_neither_stops_the_program_nor_keeps_the_next_one_from_showing()
+    {
+        // Noise in the table for kerning kept GDI+ busy for 15 seconds and more, and no other thread could draw text.
+        byte[] font = Font();
+        string good = _dir.File("good.ttf", font);
+        async Task<string?> Show(string path)
+        {
+            using var r = await FontPreview.RenderAsync(path, Box, CancellationToken.None);
+            return r == null ? null : $"{r.Provider}: {r.GetMeta("Family")}";
+        }
+        Assert.Equal("Font (GDI+): Qwert", await Show(good));
+        foreach (string table in new[] { "GPOS", "GSUB", "name", "cmap", "hhea", "maxp" })
+        {
+            Assert.False(FontPreview.IsSoundFont(Damaged(font, table)), table);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            string? shown = await Show(_dir.File(table + ".ttf", Damaged(font, table)));
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 8000);
+            Assert.True(shown is null or "Font (WPF): Qwert", $"{table}: {shown}");
+            Assert.Equal("Font (GDI+): Qwert", await Show(good));
+        }
+        Assert.True(FontPreview.IsSoundFont(Damaged(font, "head"))); // harmless, and its checksum is made in more than one way
+    }
+
+    [Theory]
+    [InlineData("one.otf")]
+    [InlineData("C# 100% [a], b.otf")]
+    [InlineData("ä – ☃.otf")]
+    public async Task Every_font_that_gdi_plus_does_not_take_shows_not_only_the_first(string name)
+    {
+        // As with PostScript outlines (.otf): GDI+ is out, here because of a wrong checksum.
+        byte[] font = Font();
+        font[12 + 7] ^= 1;
+        Assert.False(FontPreview.IsSoundFont(font));
+        for (int i = 0; i < 3; i++)
+        {
+            using var r = await FontPreview.RenderAsync(_dir.File(i + name, font), Box, CancellationToken.None);
+            Assert.Equal("Font (WPF): Qwert", $"{r?.Provider}: {r?.GetMeta("Family")}");
+        }
+    }
+
+    [Fact]
+    public void GdiPlus_does_not_get_to_see_the_tables_it_lays_letters_out_by()
+    {
+        byte[] font = Font(), hidden = [.. font];
+        static List<string> Tables(byte[] d) =>
+            Enumerable.Range(0, BinaryPrimitives.ReadUInt16BigEndian(d.AsSpan(4))).Select(t => Encoding.ASCII.GetString(d, 12 + 16 * t, 4)).ToList();
+        var before = Tables(font);
+        Assert.Contains("GPOS", before);
+        FontPreview.HideLayoutTables(hidden);
+        var after = Tables(hidden);
+        Assert.DoesNotContain(after, t => t is "GPOS" or "GSUB" or "GDEF");
+        Assert.Equal(before.Except(["GPOS", "GSUB", "GDEF"]), after.Intersect(before));
+        Assert.Equal(after.Order(StringComparer.Ordinal), after); // Windows looks a table up in order
+        Assert.True(FontPreview.IsSoundFont(hidden));
+        // In a collection, in every font of it.
+        byte[] collection = Collection([.. font]);
+        FontPreview.HideLayoutTables(collection);
+        Assert.Equal(-1, collection.AsSpan(0, 2000).IndexOf("GPOS"u8));
+    }
+
+    [Fact]
+    public async Task A_font_shows_its_digits_too()
+    {
+        using var r = await FontPreview.RenderAsync(_dir.File("digits.ttf", Font()), new Size(700, 700), CancellationToken.None);
+        var picture = (Bitmap)r!.Image!;
+        // The third line of 22 pixel letters, below the capitals and the small ones.
+        int ink = 0;
+        for (int y = 52 + 53; y < 52 + 74; y++)
+            for (int x = 16; x < 300; x++)
+                if (picture.GetPixel(x, y).GetBrightness() < 0.5f) ink++;
+        Assert.InRange(ink, 300, 5000);
     }
 
     [Fact]

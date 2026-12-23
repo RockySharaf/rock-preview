@@ -210,25 +210,45 @@ internal static class FontPreview
         Bytes.StartsWithAscii(d, "OTTO") ? "OpenType font (CFF)" : Bytes.StartsWithAscii(d, "ttcf") ? "TrueType collection" : "TrueType font";
 
     /// <summary>
-    /// Whether this is a TrueType or OpenType font (or a collection of them) that is all there. The rest (WOFF 2, the old
-    /// bitmap fonts, a cut or damaged file) GDI+ takes without an error, as a font without a name, and never quite lets go
-    /// of: after a few dozen of them it often finds no font in a sound file either, until the program is restarted.
+    /// Whether this is a TrueType or OpenType font (or a collection of them) that is all there and undamaged. The rest
+    /// (WOFF 2, the old bitmap fonts, a cut or damaged file) GDI+ takes without an error, as a font without a name, and never
+    /// quite lets go of: it often finds no font in a sound file afterwards.
     /// </summary>
     internal static bool IsSoundFont(byte[] d)
     {
-        if (!Bytes.StartsWithAscii(d, "ttcf")) return IsWholeFont(d, 0);
+        var known = new HashSet<(uint Offset, uint Length, uint Sum)>();
+        // The tables of a file may overlap (the fonts of a collection share theirs, which count once): only so much is added up.
+        long budget = 4L * d.Length;
+        var starts = FontStarts(d);
+        return starts.Count > 0 && starts.All(s => IsWholeFont(d, s, known, ref budget));
+    }
+
+    /// <summary>Where the fonts of a file start: 0, or as a collection lists them. None for a broken list.</summary>
+    private static List<uint> FontStarts(byte[] d)
+    {
+        if (!Bytes.StartsWithAscii(d, "ttcf")) return [0];
         uint fonts = d.Length < 12 ? 0 : Bytes.U32BE(d, 8);
-        if (fonts is 0 or > 1000 || 12 + 4 * fonts > d.Length) return false;
-        for (int i = 0; i < fonts; i++)
-            if (!IsWholeFont(d, Bytes.U32BE(d, 12 + 4 * i))) return false;
-        return true;
+        if (fonts is 0 or > 1000 || 12 + 4 * fonts > d.Length) return [];
+        return Enumerable.Range(0, (int)fonts).Select(i => Bytes.U32BE(d, 12 + 4 * i)).ToList();
+    }
+
+    /// <summary>
+    /// Renames the tables GDI+ lays letters out by (ligatures, kerning), so that it does without: a font made for it, or
+    /// damaged there, keeps it busy for minutes, and no thread of the program can draw text meanwhile. Latin letters look
+    /// the same, a few pairs apart. For a font <see cref="IsSoundFont"/> has seen.
+    /// </summary>
+    internal static void HideLayoutTables(byte[] d)
+    {
+        foreach (int start in FontStarts(d))
+            for (int t = 0, o = start + 12; t < Bytes.U16BE(d, start + 4); t++, o += 16)
+                if (Encoding.ASCII.GetString(d, o, 4) is "GDEF" or "GPOS" or "GSUB") d[o + 3] = (byte)'~'; // the list stays in order
     }
 
     /// <summary>
     /// The font that starts at <paramref name="start"/> has the tables that name and measure it, and all it lists lie inside
-    /// the file. Outlines aren't asked for: a font of colour emoji has pictures instead.
+    /// the file and add up to what the list says. Outlines aren't asked for: a font of colour emoji has pictures instead.
     /// </summary>
-    private static bool IsWholeFont(byte[] d, uint start)
+    private static bool IsWholeFont(byte[] d, uint start, HashSet<(uint, uint, uint)> known, ref long budget)
     {
         if (start + 12L > d.Length) return false;
         int at = (int)start, tables = Bytes.U16BE(d, at + 4);
@@ -237,11 +257,24 @@ internal static class FontPreview
         var needed = new HashSet<string> { "cmap", "head", "hhea", "hmtx", "maxp", "name" };
         for (int o = at + 12; tables > 0; tables--, o += 16)
         {
-            uint length = Bytes.U32BE(d, o + 12);
-            if ((long)Bytes.U32BE(d, o + 8) + length > d.Length) return false;
-            if (length > 0) needed.Remove(Encoding.ASCII.GetString(d, o, 4));
+            uint sum = Bytes.U32BE(d, o + 4), offset = Bytes.U32BE(d, o + 8), length = Bytes.U32BE(d, o + 12);
+            if ((long)offset + length > d.Length) return false;
+            string tag = Encoding.ASCII.GetString(d, o, 4);
+            if (length > 0) needed.Remove(tag);
+            // Not for "head": its sum is made in more than one way, and garbage in it does no harm.
+            if (tag == "head" || !known.Add((offset, length, sum))) continue;
+            if ((budget -= length) < 0 || SumOf(d.AsSpan((int)offset, (int)length)) != sum) return false;
         }
         return needed.Count == 0;
+    }
+
+    /// <summary>A table's checksum: its big-endian 32-bit numbers added up, the last one filled with zeros.</summary>
+    private static uint SumOf(ReadOnlySpan<byte> table)
+    {
+        uint sum = 0;
+        for (; table.Length >= 4; table = table[4..]) sum += System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(table);
+        for (int i = 0; i < table.Length; i++) sum += (uint)table[i] << (24 - 8 * i);
+        return sum;
     }
 
     private static Bitmap? RenderGdi(byte[] data, int width, out string? family, out string? styles)
@@ -249,6 +282,7 @@ internal static class FontPreview
         family = null;
         styles = null;
         if (!IsSoundFont(data)) return null;
+        HideLayoutTables(data);
         IntPtr mem = Marshal.AllocCoTaskMem(data.Length);
         try
         {
@@ -265,7 +299,8 @@ internal static class FontPreview
             return Compose(width, fam.Name, (g, text, px, y) =>
             {
                 using var f = new Font(fam, px, style, GraphicsUnit.Pixel);
-                g.DrawString(text, f, Brushes.Black, new RectangleF(16, y, width - 32, px * 3), StringFormat.GenericTypographic);
+                // Room for the three lines of the alphabet, or for a sentence that wraps.
+                g.DrawString(text, f, Brushes.Black, new RectangleF(16, y, width - 32, px * (text.Contains('\n') ? 6 : 3)), StringFormat.GenericTypographic);
                 return g.MeasureString(text, f, width - 32, StringFormat.GenericTypographic).Height;
             });
         }
@@ -281,7 +316,7 @@ internal static class FontPreview
 
     private static Bitmap Compose(int width, string title, Func<Graphics, string, float, float, float> draw)
     {
-        int height = 120 + Sizes.Sum(s => (int)(s * 1.6f) + 10) + 140;
+        int height = 240 + Sizes.Sum(s => 3 * s + 24); // the most it can take; cut to what it took
         var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.White);
@@ -313,7 +348,12 @@ internal static class FontPreview
     {
         try
         {
-            var gt = new System.Windows.Media.GlyphTypeface(new Uri(path));
+            // Through the families in the file: opened by its address (new GlyphTypeface(uri)), WPF in .NET 10 takes the first
+            // font file of a run and fails on every one after it, unless the font is installed.
+            var gt = System.Windows.Media.Fonts.GetTypefaces(path)
+                .Select(face => face.TryGetGlyphTypeface(out var found) ? found : null)
+                .FirstOrDefault(g => g is { StyleSimulations: System.Windows.Media.StyleSimulations.None });
+            if (gt == null) return new WpfFontResult(null, null);
             string fam = gt.FamilyNames.Values.FirstOrDefault() ?? Path.GetFileNameWithoutExtension(path);
             var bmp = Compose(width, fam, (g, text, px, y) =>
             {

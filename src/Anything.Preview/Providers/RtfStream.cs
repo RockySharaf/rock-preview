@@ -7,10 +7,11 @@ namespace Anything.Preview;
 
 /// <summary>
 /// RTF as RichEdit reads it, piece by piece. It reads on the window's thread, and some files keep it busy for minutes: each
-/// field or nested table row can take longer than the one before. Past a time limit the rest is left out and the open
-/// groups are closed, as for a file that ends early (<see cref="RtfObjects.Remove"/>, whose result this expects).
+/// field or nested table row can take longer than the one before. Past a time limit, or past the length wanted, the rest is
+/// left out and the open groups are closed, as for a file that ends early (<see cref="RtfObjects.Remove"/>, whose result
+/// this expects).
 /// </summary>
-internal sealed class RtfStream(string rtf, int limitMs) : Stream
+internal sealed class RtfStream(string rtf, int limitMs, int length = int.MaxValue) : Stream
 {
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private int _at, _open;
@@ -18,11 +19,17 @@ internal sealed class RtfStream(string rtf, int limitMs) : Stream
     /// <summary>What was handed out, when that wasn't all of it; otherwise null.</summary>
     public string? Cut { get; private set; }
 
+    /// <summary>It was cut because the time was up.</summary>
+    public bool OutOfTime { get; private set; }
+
     public override int Read(byte[] buffer, int offset, int count)
     {
-        // The first piece always goes out: without it there is no document.
-        if (Cut == null && _at > 0 && _at < rtf.Length && _clock.ElapsedMilliseconds >= limitMs)
-            Cut = rtf[.._at] + new string('}', _open);
+        // The first piece always goes out: without it there is no document. RichTextBox looks at the first five bytes before.
+        if (Cut == null && _at > 5 && _at < rtf.Length)
+        {
+            OutOfTime = _clock.ElapsedMilliseconds >= limitMs;
+            if (OutOfTime || _at >= length) Cut = rtf[.._at] + new string('}', _open);
+        }
         string from = Cut ?? rtf;
         int end = _at;
         // Whole words and symbols only, so that it can stop after any piece; a "word" longer than the piece is no RTF.

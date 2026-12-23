@@ -261,6 +261,8 @@ internal sealed class DocumentView : RichTextBox
     private const int MaxChars = 400_000;
     // How long RichEdit may take to read a document: the window doesn't answer meanwhile.
     private const int MaxLoadMs = 5000;
+    // A document longer than twice this (characters of RTF) is tried with its beginning first.
+    private const int FirstPart = 128 * 1024;
     // Matches F3 can visit in one document.
     private const int MaxHits = 100_000;
     // An RTF file's matches are coloured one by one, each a selection and a format change whose cost grows with the
@@ -370,22 +372,44 @@ internal sealed class DocumentView : RichTextBox
     /// <summary>The document took too long to load: only its beginning is shown.</summary>
     public bool CutShort { get; private set; }
 
+    /// <summary>The longest a long document may keep the window waiting, as its beginning lets expect.</summary>
+    internal int MaxWaitMs { get; init; } = 2000;
+
     /// <summary>
-    /// Loads RTF, timing it; the text read before is forgotten. The bytes go in as they were in the file: the Rtf property
-    /// would turn them into this PC's code page first, and stop at the first zero.
+    /// Loads RTF; the text read before is forgotten. A long document goes in part by part, each four times the one before
+    /// and each from the start, for as long as the next one is expected to be quick: RichEdit lays out all it was given
+    /// before it returns, and again whenever the width changes. Right-to-left text takes it a hundred times as long as
+    /// Latin text, a book of it half a minute.
     /// </summary>
     private void Load(string rtf)
     {
-        var clock = System.Diagnostics.Stopwatch.StartNew();
         _ = Handle;
-        using (var stream = new RtfStream(rtf, MaxLoadMs))
+        for (int part = FirstPart, next; part < rtf.Length / 2; part = next)
+        {
+            next = (int)Math.Min(4L * part, rtf.Length);
+            bool slow = Slow(LoadPart(rtf, part));
+            if (slow && !CutShort) slow = Slow(LoadPart(rtf, part)); // the first document in a script waits for its fonts too
+            if (CutShort |= slow) return;
+            bool Slow(long ms) => ms * next / part > MaxWaitMs;
+        }
+        LoadPart(rtf, rtf.Length);
+    }
+
+    /// <summary>
+    /// Loads the first <paramref name="length"/> characters or so, and returns how long that took. The bytes go in as they
+    /// were in the file: the Rtf property would turn them into this PC's code page first, and stop at the first zero.
+    /// </summary>
+    private long LoadPart(string rtf, int length)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using (var stream = new RtfStream(rtf, length < rtf.Length ? MaxWaitMs : MaxLoadMs, length))
         {
             LoadFile(stream, RichTextBoxStreamType.RichText);
-            CutShort |= stream.Cut != null;
+            CutShort |= stream.OutOfTime;
             _shownRtf = stream.Cut ?? rtf;
         }
-        _loadMs = clock.ElapsedMilliseconds;
         _text = null;
+        return _loadMs = clock.ElapsedMilliseconds;
     }
 
     private void ForgetSaved()

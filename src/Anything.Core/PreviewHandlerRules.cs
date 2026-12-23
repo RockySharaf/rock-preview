@@ -23,6 +23,25 @@ public static class PreviewHandlerRules
     /// for a handler that runs only in its own program).</summary>
     public const int ClassNotRegistered = unchecked((int)0x80040154);
 
+    /// <summary>RPC_E_CALL_CANCELED: Rock Preview stopped waiting for the handler's program.</summary>
+    public const int CallCanceled = unchecked((int)0x80010002);
+
+    /// <summary>How long a previewer in a process of its own may take to show a file. The window waits meanwhile.</summary>
+    public const int PatienceMs = 15_000, LongPatienceMs = 60_000;
+
+    /// <summary>How long one may take to follow the pane's size, or to put a file away.</summary>
+    public const int ShortPatienceMs = 3_000;
+
+    /// <summary>
+    /// The time a previewer gets for a file: longer when the user asked for just this preview, or when Rock Preview has none
+    /// of its own for the file, unless the previewer was slow or failed before.
+    /// </summary>
+    public static int Patience(bool askedFor, bool ownView, bool failedBefore) =>
+        askedFor || !ownView && !failedBefore ? LongPatienceMs : PatienceMs;
+
+    /// <summary>Why there is no preview when the previewer was given up on.</summary>
+    public static string NoAnswer(int waitedMs) => waitedMs < 1500 ? "did not answer" : $"did not answer within {(waitedMs + 500) / 1000} seconds";
+
     /// <summary>
     /// The handler's program turned the creation away: <see cref="ServerCallRetryLater"/> or <see cref="CallRejected"/>,
     /// both of which its message filter answers while it is busy (a short wait may cure it). No other code counts.
