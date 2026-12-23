@@ -31,6 +31,9 @@
     <!-- The program also runs elevated (the Store copy's instant-indexing helper, the service): the runtime ignores
          DOTNET_STARTUP_HOOKS, which a program at the user's normal level could set to run its own code inside it. -->
     <StartupHookSupport>false</StartupHookSupport>
+    <!-- .NET's event tracing, which nothing here uses, would load kernel32.dll and advapi32.dll before Main, looking beside
+         the program first: Setup runs in Downloads (CleanFolder.cs). -->
+    <EventSourceSupport>false</EventSourceSupport>
   </PropertyGroup>
 
   <ItemGroup>

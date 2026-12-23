@@ -20,6 +20,9 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Setup with DLLs lying beside it does its work from an empty folder. Before all else: .NET would load them.
+        if (!StorePackage.IsInstalled && CleanFolder.RunElsewhere(args) is int done) return done;
+
         // Looking at an empty card reader or DVD drive (on any thread, in the app, setup or the service) just fails
         // instead of Windows asking "There is no disk in the drive".
         SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);

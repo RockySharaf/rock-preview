@@ -119,15 +119,9 @@ internal static partial class Setup
     }
 
     /// <summary>True when this process should run setup or uninstall instead of the app.</summary>
-    public static bool IsSetupLaunch(IReadOnlyList<string> args)
-    {
-        if (HasSwitch(args, "install") || HasSwitch(args, "uninstall") || HasSwitch(args, "update")) return true;
-        string name = Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "");
-        return name.Contains("setup", StringComparison.OrdinalIgnoreCase) || name.Contains("install", StringComparison.OrdinalIgnoreCase);
-    }
+    public static bool IsSetupLaunch(IReadOnlyList<string> args) => Anything.Core.SetupLaunch.IsOne(args, Environment.ProcessPath ?? "");
 
-    static bool HasSwitch(IReadOnlyList<string> args, string name)
-        => args.Any(a => a.Length > 1 && (a[0] == '-' || a[0] == '/') && a.TrimStart('-', '/').Equals(name, StringComparison.OrdinalIgnoreCase));
+    static bool HasSwitch(IReadOnlyList<string> args, string name) => Anything.Core.SetupLaunch.HasSwitch(args, name);
 
     static Options ParseOptions(IReadOnlyList<string> args)
     {
