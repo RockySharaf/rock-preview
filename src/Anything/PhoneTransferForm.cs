@@ -49,6 +49,7 @@ internal sealed class PhoneTransferForm : Form
     Task _starting = Task.CompletedTask; // the last start: they run one after another, so the last one asked for is the one that stays
     int _starts;             // how many so far: what an earlier one says is dropped
     bool _networksShown, _isPublic; // the lines that show only when they are needed
+    PhoneAddress? _reached;         // the network a phone got through on
     bool _folderChosen, _stopped;
     IDisposable? _hold;
 
@@ -261,11 +262,15 @@ internal sealed class PhoneTransferForm : Form
     /// <summary>The choice of a network shows only when there is one, and the lines about a public network only on one.</summary>
     void ShowLines(bool networks, bool isPublic)
     {
-        if (networks == _networksShown && isPublic == _isPublic) return;
+        bool same = networks == _networksShown && isPublic == _isPublic;
         _networks.Visible = _networksShown = networks;
-        _public.Visible = _setPrivate.Visible = _isPublic = isPublic;
-        Relayout();
+        _isPublic = isPublic;
+        ShowHint();
+        if (!same) Relayout();
     }
+
+    /// <summary>Once a phone has got through, Windows blocks nothing on this network. The lines leave their place empty: nothing may jump.</summary>
+    void ShowHint() => _public.Visible = _setPrivate.Visible = _isPublic && _reached != _on;
 
     /// <summary>On a thread of Windows' own, several times in a row while a network comes or goes.</summary>
     void NetworksChanged(object? sender, EventArgs e)
@@ -318,6 +323,11 @@ internal sealed class PhoneTransferForm : Form
             _arrivals.Fill(now.Arrivals.Select(a => new FileRow(a.Path, a.Name, FileOps.FormatByteSize(a.Size))));
         _remove.Enabled = _offers.SelectedIndices.Count > 0;
         _show.Enabled = _arrivals.Items.Count > 0;
+        if (now.Connected && _reached != _on)
+        {
+            _reached = _on;
+            ShowHint();
+        }
         // While a phone uses it, an automatic update waits, as it does for a copy.
         if (now is { Url: not null, Connected: true }) _hold ??= ShellProcessReference.Hold();
         else
