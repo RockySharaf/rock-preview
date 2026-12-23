@@ -135,7 +135,7 @@ internal sealed partial class MainForm
     void HoldPreviewFor(DeleteUnderWay delete)
     {
         if (_preview.CurrentPath is not { } shown || !delete.Holds(shown, _tab)) return;
-        ClearPreview();
+        ClearPreview(free: true);
         delete.Held = shown;
     }
 

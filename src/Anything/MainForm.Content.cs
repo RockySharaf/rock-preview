@@ -535,12 +535,15 @@ internal sealed partial class MainForm
 
     // ---- the preview at the match -------------------------------------------------------------
 
-    /// <summary>Empties the preview (nothing selected, the pane hidden, the window closing); a match still being looked up is dropped.</summary>
-    void ClearPreview()
+    /// <summary>
+    /// Empties the preview (nothing selected, the pane hidden, the window closing); a match still being looked up is dropped.
+    /// <paramref name="free"/>: the file is about to be renamed or deleted, so another program that shows it is waited for.
+    /// </summary>
+    void ClearPreview(bool free = false)
     {
         _previewSeq++;
         _previewMatchKey = null;
-        _preview.Clear();
+        _preview.Clear(free);
     }
 
     /// <summary>

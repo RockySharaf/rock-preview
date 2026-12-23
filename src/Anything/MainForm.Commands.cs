@@ -751,7 +751,7 @@ internal sealed partial class MainForm
     bool ReleasePreviewOf(IEnumerable<string> paths)
     {
         if (!Anything.Core.FileOpRules.Touches(_preview.CurrentPath, paths)) return false;
-        ClearPreview();
+        ClearPreview(free: true);
         return true;
     }
 

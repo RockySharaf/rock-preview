@@ -299,7 +299,7 @@ internal sealed class PreviewHandlerHost : Control
 {
     private OutsideHandler? _load;  // the file on its way into a handler in a process of its own
     private OutsideHandler? _shown; // the one that such a handler shows
-    private (IPreviewHandler? Handler, GivenFile File, string Path)? _here; // the one that a handler in this process shows
+    private (IPreviewHandler? Handler, GivenFile File, string Path, IntPtr Frame)? _here; // the one that a handler in this process shows, and the window it was given
     private Size _told;          // the size that one was told last
     private TaskCompletionSource<bool>? _loading; // for whoever asked for the last file
     private int _turn;           // goes up with every file asked for, and every one put away
@@ -308,7 +308,6 @@ internal sealed class PreviewHandlerHost : Control
     private int _patienceMs;     // what it has to load the file, and when it hangs later on
     private InputTie? _tie;      // while a handler in a process of its own loads or shows a file
     private readonly System.Windows.Forms.Timer _watch = new();
-    private IntPtr _frame;       // the window the handler puts its own into
     private bool _aside;         // the frame is out of our window until the handler answers again
 
     [DllImport("ole32.dll")]
@@ -366,21 +365,28 @@ internal sealed class PreviewHandlerHost : Control
         (_outOfProcess, _patienceMs) = (outOfProcess, patienceMs);
         if (!IsHandleCreated) CreateControl();
         var r = ClientRect();
-        _frame = CreateWindowExW(0, "STATIC", null, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | SS_WHITERECT, 0, 0, r.Right, r.Bottom, Handle, 0, 0, 0);
-        PreviewFrames.Add(_frame);
-        _tie = new InputTie(_frame, Hang.AskMs, Hang.AnswerMs, loading: true);
-        _load = new OutsideHandler(path, clsid, _frame, _tie, patienceMs, ShortPatienceMs, Changed);
+        var frame = new PreviewFrame(Handle, r.Right, r.Bottom);
+        _tie = new InputTie(frame.Window, Hang.AskMs, Hang.AnswerMs, loading: true);
+        _load = new OutsideHandler(path, clsid, frame, _tie, patienceMs, ShortPatienceMs, Changed);
         _loading = new(TaskCreationOptions.RunContinuationsAsynchronously);
         return _loading.Task;
     }
 
-    private const uint WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPCHILDREN = 0x02000000, SS_WHITERECT = 6;
-
     /// <summary>A handler in a process of its own shows the file or has failed, or it has put away one that was left.</summary>
     private void Changed(OutsideHandler its)
     {
-        if (its == _load) Ended(its);
-        else if (its != _shown && its.Away()) Clear(its);
+        if (its == _load) { Ended(its); return; }
+        if (its == _shown) return;
+        if (its.Overran) Note(its);
+        if (its.Away()) Clear(its);
+    }
+
+    /// <summary>Remembers how the loading of a file ended that was left before.</summary>
+    private void Note(OutsideHandler its)
+    {
+        if (!its.Seen && !PreviewHandlerRules.IsBusy(its.NotCreated))
+            Memory.Note(its.Clsid, its.Path, its.Started, loaded: !its.Overran && !its.Silent, its.Ms);
+        its.Seen = true;
     }
 
     private void Ended(OutsideHandler load)
@@ -394,7 +400,7 @@ internal sealed class PreviewHandlerHost : Control
         if (!Busy) Memory.Note(load.Clsid, load.Path, Started, loaded: why == null, load.Ms + clock.ElapsedMilliseconds);
         if (why != null)
         {
-            Unload();
+            Unload(wait: false);
             Error = why;
             return;
         }
@@ -417,12 +423,13 @@ internal sealed class PreviewHandlerHost : Control
     /// <summary>Loads the file into a handler in this process and on this thread, as there is none outside. Or says why it can't.</summary>
     private string? LoadHere(OutsideHandler load)
     {
-        load.Dropped = true; // the frame is for this one now
-        load.Cleared();
-        load.Tie.Dispose();
+        load.Leave(silent: false);
+        Clear(load);
         (_shown, _tie) = (null, null);
         var file = new GivenFile();
-        _here = (null, file, load.Path);
+        var r = ClientRect();
+        IntPtr frame = CreateWindowExW(0, "STATIC", null, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | SS_WHITERECT, 0, 0, r.Right, r.Bottom, Handle, 0, 0, 0);
+        _here = (null, file, load.Path, frame);
         var (turn, clsid, iid) = (_turn, load.Clsid, IID_IUnknown);
         int hr = CoCreateInstance(ref clsid, 0, CLSCTX_INPROC_SERVER, ref iid, out object? made);
         Started = hr == 0 && made != null;
@@ -436,14 +443,14 @@ internal sealed class PreviewHandlerHost : Control
         try
         {
             // While this waits for something, the window's messages can come through and ask for another file.
-            if (!file.GiveTo(made!, load.Path, null, ref error) || (handler = made as IPreviewHandler) == null || turn != _turn)
+            if (!file.GiveTo(new(made!), load.Path, null, ref error) || (handler = made as IPreviewHandler) == null || turn != _turn)
             {
                 Release(made!);
                 return error ?? OutsideHandler.NoWayIn;
             }
-            _here = (handler, file, load.Path);
-            (_told, var r) = (ClientSize, ClientRect());
-            handler.SetWindow(_frame, ref r);
+            _here = (handler, file, load.Path, frame);
+            (_told, r) = (ClientSize, ClientRect());
+            handler.SetWindow(frame, ref r);
             handler.SetRect(ref r);
             handler.DoPreview();
             return null;
@@ -455,22 +462,20 @@ internal sealed class PreviewHandlerHost : Control
         }
     }
 
+    private const uint WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CLIPCHILDREN = 0x02000000, SS_WHITERECT = 6;
+
     /// <summary>A handler in a process of its own has put away a file that was left, or it will when it answers again.</summary>
     private void Clear(OutsideHandler its)
     {
         if (its.Dropped) return;
         its.Dropped = true;
-        // Left before it showed, that it was quick says nothing for the handler: it was given only part of the file, or not told to show it.
-        if (!its.Seen && (its.Silent || its.Ms >= HandlerMemory.SlowMs) && !PreviewHandlerRules.IsBusy(its.NotCreated))
-            Memory.Note(its.Clsid, its.Path, its.Started, loaded: !its.Silent, its.Ms);
+        // Left before it showed, that it was quick says nothing for the handler: it was given only part of the file, or not told to
+        // show it. Nor does it say anything against it that its program took long to start.
+        if (its.Silent || its.Given && its.Ms >= HandlerMemory.SlowMs) Note(its);
         var programs = its.Tie.Programs();
         its.Tie.Dispose();
-        DropFrame(its.Frame, its.Silent || DealsWithAnother(its), programs);
-        its.Cleared();
+        foreach (uint program in programs) InputTie.End(program, InputTie.GetCurrentThreadId());
     }
-
-    /// <summary>The handler's program loads a file for another pane, say. It answers nothing until that is done, and nothing is wrong.</summary>
-    private static bool DealsWithAnother(OutsideHandler its) => !its.HasTurn && OutsideHandler.IdleMs(its.Program) == 0;
 
     /// <summary>
     /// The error for a handler that could not be created, in words the user can act on (see
@@ -490,9 +495,10 @@ internal sealed class PreviewHandlerHost : Control
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (_frame == 0 || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
         var r = ClientRect();
-        MoveWindow(_frame, 0, 0, r.Right, r.Bottom, false);
+        (_load ?? _shown)?.Frame.Fit(r.Right, r.Bottom);
+        if (_here is { } here) MoveWindow(here.Frame, 0, 0, r.Right, r.Bottom, false);
         Fit(); // one that is still loading is told once it has the file
     }
 
@@ -550,17 +556,20 @@ internal sealed class PreviewHandlerHost : Control
         Fit(); // the last size may have passed it by
     }
 
+    /// <summary>As if the user came to the preview with the mouse, for tests: they have none.</summary>
+    internal void Touch() => _tie?.Touch();
+
     private void SetAside(bool aside)
     {
         _aside = aside;
-        SetParent(_frame, aside ? HWND_MESSAGE : Handle);
+        _shown!.Frame.Put(inside: !aside);
         Invalidate();
     }
 
     private void GiveUp(string why)
     {
         Memory.Note(_shown!.Clsid, _shown.Path, started: true, loaded: false, PreviewHandlerRules.PatienceMs);
-        Unload();
+        Unload(wait: false);
         Error = why;
         Stopped?.Invoke(this, EventArgs.Empty);
     }
@@ -575,77 +584,63 @@ internal sealed class PreviewHandlerHost : Control
 
     protected override void WndProc(ref Message m)
     {
-        // Windows hands these down to the windows in the frame, and waits until each program has taken them.
-        if (m.Msg is WM_UPDATEUISTATE or WM_INPUTLANGCHANGE &&
-            (_load != null || _silent || _tie is { SilentMs: > 0 } || _shown is { } shown && OutsideHandler.IdleMs(shown.Program) == 0)) return;
         // Windows passes these up from a window in the frame as its program takes a click or a move of the mouse.
         bool click = m.Msg == WM_MOUSEACTIVATE || m.Msg == WM_PARENTNOTIFY && (ushort)m.WParam >= WM_MOUSEFIRST;
         if ((click || m.Msg == WM_SETCURSOR) && InSendMessage() && _tie is { } tie && tie.Takes(click)) _watch.Interval = 50;
         base.WndProc(ref m);
     }
 
-    private const int WM_SETCURSOR = 0x20, WM_MOUSEACTIVATE = 0x21, WM_INPUTLANGCHANGE = 0x51, WM_UPDATEUISTATE = 0x128, WM_MOUSEFIRST = 0x200, WM_PARENTNOTIFY = 0x210;
+    private const int WM_SETCURSOR = 0x20, WM_MOUSEACTIVATE = 0x21, WM_MOUSEFIRST = 0x200, WM_PARENTNOTIFY = 0x210;
 
     /// <summary>
-    /// Empties the host. Unless told not to <paramref name="wait"/>, it gives a handler that shows the file a moment to put it
-    /// away, so that it is free afterwards. One that still loads it, or doesn't answer, is never waited for: it puts it away when
-    /// it can.
+    /// Empties the host. Unless told not to <paramref name="wait"/>, it gives a handler that was given the file a moment to put it
+    /// away, so that it is free afterwards. One that hangs is never waited for: it puts it away when it can.
     /// </summary>
     public void Unload(bool wait = true)
     {
         _turn++;
         _watch.Stop();
         // While a handler puts the file away, a timer's message can come through and ask for another one.
-        var (loading, its, here, frame) = (_loading, _load ?? _shown, _here, _frame);
-        bool silent = its is { Silent: true } || _tie is { Hangs: true } || _shown is { } shown && DealsWithAnother(shown);
-        (_loading, _load, _shown, _here, _tie, _frame) = (null, null, null, null, null, 0);
+        var (loading, its, here) = (_loading, _load ?? _shown, _here);
+        // The time its program takes for another pane's file isn't held against it.
+        bool silent = its is { Silent: true } || _tie is { Hangs: true } && (its!.HasTurn || OutsideHandler.IdleMs(its.Program) >= Hang.AnswerMs);
+        (_loading, _load, _shown, _here, _tie) = (null, null, null, null, null);
         (_silent, _aside, _told) = (false, false, default);
         loading?.TrySetResult(false);
         if (its != null)
         {
-            its.Tie.Leave(); // or this could wait for it
-            SetParent(frame, HWND_MESSAGE); // stays with it until the file is put away
             its.Leave(silent);
-            if (its.Away(wait && its.Shown && !silent ? ShortPatienceMs : 0)) Clear(its);
+            if (its.Away(wait && its.Given && !silent ? ShortPatienceMs : 0)) Clear(its);
         }
-        else if (frame != 0)
+        if (here is { } file)
         {
-            if (here?.Handler is { } handler)
+            if (file.Handler != null)
             {
-                try { handler.Unload(); } catch { }
-                Release(handler);
+                try { file.Handler.Unload(); } catch { }
+                Release(file.Handler);
             }
-            here?.File.Dispose();
-            DropFrame(frame, silent: false, InputTie.Inside(frame, InputTie.GetCurrentThreadId()).ConvertAll(InputTie.ThreadOf));
+            file.File.Dispose();
+            Drop(file.Frame);
         }
         Invalidate();
     }
 
     /// <summary>
-    /// Destroys a handler's frame. Windows waits for every program that has a window in it, so one with a window that
-    /// doesn't answer is put aside instead, and with it the tie between that program's input and ours. Then nothing is left of
-    /// the ties to the <paramref name="programs"/> that had one in it.
+    /// Destroys the frame of a handler in this process. That may have shown the window of another program in it, and Windows waits
+    /// for each of these. So with one that doesn't answer it is left behind instead, out of our window.
     /// </summary>
-    private static void DropFrame(IntPtr frame, bool silent, List<uint> programs)
+    private static void Drop(IntPtr frame)
     {
         uint ours = InputTie.GetCurrentThreadId();
-        foreach (IntPtr left in PreviewFrames.Mine(left: true))
-            if (InputTie.Inside(left, ours).Count == 0) Destroy(left); // it came round and went
         var inside = InputTie.Inside(frame, ours);
-        if (inside.Count == 0 || !silent && inside.TrueForAll(w => InputTie.Answers(w, 500))) Destroy(frame);
+        var programs = inside.ConvertAll(InputTie.ThreadOf);
+        if (inside.TrueForAll(window => InputTie.Answers(window, 500))) DestroyWindow(frame);
         else
         {
             SetParent(frame, HWND_MESSAGE);
-            PreviewFrames.Leave(frame);
-            foreach (IntPtr window in inside) InputTie.Cut(InputTie.ThreadOf(window), ours);
+            foreach (uint program in programs) InputTie.Cut(program, ours);
         }
         foreach (uint program in programs) InputTie.End(program, ours);
-    }
-
-    private static void Destroy(IntPtr frame)
-    {
-        DestroyWindow(frame);
-        PreviewFrames.Remove(frame);
     }
 
     private static readonly IntPtr HWND_MESSAGE = -3;
@@ -657,7 +652,7 @@ internal sealed class PreviewHandlerHost : Control
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
-        Unload();
+        Unload(wait: false);
         base.OnHandleDestroyed(e);
     }
 
@@ -665,7 +660,7 @@ internal sealed class PreviewHandlerHost : Control
     {
         if (disposing)
         {
-            Unload();
+            Unload(wait: false);
             _watch.Dispose();
         }
         base.Dispose(disposing);

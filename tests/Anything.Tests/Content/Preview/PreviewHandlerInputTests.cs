@@ -84,8 +84,10 @@ public sealed partial class PreviewHandlerHostTests
             if (ms > 0)
             {
                 Assert.True(Until(s.Answers, 9000));
-                Thread.Sleep(1500); // tied by now, unless it would take the keyboard
+                Thread.Sleep(1000);
                 s.Keeps('i');
+                s.PassOverPreview(1500); // tied by now, unless it would take the keyboard
+                s.Keeps('k');
                 s.TypeInPreview('y', pause: 300);
             }
             s.Goes(AtOnce, 'j');
@@ -200,12 +202,31 @@ public sealed partial class PreviewHandlerHostTests
             if (clicks == 0) Assert.True(Until(s.Answers, 9000));
             else Thread.Sleep(7000);
             if (clicks == 2) s.ClickPreview();
-            s.TypeInPreview('y', pause: clicks == 0 ? 1500 : 50);
+            s.TypeInPreview('y', pause: clicks == 0 ? 1500 : 200);
             s.Goes(AtOnce, 'c');
             s.TypeInPreview('z');
             s.Goes(AtOnce, 'd');
             Assert.Equal(0, s.Stopped);
         });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("preview 1 2000 +asks +loudly")] // while it loads
+    [InlineData("later 25 2000 +asks +loudly")]
+    public void The_window_goes_on_once_a_question_of_a_previewers_is_answered(string place)
+    {
+        Guid asking = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(asking));
+            s.PassOverPreview(1500);
+            Thread.Sleep(4000);
+            s.Keeps('b');
+            s.Goes(AtOnce, 'c');
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
     }
 
     [ScreenFact, Trait("Needs", "screen")]
@@ -433,9 +454,18 @@ public sealed partial class PreviewHandlerHostTests
 
         public void ClickPreview() => Click(_atPreview);
 
+        /// <summary>The mouse comes to the preview, stays there for a moment and goes back, without a click.</summary>
+        public void PassOverPreview(int ms)
+        {
+            Move(_atPreview);
+            Thread.Sleep(ms);
+            Move(_atBox);
+        }
+
         public bool Answers() => InputTie.Answers(_window, 100);
 
-        public void TypeInPreview(char letter, bool click = true, int pause = 50)
+        /// <summary>Its program is tied to the window within a tenth of a second or so after the mouse has come.</summary>
+        public void TypeInPreview(char letter, bool click = true, int pause = 200)
         {
             if (click) ClickPreview();
             Thread.Sleep(pause);

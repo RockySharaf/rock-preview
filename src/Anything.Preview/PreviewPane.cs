@@ -247,7 +247,7 @@ public sealed class PreviewPane : UserControl
         _cts = cts;
         CurrentPath = path;
         SetEmpty(false);
-        ResetContent(goesOn: true);
+        ResetContent();
         _name.Text = Path.GetFileName(path.TrimEnd('\\', '/')) is { Length: > 0 } n ? n : path;
         _sub.Text = "";
         _footer.Text = "";
@@ -288,8 +288,11 @@ public sealed class PreviewPane : UserControl
         if (!IsDisposed) Clear();
     }
 
-    /// <summary>Clears the pane and releases everything (media, handlers, bitmaps).</summary>
-    public void Clear()
+    /// <summary>
+    /// Clears the pane and releases everything (media, handlers, bitmaps). Another program that shows the file does so a little
+    /// later; it is waited for only when the file is to be <paramref name="free"/> afterwards, to be renamed or deleted.
+    /// </summary>
+    public void Clear(bool free = false)
     {
         _cts?.Cancel();
         _generation++;
@@ -297,7 +300,7 @@ public sealed class PreviewPane : UserControl
         _match = null;
         _showOriginal = _download = false;
         _renderedWith = null;
-        ResetContent();
+        ResetContent(free);
         _name.Text = "";
         _sub.Text = "";
         _footer.Text = "";
@@ -311,9 +314,7 @@ public sealed class PreviewPane : UserControl
         return new Size(Math.Max(0, s.Width), Math.Max(0, s.Height));
     }
 
-    /// <param name="goesOn">Another file follows. Then nobody waits until a previewer has put the last one away; otherwise that is
-    /// to be free afterwards.</param>
-    private void ResetContent(bool goesOn = false)
+    private void ResetContent(bool free = false)
     {
         _loadingTimer.Stop();
         _loading.Visible = false;
@@ -327,7 +328,7 @@ public sealed class PreviewPane : UserControl
         _headLines = 0;
         _banner.Set(null, null, null);
         _mediaView?.Stop();
-        _handlerHost?.Unload(wait: !goesOn);
+        _handlerHost?.Unload(wait: free);
         _imageView?.Clear();
         _infoView?.Clear();
         _textView?.SetText("");

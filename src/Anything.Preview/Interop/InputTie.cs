@@ -7,17 +7,17 @@ using System.Windows.Forms;
 namespace Anything.Preview.Interop;
 
 /// <summary>
-/// Windows ties the mouse and the keyboard of this thread to those of every program with a window in the frame: one line for
-/// all their clicks and keys, one focus. That gives a previewer the keyboard inside our window. But when its program hangs,
-/// our clicks wait behind the ones it doesn't take, and taking the focus from it waits for its answer. So the tie is cut while
-/// it loads a file, for as long as it goes on with it afterwards, and while it hangs. Then it is made again. Its window stays
-/// where it is.
+/// Windows ties the mouse and the keyboard of every program with a window in a frame to those of the frame's thread, and
+/// that thread's can be tied to ours: one line for all their clicks and keys, one focus. That gives a previewer the keyboard
+/// inside our window. But when its program hangs, our clicks wait behind the ones it doesn't take, and taking the focus from
+/// it waits for its answer. So the tie is made only when the user comes to the preview with the mouse, once the file is loaded
+/// and the program is done with it; and it is cut while that hangs. Its window stays where it is.
 /// </summary>
 internal sealed class InputTie : IMessageFilter, IDisposable
 {
     private const int ClickPatienceMs = 250, HeldTimes = 10, WellMs = 300, LoadingMs = 15, ApartMs = 100, GoneMs = 1000;
 
-    /// <summary>What was tied and is not now. All panes share it, as Windows ties threads, not windows.</summary>
+    /// <summary>What is not tied for now. All panes share it, as Windows ties threads, not windows.</summary>
     private static readonly Dictionary<(uint Thread, uint With), Untying> Untied = new();
 
     private sealed class Untying
@@ -27,6 +27,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     private readonly IntPtr _frame, _host;            // the window with the program's in it, and ours around it
+    private readonly PreviewFrame? _own;              // that frame
     private readonly int _everyMs;
     private readonly uint _patienceMs;
     private readonly uint _ours = GetCurrentThreadId();
@@ -40,30 +41,32 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private long _well;                               // since when they all do again
     private int _wellMs = WellMs;                     // for how long they have to before they are tied again
     private IntPtr _focus;                            // the window that had the focus when its tie was cut
-    private long _clicked;                            // when one of the programs last took a click while its tie was cut
+    private long _clicked;                            // when one of the programs last took a click while its tie was cut,
+    private IntPtr _clickedIn;                        // and in which window
     private bool _beside;                             // since it was cut, a window of ours has taken one
+    private bool _touched;                            // since the file shows, the mouse has moved over it
+    private POINT _mouse;                             // where that was last
     private long _empty;                              // since when there is no window in the frame any more
     private bool _held, _ended, _had;
     private int _heldTimes;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
     private volatile bool _settling;                  // it is done, and may go on with it: that is cut still
-    private volatile bool _apart;                     // one is to stay cut for now, although it may be well (see TakesFocus)
+    private volatile bool _apart;                     // one is to stay cut for now, although it may be well (see Mend)
     private IntPtr _users;                            // the window that has the focus, for as long as one of these is so
 
     /// <summary>
-    /// Made, used and disposed of on the frame's thread. Asks the programs every so often, and gives them so long to answer; with
-    /// <paramref name="loading"/> not before the file has <see cref="Loaded"/>.
+    /// Made, used and disposed of on the thread of the window around the frame. Asks the programs every so often, and gives them
+    /// so long to answer; with <paramref name="loading"/> not before the file has <see cref="Loaded"/>.
     /// </summary>
     public InputTie(IntPtr frame, int everyMs, int patienceMs, bool loading = false)
     {
-        _frame = frame;
-        _host = GetParent(frame);
+        (_frame, _own, _host) = (frame, PreviewFrames.Of(frame), GetParent(frame));
         _everyMs = everyMs;
         _patienceMs = (uint)patienceMs;
-        _loading = loading;
+        (_loading, _touched) = (loading, !loading);
         _users = GetFocus();
         Application.AddMessageFilter(this);
-        _keep.Tick += (_, _) => Keep();
+        _keep.Tick += (_, _) => { Keep(); if (Comes()) Touch(); };
         _keep.Enabled = loading;
         _ask = new System.Threading.Timer(_ => Ask());
         _ask.Change(loading ? LoadingMs : everyMs, System.Threading.Timeout.Infinite); // not before the field is set
@@ -85,8 +88,9 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     public bool Suspicious { get; private set; }
 
     /// <summary>
-    /// Cuts what a program that loads a file has tied since. It does so with each window it puts into the frame, and Windows
-    /// tells nobody: so this is to be called over and over. On any thread, as ours may be the one that waits already.
+    /// A program that loads a file is cut off from us, and so is whoever comes into the frame meanwhile. What it ties to us
+    /// itself, with a window of its own that ours owns, is cut too, and Windows tells nobody of that: so this is to be called
+    /// over and over. On any thread, as ours may be the one that waits already.
     /// </summary>
     public void Part()
     {
@@ -94,18 +98,50 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             if (_ended) return;
             if (!_loading) lock (Untied) _cut.RemoveWhere(tie => !Untied.ContainsKey(tie)); // another pane has tied them again
-            foreach (IntPtr window in Inside(_frame, _ours))
-            {
-                _had = true;
-                var tie = (ThreadOf(window), _ours);
-                if ((_loading || _settling || _apart && _cut.Contains(tie)) && Cut(tie.Item1, _ours, this)) _cut.Add(tie);
-            }
+            bool anew = _loading || _settling;
+            var inside = Inside(_frame, _ours);
+            _had |= inside.Count > 0;
+            foreach (uint thread in inside.ConvertAll(ThreadOf))
+                if ((anew || _apart && _cut.Contains((thread, _ours))) && Cut(thread, _ours, anew ? this : null)) _cut.Add((thread, _ours));
+            if (anew || _apart)
+                foreach (uint thread in Beside(inside))
+                    if (Cut(thread, _ours)) _cut.Add((thread, _ours));
         }
     }
 
     /// <summary>
-    /// Where the focus is, it stays, whatever a program does with it as it makes its windows: before its tie was cut it may have
-    /// taken it, to one in the frame or to one of its own that nobody sees (as Excel does).
+    /// Other threads of the programs in the frame that have only windows which ours owns, a tooltip say. (Those of any other program
+    /// are no business of a preview: "Open with", for one.)
+    /// </summary>
+    private List<uint> Beside(List<IntPtr> inside)
+    {
+        var programs = new HashSet<uint>();
+        foreach (IntPtr window in inside)
+            if (GetWindowThreadProcessId(window, out uint program) != 0) programs.Add(program);
+        var threads = new HashSet<uint>();
+        if (programs.Count > 0)
+            EnumWindows((window, _) =>
+            {
+                if (GetWindow(window, GW_OWNER) is var owner && owner != 0 && ThreadOf(owner) == _ours &&
+                    GetWindowThreadProcessId(window, out uint program) is var thread && programs.Contains(program)) threads.Add(thread);
+                return true;
+            }, 0);
+        threads.ExceptWith(inside.ConvertAll(ThreadOf));
+        return threads.Where(thread => PreviewFrames.Holding(thread, _ours).Count == 0).ToList();
+    }
+
+    /// <summary>The same for the programs in another pane's frame: this file is about to be loaded by one of them.</summary>
+    public void PartFrom(IntPtr other)
+    {
+        lock (_gate)
+            if (!_ended)
+                foreach (uint thread in Inside(other, _ours).ConvertAll(ThreadOf))
+                    if (Cut(thread, _ours, this)) _cut.Add((thread, _ours));
+    }
+
+    /// <summary>
+    /// Where the focus is, it stays, whatever a program does with it as it makes its windows: with one that ours owns it was tied
+    /// to us for a moment, and may have taken it.
     /// </summary>
     private void Keep()
     {
@@ -122,7 +158,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         }
         IntPtr to = _users;
         while (to != 0 && ThreadOf(to) != _ours && programs.Contains(ThreadOf(to))) to = GetAncestor(to, GA_PARENT);
-        if (to != _users) to = GetAncestor(to, GA_PARENT); // the frame it is in is nothing to have the focus
+        if (PreviewFrames.Of(to) != null) to = GetAncestor(to, GA_PARENT);
         if (IsWindowVisible(to) && IsWindowEnabled(to) && !IsIconic(root)) SetFocus(to);
         else _users = 0;
     }
@@ -138,12 +174,13 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     /// <summary>
     /// The programs say they are done with the file. Many go on with it all the same: with the rest of its pages, or with all of
-    /// it. So they are tied only when they have answered at once for <paramref name="settleMs"/>, or when one takes a click; but
-    /// see <see cref="TakesFocus"/>.
+    /// it. So they are tied only when they have answered at once for <paramref name="settleMs"/> and the user <see cref="Comes"/>,
+    /// or when one takes a click.
     /// </summary>
     public void Loaded(bool answer, int settleMs)
     {
         Keep();
+        GetCursorPos(out _mouse);
         lock (_gate)
         {
             (_loading, _settling, _wellMs, _well) = (false, true, settleMs, Environment.TickCount64);
@@ -165,7 +202,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             if (_ended) return;
             (_loading, _settling, _apart, _focus) = (true, false, false, 0);
-            _users = GetFocus() is var now && now != 0 && IsChild(_frame, now) ? _host : now;
+            _users = GetFocus() is var now && Within(now) ? _host : now;
             _ask.Change(LoadingMs, System.Threading.Timeout.Infinite);
         }
         Part();
@@ -184,19 +221,44 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     /// <summary>
+    /// The user comes to the preview with the mouse, for the first time since the file shows. What they do there is best done with
+    /// a program that is tied by then. While nobody does, it stays cut, whatever it is up to. (A mouse that just lies there says
+    /// nothing: many go through files with the keyboard.)
+    /// </summary>
+    private bool Comes()
+    {
+        if (_loading || _touched || !GetCursorPos(out var at) || (at.X, at.Y) == (_mouse.X, _mouse.Y)) return false;
+        _mouse = at;
+        return UnderTheMouse() != 0;
+    }
+
+    /// <summary>The user has come: from now on the programs are tied whenever they are well.</summary>
+    internal void Touch()
+    {
+        _touched = true;
+        if (!_loading) Look();
+    }
+
+    /// <summary>
     /// Tied, a program with a focus of its own would take ours away. So it is left alone until a click in its window shows that
     /// the keyboard is wanted there; unless that is where it was, in a pane, and nobody has taken it since.
     /// </summary>
     private bool TakesFocus(uint program)
     {
         IntPtr its = FocusOf(program), now = GetFocus();
-        return its != 0 && (ThreadOf(GetAncestor(its, GA_ROOT)) != _ours || now != 0 && now != _host);
+        bool here = Within(its) || ThreadOf(GetAncestor(its, GA_ROOT)) == _ours; // Excel has it in a window that nobody sees
+        return its != 0 && (!here || now != 0 && now != _host);
     }
 
-    private static IntPtr FocusOf(uint thread)
+    /// <summary>The frame, or a window in it. (When a window with the focus goes, Windows gives that to the one around it.)</summary>
+    private bool Within(IntPtr window) => window != 0 && (window == _frame || IsChild(_frame, window));
+
+    private static IntPtr FocusOf(uint thread) => InfoOf(thread).Focus;
+
+    private static GuiThreadInfo InfoOf(uint thread)
     {
         var its = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
-        return GetGUIThreadInfo(thread, ref its) ? its.Focus : 0;
+        return GetGUIThreadInfo(thread, ref its) ? its : default;
     }
 
     /// <summary>Asks the programs whether they still answer. On a thread of its own, as ours may be the one that waits for them.</summary>
@@ -210,13 +272,15 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             return;
         }
         long asked = Environment.TickCount64;
-        bool silent = false;
+        bool silent = false, busy = SilentMs > 0;
         foreach (IntPtr window in Inside(_frame, _ours))
         {
             uint thread = ThreadOf(window);
             // Deeper in there may be the window of a thread that never answers anyone, and nothing is wrong.
             bool counts = GetParent(window) == _frame || _answered.Contains(thread);
-            if (Answers(window, counts && !_settling ? _patienceMs : 50, evenIfHung: true)) { _answered.Add(thread); continue; }
+            // One that goes on with the file is to be found out soon. But then the question waits until it looks up: asked for a moment
+            // now and then, it could miss that every time.
+            if (Answers(window, counts && (busy || !_settling) ? _patienceMs : 50, evenIfHung: true)) { _answered.Add(thread); continue; }
             if (!counts || !IsWindow(window)) continue;
             silent = true;
             lock (_gate)
@@ -246,17 +310,18 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         }
     }
 
-    /// <summary>To be called by a timer of the frame's thread, every second and ten times a second while <see cref="Suspicious"/>.</summary>
+    /// <summary>To be called by a timer of our thread, every second and ten times a second while <see cref="Suspicious"/>.</summary>
     public void Look()
     {
         var inside = Inside(_frame, _ours);
+        Late();
         _had |= inside.Count > 0;
         if (!_had || inside.Count > 0) _empty = 0;
         else if (_empty == 0) _empty = Environment.TickCount64;
         // A program can hang and still answer (one in .NET that waits for something). Then the clicks tell: a timer comes after
         // every one there is for this thread, so if some are waiting still, another program is first in line and doesn't move.
         _heldTimes = GetQueueStatus(QS_KEY | QS_MOUSE) >> 16 != 0 ? _heldTimes + 1 : 0;
-        bool mended = false;
+        bool well = false, mended = false;
         lock (_gate)
         {
             lock (Untied) _cut.RemoveWhere(tie => !Untied.ContainsKey(tie)); // another pane has tied them again
@@ -272,17 +337,17 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                 Adopt(inside);
                 if (_silentSince != 0 && JustClicked && inside.TrueForAll(window => Answers(window, 50))) _silentSince = 0;
                 // One that has only just come round may be about to take a click from before (see Takes).
-                mended = _silentSince == 0 && (JustClicked || Environment.TickCount64 - _well >= _wellMs);
-                if (mended)
+                well = _silentSince == 0 && (JustClicked || Environment.TickCount64 - _well >= _wellMs);
+                if (well)
                 {
                     (_settling, _wellMs) = (false, WellMs);
-                    Mend();
+                    mended = Mend();
                 }
             }
             // With the focus nowhere, Windows would tell that program, not us, when the user goes to another window.
             if (_cut.Count > 0 && _focus != 0 && GetFocus() == 0) SetFocus(_host);
             Suspicious = _heldTimes > 0 || _settling || _cut.Count > 0 && _silentSince == 0 && !_held && (!mended || JustClicked);
-            KeepApart(mended);
+            KeepApart(well);
         }
     }
 
@@ -300,10 +365,12 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     /// <summary>
     /// One of the programs takes what the mouse does in its window, so it is well. True: the next <see cref="Look"/> is to come
     /// soon, and ties it again. (Tied in the middle of the click, no window at all would be in front, and no key arrive anywhere.)
-    /// If it was busy, the click may be an old one, and the user has clicked elsewhere since: then that is where the keyboard stays.
+    /// If it was busy, the click may be an old one, and the user has clicked elsewhere since: that is where the keyboard stays then.
     /// </summary>
     public bool Takes(bool click)
     {
+        if (GetCursorPos(out var at) && WindowFromPoint(at) == _frame) return false; // that was the frame, where nothing of theirs is
+        Late();
         lock (_gate)
         {
             if (_cut.Count == 0) // another pane may have cut it, and waits for this in its own window
@@ -312,7 +379,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                         _cut.UnionWith(Untied.Keys.Where(tie => programs.Contains(tie.Thread)));
             if (_cut.Count == 0) return false;
             _held = false;
-            if (click && (!_beside || UnderTheMouse() != 0)) _clicked = Environment.TickCount64;
+            if (click && UnderTheMouse() is var there && (there != 0 || !_beside)) (_clicked, _clickedIn, _touched) = (Environment.TickCount64, there, true);
             return click || !_apart;
         }
     }
@@ -326,7 +393,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     public bool PreFilterMessage(ref Message m)
     {
         if (_keep.Enabled && m.Msg is WM_KEYDOWN or WM_SYSKEYDOWN or WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY) Keep();
-        _beside |= m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN;
+        if (m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN) (_beside, _clicked) = (true, 0);
         if (m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY &&
             ThreadOf(GetFocus()) is var program && program != 0 && program != _ours && Inside(_frame, _ours).Exists(window => ThreadOf(window) == program) &&
             !Answers(GetFocus(), ClickPatienceMs))
@@ -340,16 +407,28 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private void Cut(uint thread)
     {
         if (thread == 0) return;
-        if (FocusOf(_ours) is var now && IsChild(_frame, now)) _focus = now;
+        if (FocusOf(_ours) is var now && Within(now)) _focus = now;
         // One with a window inside a third program's is tied to that one, and through it to us.
         var tied = new HashSet<uint> { _ours };
         EnumChildWindows(_frame, (window, _) =>
         {
-            if (ThreadOf(window) == thread && ThreadOf(GetAncestor(window, GA_PARENT)) is var around && around != thread) tied.Add(around);
+            if (ThreadOf(window) == thread && GetAncestor(window, GA_PARENT) is var around && around != _frame && ThreadOf(around) != thread) tied.Add(ThreadOf(around));
             return true;
         }, 0);
         foreach (uint with in tied)
             if (Cut(thread, with, this)) _cut.Add((thread, with));
+    }
+
+    /// <summary>
+    /// A program that puts its window into the frame only after the file shows, or when the pane has seen to all the others, was
+    /// never tied to us. It counts as one that was cut and left so.
+    /// </summary>
+    private void Late()
+    {
+        if (_own is not { Tied: false, Left: false }) return;
+        lock (Untied)
+            if (_own.Programs() is var programs && !programs.Any(program => Untied.ContainsKey((program, _ours))))
+                foreach (uint program in programs) Cut(program, _ours);
     }
 
     /// <summary>A pane that has gone may have left something cut that has a window in this one as well.</summary>
@@ -366,26 +445,49 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         }
     }
 
-    private void Mend()
+    /// <summary>
+    /// Ties what is well and wanted. The rest stays cut: a program that the user hasn't come to yet, and one that would take the
+    /// keyboard from where it is. False: something is to be tied soon, but not right now.
+    /// </summary>
+    private bool Mend()
     {
-        if (_cut.Count == 0 || _silentSince != 0) return;
-        // A click gives the keyboard to the window under the mouse, or to the one its program has chosen since.
-        IntPtr wants = JustClicked ? UnderTheMouse() : 0;
+        if (_cut.Count == 0) return true;
+        bool clicked = JustClicked;
+        var alone = clicked ? new() : _cut.Where(tie => tie.With == _ours && (!_touched || TakesFocus(tie.Thread))).ToHashSet();
+        if (alone.Count > 0)
+        {
+            _focus = 0; // the user has moved on
+            lock (Untied)
+                foreach (var tie in alone)
+                    if (Untied.TryGetValue(tie, out var untied)) untied.By.Remove(this); // another pane may see to it
+        }
+        if (_cut.Count > alone.Count && (InTheMiddle() || !Answer(50)))
+        {
+            if (clicked) _clicked = Environment.TickCount64;
+            else _well = Environment.TickCount64;
+            return false;
+        }
+        // A click gives the keyboard to the window that took it, or to the one its program has chosen since.
+        IntPtr wants = clicked ? IsChild(_frame, _clickedIn) ? _clickedIn : UnderTheMouse() : 0;
         if (wants != 0)
             foreach (var (thread, _) in _cut)
                 if (FocusOf(thread) is var its && IsChild(_frame, its)) wants = its;
-        var alone = JustClicked ? new() : _cut.Where(tie => tie.With == _ours && TakesFocus(tie.Thread)).ToHashSet();
-        if (alone.Count > 0) _focus = 0; // the user has moved on
         _cut.RemoveWhere(tie => !alone.Contains(tie) && Again(tie));
-        if (wants == 0 || _cut.Count > 0) return;
+        if (wants == 0 || _cut.Count > 0) return true;
         SetFocus(wants);
         _focus = 0;
+        return true;
     }
 
+    /// <summary>A mouse button is down, or one of the programs shows a menu. Tied now, it would lose the mouse.</summary>
+    private bool InTheMiddle() => GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0 || GetAsyncKeyState(VK_MBUTTON) < 0 ||
+        _cut.Any(tie => (InfoOf(tie.Thread).Flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0);
+
     /// <summary>
-    /// Cuts all ties between two threads, and takes from the one's windows that the other's own them: its tooltips, and the
-    /// hidden one for its keyboard input, which Windows gives to the window that has the focus in it. Whenever a window comes
-    /// to the front, Windows asks all it owns first. False: they had nothing to do with each other.
+    /// Cuts all ties between two threads: those of the frames that one has windows in, and those with windows that the other's
+    /// own. These lose their owner: tooltips, and the hidden one for keyboard input, which Windows gives to the window that has
+    /// the focus in it. Whenever a window comes to the front, Windows asks all it owns first. False: they had nothing to do with
+    /// each other.
     /// </summary>
     internal static bool Cut(uint thread, uint with, InputTie? by = null)
     {
@@ -397,10 +499,13 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             {
                 IntPtr owner = GetWindow(window, GW_OWNER);
                 if (owner == 0 || ThreadOf(owner) != with) return true;
+                // A question that is to be answered first: Windows gives the owner back to the user when it goes, if it has one then.
+                if (!IsWindowEnabled(owner) && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) return tied = true;
                 SetWindowLongPtrW(window, GWLP_HWNDPARENT, 0);
                 if (!IsForInput(window)) untied.Freed.Add((window, owner));
                 return tied = true;
             }, 0);
+            foreach (var frame in PreviewFrames.Holding(thread, with)) (frame.Tied, tied) = (false, true);
             if (!tied) return false;
             if (by != null) untied.By.Add(by);
             Untied[(thread, with)] = untied;
@@ -409,8 +514,9 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     /// <summary>
-    /// Ties two threads as Windows does itself: once for each window of the one's in or owned by one of the other's. It ends
-    /// one with each of them that goes. So with fewer the keyboard would be lost, and what is left over would outlive them.
+    /// Ties two threads: the frames that one has windows in, unless another program in there is still to stay cut; and, as Windows
+    /// does itself, once for each window of the one's in or owned by one of the other's. It ends one with each of them that goes.
+    /// So with fewer the keyboard would be lost, and what is left over would outlive them.
     /// </summary>
     private static void Tie(uint thread, uint with)
     {
@@ -425,7 +531,9 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, owner);
                     if (GetWindow(window, GW_OWNER) != 0) ties--; // that has made one
                 }
-            for (ties += Between(thread, with, PreviewFrames.Mine()); ties > 0; ties--) AttachThreadInput(thread, with, true);
+            for (ties += Between(thread, with); ties > 0; ties--) AttachThreadInput(thread, with, true);
+            foreach (var frame in PreviewFrames.Holding(thread, with))
+                if (!frame.Programs().Any(other => Untied.ContainsKey((other, with)))) frame.Tied = true;
         }
     }
 
@@ -446,29 +554,28 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     /// <summary>
-    /// To be called for a program that had a window in a frame which is gone: what is left over of its ties when it has none in
-    /// ours any more. (Windows ends one with each window its program destroys, but not with one that goes with our frame.)
+    /// To be called for a program that had a window in a frame which is gone, or out of our window for good: when there is none in
+    /// or owned by ours any more, nothing is left of its ties.
     /// </summary>
     internal static void End(uint thread, uint with)
     {
-        if (Between(thread, with, PreviewFrames.Mine(left: false)) > 0) return;
         lock (Untied)
         {
+            if (PreviewFrames.Holding(thread, with).Count > 0 || Between(thread, with) > 0) return;
             Detach(thread, with);
-            if (Between(thread, with, PreviewFrames.Mine(left: true)) == 0) Untied.Remove((thread, with));
-            else Untied.TryAdd((thread, with), new()); // for the next file
+            Untied.Remove((thread, with));
         }
     }
 
-    private static bool Detach(uint thread, uint with)
+    internal static bool Detach(uint thread, uint with)
     {
         int ties = 0;
         while (ties < 1000 && AttachThreadInput(thread, with, false)) ties++;
         return ties > 0;
     }
 
-    /// <summary>How many windows of a thread are in or owned by one of another's. Those in frames that are out of sight have to be named.</summary>
-    private static int Between(uint thread, uint with, List<IntPtr> frames)
+    /// <summary>How many windows of a thread are right in or owned by one of another's.</summary>
+    private static int Between(uint thread, uint with)
     {
         var found = new HashSet<IntPtr>();
         EachWindow each = (window, _) =>
@@ -482,7 +589,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         // Another program's window may be anywhere: Windows' preview host shows files in File Explorer as well.
         if (with == GetCurrentThreadId()) EnumThreadWindows(with, within, 0);
         else EnumWindows(within, 0);
-        foreach (IntPtr frame in frames) EnumChildWindows(frame, each, 0);
+        foreach (var frame in PreviewFrames.Mine()) EnumChildWindows(frame.Window, each, 0); // some are out of sight
         return found.Count;
     }
 
@@ -529,7 +636,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
-    private const int GWLP_HWNDPARENT = -8;
+    private const int GWLP_HWNDPARENT = -8, GWL_EXSTYLE = -20, WS_EX_TOOLWINDOW = 0x80, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
 
     private delegate bool EachWindow(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each, IntPtr data);
@@ -539,6 +646,8 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     [DllImport("user32.dll")] private static extern IntPtr SetWindowLongPtrW(IntPtr window, int what, IntPtr value);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, EachWindow each, IntPtr data);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint which);
@@ -568,22 +677,3 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
 }
 
-/// <summary>Our windows that previewers put theirs into, and the threads that made them (only those can destroy them).</summary>
-internal static class PreviewFrames
-{
-    private static readonly Dictionary<IntPtr, (uint Thread, bool Left)> All = new();
-
-    public static void Add(IntPtr frame) { lock (All) All[frame] = (InputTie.GetCurrentThreadId(), false); }
-
-    /// <summary>The program with a window in it hangs, and nothing of ours shows it any more.</summary>
-    public static void Leave(IntPtr frame) { lock (All) All[frame] = (InputTie.GetCurrentThreadId(), true); }
-
-    public static void Remove(IntPtr frame) { lock (All) All.Remove(frame); }
-
-    /// <summary>This thread's frames: those in use, those left behind, or all.</summary>
-    public static List<IntPtr> Mine(bool? left = null)
-    {
-        uint ours = InputTie.GetCurrentThreadId();
-        lock (All) return All.Where(frame => frame.Value.Thread == ours && (left ?? frame.Value.Left) == frame.Value.Left).Select(frame => frame.Key).ToList();
-    }
-}

@@ -49,10 +49,18 @@ internal static class PreviewFixtures
         if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
 
-    /// <summary>Has a file loaded and does what the window does meanwhile; whether it shows.</summary>
-    public static bool Load(this PreviewHandlerHost host, string path, Guid previewer, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
+    /// <summary>Has a file loaded for a user who comes to it with the mouse, as it were: before that, its program is tied to nothing.</summary>
+    public static Task<bool> Loads(this PreviewHandlerHost host, string path, Guid previewer, bool outOfProcess = true, int patienceMs = 20_000)
     {
         var loads = host.LoadAsync(path, previewer, outOfProcess, patienceMs);
+        host.Touch();
+        return loads;
+    }
+
+    /// <summary>Has a file loaded like that and does what the window does meanwhile; whether it shows.</summary>
+    public static bool Load(this PreviewHandlerHost host, string path, Guid previewer, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
+    {
+        var loads = host.Loads(path, previewer, outOfProcess, patienceMs);
         for (; !loads.IsCompleted; Thread.Sleep(1)) System.Windows.Forms.Application.DoEvents();
         return loads.GetAwaiter().GetResult();
     }
