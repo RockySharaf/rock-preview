@@ -389,9 +389,9 @@ public sealed class PhoneServer : IDisposable
     // ---- what is offered -----------------------------------------------------------------------------------
 
     /// <summary>Whether a file or folder can be sent, going by its path: it is on a disk, and not a whole drive (which has no name).</summary>
-    public static bool CanOffer(string path) => Path.IsPathFullyQualified(path) && NameOf(path).Length > 0;
+    public static bool CanOffer(string path) => PhoneCommand.CanOffer(path);
 
-    static string NameOf(string path) => Path.GetFileName(path.TrimEnd('\\', '/'));
+    static string NameOf(string path) => PhoneCommand.NameOf(path);
 
     /// <summary>
     /// Puts files and folders on the phone's list; what is on it already stays as it is. With more than the list has room

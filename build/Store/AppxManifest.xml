@@ -7,8 +7,11 @@
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap3 desktop desktop2 rescap">
+  IgnorableNamespaces="uap uap3 desktop desktop2 desktop4 desktop5 com rescap">
 
   <Identity Name="$IdentityName$" Publisher="$Publisher$" Version="$Version$" ProcessorArchitecture="x64" />
 
@@ -45,6 +48,26 @@
         <desktop:Extension Category="windows.startupTask" Executable="RockPreview.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask TaskId="RockPreviewStartup" Enabled="false" DisplayName="Rock Preview" />
         </desktop:Extension>
+        <!-- RShare in the menu File Explorer shows for files and folders (on Windows 11 the short one, which takes entries only
+             from packages): a small library (src/RShareMenu) that Windows loads into a process of its own. Settings › General ›
+             RShare in File Explorer takes it out of the menu. -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="RShare">
+              <com:Class Id="45f5fb52-fa2d-4434-9ce8-4eb2c25bfa8a" Path="RShareMenu.dll" ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="RShare" Clsid="45f5fb52-fa2d-4434-9ce8-4eb2c25bfa8a" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="RShare" Clsid="45f5fb52-fa2d-4434-9ce8-4eb2c25bfa8a" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
       </Extensions>
     </Application>
   </Applications>

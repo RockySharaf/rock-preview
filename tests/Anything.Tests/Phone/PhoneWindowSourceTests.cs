@@ -32,8 +32,11 @@ public sealed class PhoneWindowSourceTests
         Assert.Contains("if (paths.Any(PhoneServer.CanOffer)) extras.Insert(1, new(\"RShare\", OpenRShare));", results);
         Assert.Contains("Item(\"RShare\", OpenRShare),", results);
         // The folder view's, whatever number of items is selected.
-        Assert.Contains("if (host.GetSelectedPaths(1) is [var first] && PhoneServer.CanOffer(first)) AddItem(menu, under, \"RShare\", host.RaiseRShare);",
-            Source(Path.Combine("Explorer", "ExplorerHost.MenuItems.cs")));
+        string view = Source(Path.Combine("Explorer", "ExplorerHost.MenuItems.cs"));
+        Assert.Contains("const string RShareName = \"RShare\";", view);
+        Assert.Contains("if (host.GetSelectedPaths(1) is [var first] && PhoneServer.CanOffer(first)) AddItem(menu, under, RShareName, host.RaiseRShare);", view);
+        // Once: the entry the Store's copy adds to Windows' own menu is taken out first.
+        Assert.Contains("open = RemoveStoreRShare(menu, open);", view);
         Assert.Contains("Explorer.RShareChosen += () => Window?.OpenRShare();", Source("MainForm.Tabs.cs"));
     }
 

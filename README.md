@@ -332,11 +332,16 @@ To offer more, drop files and folders on the window, or select them and choose *
 replaces a file: a second *photo.jpg* becomes *photo (2).jpg*. Windows treats these files like downloads. One phone at a
 time can use a code; **New code** is for another one.
 
-It works from Windows' own File Explorer too: select the files there, right-click and choose **Send to › RShare**. On
-Windows 11, **Send to** is under **Show more options** (or hold `Shift` while you right-click). Windows passes a few
-hundred files at a time this way and does nothing at all with more: put those in a folder and send that. The installed
-version adds it by itself the first time it runs; **Settings › General › RShare in File Explorer** takes it out again, or
-adds it for a portable copy. The Microsoft Store version can't add it.
+It works from Windows' own File Explorer too: select the files there and right-click. Where **RShare** is then depends on
+the version you have; **Settings › General › RShare in File Explorer** takes it out again:
+
+- **The Microsoft Store version** has **RShare** in the menu Windows 11 opens first (the newest versions of Windows 11
+  collect what apps add there under **App extensions**). Windows allows that only to apps installed as a package, which
+  the version from GitHub isn't.
+- **The version from GitHub** has it under **Send to › RShare**; on Windows 11 that is under **Show more options** (or
+  hold `Shift` while you right-click). The installed version adds it by itself the first time it runs, a portable copy
+  when you turn the setting on. Windows passes a few hundred files at a time this way and does nothing at all with more:
+  put those in a folder and send that.
 
 The phone can reach this PC only while that window is open, and only over your own network; after 15 minutes in which no
 phone uses it, it stops by itself. Files go straight between the phone and the PC, not over the internet, and aren't
@@ -443,6 +448,8 @@ few things work differently there:
   GitHub version's Setup installed the **Rock Preview Service** for you on this PC, that service reads the drives for
   the Store version instead, with no prompts.
 - **Use instead of Windows File Explorer** isn't in it: the Store version leaves File Explorer as it is.
+- [**RShare**](#rshare-files-to-and-from-your-phone) is in the menu Windows 11 opens first when you right-click files in
+  File Explorer.
 - **Start when Windows starts** is off until you turn it on: Rock Preview offers it once when it first starts, and
   **Settings › General** has it. Task Manager's **Startup apps** can turn it off too. With it on, the hotkey works
   right after you sign in and the drives are caught up by the time you search.
@@ -544,7 +551,7 @@ RockPreview.exe [search text]        open with a search
 RockPreview.exe -path "D:\Projects"  open a folder
 RockPreview.exe -explorer [-path X]  a new tab in the window used last, like File Explorer (at X, or where it opens)
 RockPreview.exe /select,"D:\a.pdf"   open the item's folder with it selected (also -select <path>)
-RockPreview.exe -rshare "D:\a.pdf"    open RShare with these files on the phone's list (what Send to › RShare runs)
+RockPreview.exe -rshare "D:\a.pdf"   open RShare with these files on the phone's list (what Send to › RShare runs)
 RockPreview.exe -admin               restart elevated (instant NTFS index; does nothing in the Store version)
 RockPreview.exe -startup             start in the background
 RockPreview.exe -exit                close the running instance
@@ -557,7 +564,9 @@ rockpreview-cli content:invoice      search inside files too, from the text inde
 
 ## Build from source
 
-Requirements: Windows 10 or 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download).
+Requirements: Windows 10 or 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download). `build\Publish.ps1` also builds
+the Microsoft Store version's entry for File Explorer's menu, which needs the C++ build tools (Visual Studio's *Desktop
+development with C++*).
 
 ```powershell
 git clone https://github.com/RockySharaf/rock-preview.git
@@ -575,6 +584,7 @@ powershell -ExecutionPolicy Bypass -File build\Publish.ps1
 | `src/Anything.Preview` | The preview pane and renderers for every supported format, plus the thumbnail provider |
 | `src/Anything` | The Windows app: Explorer hosting, Windows 11 chrome, results list and thumbnails, setup |
 | `src/Anything.Cli` | `rockpreview-cli` |
+| `src/RShareMenu` | **RShare** in Windows 11's right-click menu, in the Microsoft Store version |
 | `tests/Anything.Tests` | Unit tests for indexing and search |
 
 ## Privacy

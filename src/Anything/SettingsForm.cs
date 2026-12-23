@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using Anything.Core;
 using Anything.Core.Indexing;
+using Anything.Core.Phone;
 using Anything.Core.Search;
 using Anything.Explorer;
 using Anything.Interop;
@@ -304,9 +305,11 @@ internal sealed partial class SettingsForm : Form
         cards.Add(Card("Open folders in tabs", store
             ? "A folder opened from the taskbar button's list, or a command line, opens as a new tab in the window you used last. Off: each opens in a new window."
             : "A folder opened from Windows, or Win+E, opens as a new tab in the window you used last. Off: each opens in a new window.", _openInTabs));
-        if (!store) // what the Store's copy puts in Windows' folders, Windows' menus don't see
-            cards.Add(Card("RShare in File Explorer",
-                "Select files there, right-click and choose Send to › RShare to get them on your phone. On Windows 11, Send to is under Show more options.", _sendTo));
+        // The Store's copy is in the menu itself, by its package (src/RShareMenu); what it puts in Windows' folders, Windows'
+        // menus don't see.
+        cards.Add(Card("RShare in File Explorer", store
+            ? "Select files there, right-click and choose RShare to get them on your phone."
+            : "Select files there, right-click and choose Send to › RShare to get them on your phone. On Windows 11, Send to is under Show more options.", _sendTo));
         cards.Add(SearchHistoryCard());
         if (!store)
         {
@@ -1080,7 +1083,7 @@ internal sealed partial class SettingsForm : Form
         _showTray.Checked = s.ShowTrayIcon;
         _replaceExplorer.Checked = s.UseInsteadOfExplorer;
         _openInTabs.Checked = s.OpenFoldersInTabs;
-        _sendTo.Checked = !StorePackage.IsInstalled && Environment.ProcessPath is { } program && SendToMenu.IsOn(program);
+        _sendTo.Checked = InExplorerMenu();
         _rememberSearches.Checked = s.RememberSearches;
         _checkUpdates.Checked = s.CheckForUpdates;
         _autoUpdate.Checked = s.AutoUpdate;
@@ -1269,19 +1272,29 @@ internal sealed partial class SettingsForm : Form
         if (s.Defaults != before) foreach (var w in _app.Windows) w.OnDefaultsChanged(before, s.Defaults);
     }
 
-    /// <summary>RShare in File Explorer's Send to menu: the menu itself is the setting, so the switch shows what became of it.</summary>
+    /// <summary>
+    /// RShare in File Explorer's menu, under Send to or, for the Store's copy, in the menu itself. The menu is the setting, so
+    /// the switch shows what became of it.
+    /// </summary>
     void SendToChanged()
     {
         if (_loading || Environment.ProcessPath is not { } program) return;
-        try { SendToMenu.Set(_sendTo.Checked, program); }
+        try
+        {
+            if (StorePackage.FamilyName is { } family) StoreMenu.Set(family, _sendTo.Checked);
+            else SendToMenu.Set(_sendTo.Checked, program);
+        }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "File Explorer's Send to menu couldn't be changed.\n\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "File Explorer's menu couldn't be changed.\n\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _loading = true;
-            _sendTo.Checked = SendToMenu.IsOn(program);
+            _sendTo.Checked = InExplorerMenu();
             _loading = false;
         }
     }
+
+    static bool InExplorerMenu() => StorePackage.FamilyName is { } family ? StoreMenu.IsOn(family)
+        : Environment.ProcessPath is { } program && SendToMenu.IsOn(program);
 
     /// <summary>The navigation pane's places or Quick access's frequent folders: saved, and every window's pane shows it.</summary>
     void NavPaneChanged()

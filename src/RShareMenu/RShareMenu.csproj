@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- RShare in the short right-click menu of Windows 11's File Explorer, for the Microsoft Store's copy: Windows takes
+       entries there only from an app with a package, and loads their library into a process of its own (dllhost.exe).
+       Compiled to machine code (Native AOT, by build/Publish.ps1), so a right-click never waits for .NET to start. An
+       ordinary build makes a plain .NET library of it, which the tests use. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>RShareMenu</AssemblyName>
+    <RootNamespace>RShareMenu</RootNamespace>
+    <AssemblyTitle>RShare in File Explorer's menu</AssemblyTitle>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <!-- Only when published for one kind of processor: an ordinary build then needs neither the compiler's package nor C++ tools. -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <StackTraceSupport>false</StackTraceSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+    <ControlFlowGuard>Guard</ControlFlowGuard>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Anything.Core\Anything.Core.csproj" />
+    <InternalsVisibleTo Include="Anything.Tests" />
+  </ItemGroup>
+
+</Project>

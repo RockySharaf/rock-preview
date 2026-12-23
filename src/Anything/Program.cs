@@ -50,6 +50,8 @@ static class Program
             Shortcuts.UseAppIdForThisProcess(); // one taskbar button for all windows, matching Rock Preview's shortcuts
         }
 
+        // From File Explorer's short menu (src/RShareMenu), the files for RShare come over the standard input.
+        args = Anything.Core.Phone.PhoneCommand.WithList(args, Console.OpenStandardInput);
         var cmd = CommandLine.Parse(args);
         string suffix = cmd.Demo ? ".Demo" : "";
 

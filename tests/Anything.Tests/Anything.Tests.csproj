@@ -25,6 +25,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Anything.Core\Anything.Core.csproj" />
     <ProjectReference Include="..\..\src\Anything.Preview\Anything.Preview.csproj" />
+    <ProjectReference Include="..\..\src\RShareMenu\RShareMenu.csproj" />
   </ItemGroup>
 
 </Project>

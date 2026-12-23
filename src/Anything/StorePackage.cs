@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
 
@@ -19,7 +18,7 @@ namespace Anything;
 internal static class StorePackage
 {
     /// <summary>The package's family name (Partner Center's Package Family Name), or null outside the Store's package.</summary>
-    public static string? FamilyName { get; } = ReadFamilyName();
+    public static string? FamilyName => Anything.Core.StorePackageName.Family;
 
     /// <summary>Running from the Store's package.</summary>
     public static bool IsInstalled => FamilyName is not null;
@@ -113,22 +112,4 @@ internal static class StorePackage
 
     /// <summary>Waits for Windows' answer on a pool thread (it never needs the UI thread, and the setting is applied at once).</summary>
     static T Wait<T>(Func<Task<T>> work) => Task.Run(work).GetAwaiter().GetResult();
-
-    static string? ReadFamilyName()
-    {
-        try
-        {
-            int length = 0;
-            // APPMODEL_ERROR_NO_PACKAGE (15700) outside a package; with a package, the length it needs.
-            if (GetCurrentPackageFamilyName(ref length, null) != ERROR_INSUFFICIENT_BUFFER) return null;
-            var name = new StringBuilder(length);
-            return GetCurrentPackageFamilyName(ref length, name) == 0 ? name.ToString() : null;
-        }
-        catch (Exception) { return null; }
-    }
-
-    const int ERROR_INSUFFICIENT_BUFFER = 122;
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetCurrentPackageFamilyName(ref int packageFamilyNameLength, StringBuilder? packageFamilyName);
 }

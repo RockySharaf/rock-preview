@@ -54,8 +54,9 @@ internal sealed partial class ExplorerHost
                 int open = Native.GetMenuDefaultItem(menu, 1, Native.GMDI_USEDISABLED);
                 if (open >= 0) // the background's menu and the column headers' have no default
                 {
+                    open = RemoveStoreRShare(menu, open);
                     int under = MenuOrder.MoveOpenWith(menu, open + 1) ? open + 2 : open + 1;
-                    if (host.GetSelectedPaths(1) is [var first] && PhoneServer.CanOffer(first)) AddItem(menu, under, "RShare", host.RaiseRShare);
+                    if (host.GetSelectedPaths(1) is [var first] && PhoneServer.CanOffer(first)) AddItem(menu, under, RShareName, host.RaiseRShare);
                     AddOpenInNewTab(menu, host);
                 }
                 CatchPrograms(menu, host);
@@ -72,6 +73,19 @@ internal sealed partial class ExplorerHost
                     EndItemsMenu(raise: false);
                 }
             }
+        }
+
+        const string RShareName = "RShare";
+
+        /// <summary>
+        /// The Store's copy has RShare in Windows' own menu for files (src/RShareMenu), so the view brings it along: it is
+        /// taken out here, where ours does the same without a second start of the program. Returns where the default item is then.
+        /// </summary>
+        static int RemoveStoreRShare(IntPtr menu, int open)
+        {
+            for (int i = GetMenuItemCount(menu) - 1; i >= 0; i--)
+                if (i != open && TextAt(menu, i).Replace("&", "") == RShareName && DeleteMenu(menu, (uint)i, MF_BYPOSITION) && i < open) open--;
+            return open;
         }
 
         void AddItem(IntPtr menu, int position, string text, Action run)
