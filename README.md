@@ -259,6 +259,7 @@ Like Windows 11 File Explorer, one window holds several folders and searches as 
 | Other | Archives (ZIP, 7z, RAR…), fonts, executables, certificates, and a hex view for anything else |
 
 Office and other installed shell preview handlers are hosted in place; embedded thumbnails are used where a format has one.
+While one loads a file you can go on working, and pick another file without waiting for it.
 When an Office program is busy (a hidden copy can wait on a message nobody sees), Rock Preview shows the file's text or
 a simpler view meanwhile, and the line under the preview says so, naming the program when it can. Hover that line for
 what to do: close that Office program (in Task Manager if none of its windows is open) and select the file again.

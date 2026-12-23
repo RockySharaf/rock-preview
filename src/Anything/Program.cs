@@ -135,7 +135,8 @@ static class Program
     /// program file for a minute (an update in that minute couldn't replace it). The app has nothing left to do at that
     /// point: pinned folders still being put in order are waited for, and so is the shell's work in the process (a copy,
     /// move or delete started in the folder view, or a delete or drop Rock Preview started, which would otherwise stop
-    /// mid-file).
+    /// mid-file). Another program that was still loading a file for a preview has a few seconds to put it away, or it
+    /// would stay behind, hidden.
     /// </summary>
     static void EndWithoutUnloading()
     {
@@ -143,6 +144,7 @@ static class Program
         // nowhere after the app has gone would look like a crash, and its window would keep the wait going).
         Volatile.Write(ref s_exiting, 1);
         Explorer.QuickAccessPins.WaitForMoves(TimeSpan.FromSeconds(30));
+        Anything.Preview.Interop.OutsideHandler.WaitForAll(10_000);
         ShellProcessReference.WaitForShellWork();
         TerminateProcess(GetCurrentProcess(), 0);
     }

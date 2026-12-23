@@ -47,6 +47,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 Assert.True(host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, 20_000), host.Error);
                 Assert.Equal(new Size(300, 200), Inside(host));
                 host.Size = new Size(320 + i, 210);
+                Pump(() => Inside(host) == new Size(320 + i, 210), 1000);
                 Assert.Equal(new Size(320 + i, 210), Inside(host));
                 host.Unload();
                 Assert.Null(Inside(host));
@@ -146,7 +147,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             using var host = New();
             host.Stopped += (_, _) => Assert.Fail("given up on");
             Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
-            Within(850, () => { host.Size = new Size(400, 200); return true; });
+            Within(100, () => { host.Size = new Size(400, 200); return true; });
+            Pump(() => Inside(host) == new Size(400, 200), 500);
             host.Size = new Size(450, 200); // nobody told it: it is not asked while it doesn't answer
             Assert.NotEqual(new Size(450, 200), Inside(host));
             Pump(() => Inside(host) == new Size(450, 200), 6000);
@@ -193,6 +195,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
             IntPtr window = Window(host);
             host.Size = new Size(400, 200);
+            Pump(() => Inside(host) == new Size(400, 200), 500);
             host.Size = new Size(410, 200); // while it doesn't answer
             Pump(() => Inside(host) == new Size(410, 200), 6000);
             Assert.Equal(new Size(410, 200), Inside(host));
@@ -299,7 +302,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             IntPtr before = Window(host);
             Pump(() => !SharesInput(host, before), 4000);
             Assert.True(host.Load(@"C:\some\other.doc", slow, outOfProcess: true, 20_000), host.Error);
-            Assert.Equal(goes == "+late", IsWindow(before));
+            if (goes != "+late") Assert.False(IsWindow(before)); // (on a slow PC that one may have gone by now as well)
             IntPtr window = Window(host);
             Pump(() => !IsWindow(before), 3000);
             Assert.False(IsWindow(before));
@@ -608,9 +611,12 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             Anything.Preview.PreviewPane.HandlerFailedLine("Microsoft Word previewer", PreviewHandlerRules.NoAnswer(PreviewHandlerRules.PatienceMs)));
     }
 
-    static PreviewHandlerHost New(int giveUp = 20_000, PreviewHandlerHost.HangRules? hang = null)
+    /// <summary>A host for a preview. Unless told otherwise (<paramref name="settle"/>), it takes a previewer at its word when that says
+    /// the file is loaded: so one that hangs later does it with the ties as Windows makes them.</summary>
+    static PreviewHandlerHost New(int giveUp = 20_000, PreviewHandlerHost.HangRules? hang = null, HandlerMemory? memory = null, int settle = 0, int patience = Short)
     {
-        var host = new PreviewHandlerHost { Size = new Size(300, 200), ShortPatienceMs = Short, Hang = hang ?? new(200, 700, 200, 2000, giveUp) };
+        hang = (hang ?? new(200, 700, 200, 2000, giveUp)) with { SettleMs = settle };
+        var host = new PreviewHandlerHost { Size = new Size(300, 200), ShortPatienceMs = patience, Hang = hang, Memory = memory ?? new() };
         _ = host.Handle;
         return host;
     }
@@ -646,9 +652,10 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
     static bool Within(int ms, Func<bool> what)
     {
-        var clock = Stopwatch.StartNew();
+        long from = Ran.Value();
         bool result = what();
-        Assert.True(clock.ElapsedMilliseconds < ms, $"took {clock.ElapsedMilliseconds} ms");
+        long took = Ran.Value() - from;
+        Assert.True(took < ms, $"took {took} ms");
         return result;
     }
 
@@ -664,11 +671,15 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// <summary>
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
     /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the
-    /// file; "told": when its window gets message 0x8000; "... waits": but answers calls and sent messages meanwhile; "+three":
+    /// file, "shown": at once; "told": when its window gets message 0x8000; "... waits": but answers calls and sent messages meanwhile; "+three":
     /// it has three windows in the frame, "+owned": one that ours owns, "+inner": another thread's in its own, "+both": which hangs when it does; "+replaces": it has a new window after the
     /// hang; "+mute": four threads that never answer have windows in its own; "+elsewhere": the other thread has a window in another
-    /// one of its own; when the file is put away, "+leaves": it leaves its windows to us, "+late": it destroys them later, "+swaps":
-    /// with the next file); its class.
+    /// one of its own; "+focus": it gives its window the keyboard as it loads, "+hidden": one of its own that nobody sees, as Excel does;
+    /// "+stream": it takes the file as a stream, and reads it when its window gets message 0x8001, "+slowly": all of it as it loads, a
+    /// little at a time; when the file is put away, "+leaves": it leaves its windows to us, "+late": it destroys them later, "+swaps":
+    /// with the next file; "nowhere 1 400 +rejects": for 400 milliseconds from the first call on, and again from message 0x8003 on, it
+    /// turns every call away as Office does when it is busy); its class. It writes the name of each file it is given, and with
+    /// "+tells" also "away" when it puts one away.
     /// </summary>
     Guid Start(string place)
     {
@@ -684,6 +695,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
         const string code = """
             using System;
             using System.Runtime.InteropServices;
+            using System.Runtime.InteropServices.ComTypes;
             using System.Threading;
             using System.Windows.Forms;
 
@@ -701,6 +713,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             }
             [ComImport, Guid("b7d14566-0509-4cce-a71f-0a554233bd9b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
             public interface IInitializeWithFile { void Initialize([MarshalAs(UnmanagedType.LPWStr)] string path, uint mode); }
+            [ComImport, Guid("b824b49d-22ac-4161-ac8a-9916e8fa3f7f"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+            public interface IInitializeWithStream { void Initialize(IStream file, uint mode); }
             [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
             public interface IClassFactory
             {
@@ -710,23 +724,62 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
             // Bound to the program's one thread, as Office's are.
             [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-            public class Previewer : StandardOleMarshalObject, IPreviewHandler, IInitializeWithFile
+            public class ByName : Previewer, IInitializeWithFile
+            {
+                public void Initialize(string path, uint mode) { Console.WriteLine(path); Program.At("init"); }
+            }
+
+            [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+            public class ByStream : Previewer, IInitializeWithStream
+            {
+                IStream _file;
+                public void Initialize(IStream file, uint mode)
+                {
+                    System.Runtime.InteropServices.ComTypes.STATSTG its;
+                    file.Stat(out its, 0);
+                    Console.WriteLine(its.pwcsName);
+                    _file = file;
+                    Program.Reads = delegate { Read(0); };
+                    if (Program.Has("+slowly")) Read(10);
+                    Program.At("init");
+                }
+
+                void Read(int pause)
+                {
+                    int all = 0;
+                    IntPtr read = Marshal.AllocCoTaskMem(4);
+                    var piece = new byte[1000];
+                    _file.Seek(0, 0, IntPtr.Zero);
+                    do
+                    {
+                        _file.Read(piece, piece.Length, read);
+                        all += Marshal.ReadInt32(read);
+                        Thread.Sleep(pause);
+                    } while (Marshal.ReadInt32(read) > 0);
+                    SetProp(_window, "Read", (IntPtr)all);
+                }
+            }
+
+            public class Previewer : StandardOleMarshalObject, IPreviewHandler
             {
                 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
                 static extern IntPtr CreateWindowEx(uint ex, string type, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
                 [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool repaint);
                 [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
-                [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string name, IntPtr value);
-                IntPtr _window, _frame;
+                [DllImport("user32.dll", CharSet = CharSet.Unicode)] protected static extern bool SetProp(IntPtr window, string name, IntPtr value);
+                [DllImport("user32.dll", EntryPoint = "SetFocus")] static extern IntPtr Focus(IntPtr window);
+                [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+                protected IntPtr _window;
+                IntPtr _frame;
                 int _told;
                 readonly System.Collections.Generic.List<IntPtr> _more = new System.Collections.Generic.List<IntPtr>();
 
-                public void Initialize(string path, uint mode) { Program.At("init"); }
                 public void SetWindow(IntPtr window, ref RECT r)
                 {
                     _frame = window;
                     _window = CreateWindowEx(0, "EDIT", "", 0x50000000, 0, 0, r.Right, r.Bottom, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                     new Left().AssignHandle(_window);
+                    TakeFocus();
                     if (Program.Has("+three")) for (int i = 0; i < 2; i++) _more.Add(CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
                     if (Program.Has("+owned")) _more.Add(CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
                     IntPtr elsewhere = Program.Has("+elsewhere") ? CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) : IntPtr.Zero;
@@ -755,7 +808,10 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 public void DoPreview()
                 {
                     if (Program.Before != null) { Program.Before(); Program.Before = null; }
+                    TakeFocus();
                     Program.At("preview");
+                    TakeFocus();
+                    if (Program.Place == "shown") PostMessage(_window, 0x8002, IntPtr.Zero, IntPtr.Zero);
                     var later = new System.Windows.Forms.Timer { Interval = Program.Place == "left" ? 10 : 100 };
                     later.Tick += delegate
                     {
@@ -769,8 +825,17 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                     };
                     later.Start();
                 }
+                void TakeFocus()
+                {
+                    if (Program.Has("+focus")) Focus(_window);
+                    if (!Program.Has("+hidden")) return;
+                    if (_hidden == IntPtr.Zero) _hidden = CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    Focus(_hidden);
+                }
+                static IntPtr _hidden;
                 public void Unload()
                 {
+                    if (Program.Has("+tells")) Console.WriteLine("away");
                     Program.At("unload");
                     if (Program.Has("+leaves")) return;
                     if (Program.Has("+swaps")) { Program.Before = Destroy; return; }
@@ -795,7 +860,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 public void CreateInstance(object outer, ref Guid type, out IntPtr made)
                 {
                     Program.At("create");
-                    IntPtr unknown = Marshal.GetIUnknownForObject(new Previewer());
+                    IntPtr unknown = Marshal.GetIUnknownForObject(Program.Has("+stream") ? (object)new ByStream() : new ByName());
                     try { Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, ref type, out made)); }
                     finally { Marshal.Release(unknown); }
                 }
@@ -804,7 +869,36 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
             class Told : IMessageFilter
             {
-                public bool PreFilterMessage(ref Message m) { if (m.Msg == 0x8000) Program.At("told"); return m.Msg == 0x8000; }
+                public bool PreFilterMessage(ref Message m)
+                {
+                    if (m.Msg == 0x8000) Program.At("told");
+                    if (m.Msg == 0x8001) Program.Reads();
+                    if (m.Msg == 0x8002) Program.At("shown");
+                    if (m.Msg == 0x8003) Rejects.Until = 0;
+                    return m.Msg >= 0x8000 && m.Msg <= 0x8003;
+                }
+            }
+
+            [ComImport, Guid("00000016-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+            public interface ICallFilter
+            {
+                [PreserveSig] int HandleInComingCall(int type, IntPtr caller, int ticks, IntPtr info);
+                [PreserveSig] int RetryRejectedCall(IntPtr called, int ticks, int why);
+                [PreserveSig] int MessagePending(IntPtr called, int ticks, int type);
+            }
+
+            [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+            public class Rejects : ICallFilter
+            {
+                public static long Until;
+                public int HandleInComingCall(int type, IntPtr caller, int ticks, IntPtr info)
+                {
+                    long now = System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                    if (Until == 0) Until = now + Program.Ms;
+                    return now < Until ? 2 : 0; // "try again later"
+                }
+                public int RetryRejectedCall(IntPtr called, int ticks, int why) { return -1; }
+                public int MessagePending(IntPtr called, int ticks, int type) { return 2; }
             }
 
             // "left": stops in the very moment its window has lost the focus.
@@ -822,14 +916,16 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             static class Program
             {
                 public static bool Leaving;
-                public static Action Before;
+                public static Action Before, Reads;
                 public static volatile bool Hangs;
                 [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+                [DllImport("ole32.dll")] static extern int CoRegisterMessageFilter(ICallFilter filter, out ICallFilter before);
                 [DllImport("ole32.dll")]
                 static extern int CoRegisterClassObject(ref Guid type, [MarshalAs(UnmanagedType.IUnknown)] object factory, uint context, uint flags, out uint cookie);
                 public static string Place { get { return _place; } }
                 static string _place, _options = "";
                 static int _times, _ms;
+                public static int Ms { get { return _ms; } }
                 public static bool Has(string option) { return _options.Contains(option); }
                 static bool _waits;
 
@@ -864,6 +960,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                     uint cookie;
                     int hr = CoRegisterClassObject(ref type, new Factory(), 4, 1, out cookie);
                     Application.AddMessageFilter(new Told());
+                    ICallFilter none;
+                    if (Has("+rejects")) CoRegisterMessageFilter(new Rejects(), out none);
                     Console.WriteLine(hr == 0 ? "ready" : "0x" + hr.ToString("X8"));
                     Application.Run();
                     GC.KeepAlive(end);

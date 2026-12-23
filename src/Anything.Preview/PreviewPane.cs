@@ -247,7 +247,7 @@ public sealed class PreviewPane : UserControl
         _cts = cts;
         CurrentPath = path;
         SetEmpty(false);
-        ResetContent();
+        ResetContent(goesOn: true);
         _name.Text = Path.GetFileName(path.TrimEnd('\\', '/')) is { Length: > 0 } n ? n : path;
         _sub.Text = "";
         _footer.Text = "";
@@ -311,7 +311,9 @@ public sealed class PreviewPane : UserControl
         return new Size(Math.Max(0, s.Width), Math.Max(0, s.Height));
     }
 
-    private void ResetContent()
+    /// <param name="goesOn">Another file follows. Then nobody waits until a previewer has put the last one away; otherwise that is
+    /// to be free afterwards.</param>
+    private void ResetContent(bool goesOn = false)
     {
         _loadingTimer.Stop();
         _loading.Visible = false;
@@ -325,7 +327,7 @@ public sealed class PreviewPane : UserControl
         _headLines = 0;
         _banner.Set(null, null, null);
         _mediaView?.Stop();
-        _handlerHost?.Unload();
+        _handlerHost?.Unload(wait: !goesOn);
         _imageView?.Clear();
         _infoView?.Clear();
         _textView?.SetText("");
@@ -433,7 +435,7 @@ public sealed class PreviewPane : UserControl
             {
                 string handler = HandlerName(r);
                 string? why = null; // why there is no such preview
-                // One that kept the window waiting before isn't started again, if Rock Preview can show the file itself
+                // One that was slow with it before isn't started again, if Rock Preview can show the file itself
                 // and the user didn't ask for it.
                 bool ownView = PreviewRenderer.PrefersTextForMatch(r.Path);
                 string? before = HandlerMemory.Session.WhyNot(r.HandlerClsid, r.Path);
@@ -449,16 +451,13 @@ public sealed class PreviewPane : UserControl
                         return h;
                     });
                     ShowView(host);
-                    host.Update();
-                    // The handler loads on this thread, which draws nothing until it is done: say so first.
+                    // In front from the start: whatever goes over the window of a program that is busy waits for that program.
                     _loading.Visible = true;
                     _loading.BringToFront();
-                    foreach (var label in new[] { _sub, _footer, _loading }) label.Update();
-                    var clock = System.Diagnostics.Stopwatch.StartNew();
-                    if (!host.Load(r.Path, r.HandlerClsid, r.HandlerOutOfProcess, patience)) why = host.Error ?? "failed";
-                    if (gen != _generation) { host.Unload(); return; }
-                    if (!host.Busy) HandlerMemory.Session.Note(r.HandlerClsid, r.Path, host.Started, why == null, clock.ElapsedMilliseconds);
-                    if (why == null) _loading.Visible = false;
+                    bool loaded = await host.LoadAsync(r.Path, r.HandlerClsid, r.HandlerOutOfProcess, patience);
+                    if (gen != _generation || IsDisposed) return; // the host may have another file by now
+                    if (loaded) _loading.Visible = false;
+                    else why = host.Error ?? "failed";
                 }
                 if (before != null || why != null)
                 {
@@ -514,7 +513,6 @@ public sealed class PreviewPane : UserControl
     private void HandlerStopped(PreviewHandlerHost host)
     {
         if (_active != host || _result is not { Kind: PreviewKind.HostedHandler } r || _cts is not { } cts) return;
-        HandlerMemory.Session.Note(r.HandlerClsid, r.Path, started: true, loaded: false, PreviewHandlerRules.PatienceMs);
         _ = ShowWithoutHandlerAsync(r, before: null, host.Error, host, _generation, cts.Token);
     }
 
@@ -586,7 +584,7 @@ public sealed class PreviewPane : UserControl
         if (_handlerLeftOut is { } left)
         {
             _banner.Set($"{left.Handler} {left.Why}, so a simpler view is shown", null, "Show original",
-                "Show the file's own preview anyway (this window may not answer for a while)");
+                "Show the file's own preview anyway (it may take a while)");
             return;
         }
         if (m == null) { _banner.Set(null, null, null); return; }

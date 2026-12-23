@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Drawing.Imaging;
 using System.IO.Compression;
 using System.Text;
+using Anything.Core;
+using Anything.Preview.Interop;
 using Anything.Tests.Content.Readers;
 
 namespace Anything.Tests.Content.Preview;
@@ -45,6 +47,14 @@ internal static class PreviewFixtures
         thread.Start();
         Assert.True(thread.Join(TimeSpan.FromSeconds(60)), "still busy after 60 seconds");
         if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+    }
+
+    /// <summary>Has a file loaded and does what the window does meanwhile; whether it shows.</summary>
+    public static bool Load(this PreviewHandlerHost host, string path, Guid previewer, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
+    {
+        var loads = host.LoadAsync(path, previewer, outOfProcess, patienceMs);
+        for (; !loads.IsCompleted; Thread.Sleep(1)) System.Windows.Forms.Application.DoEvents();
+        return loads.GetAwaiter().GetResult();
     }
 
     /// <summary>A zip whose parts are written straight into it (one of many megabytes takes no memory here).</summary>

@@ -56,6 +56,64 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("create", 6000)]
+    [InlineData("init", 6000)]
+    [InlineData("window", 6000)]
+    [InlineData("preview", 6000)]
+    [InlineData("init", 6000, " +hidden")]
+    [InlineData("preview", 6000, " +focus")]
+    [InlineData("preview", 6000, " +hidden")]
+    [InlineData("init", -1)] // never done
+    [InlineData("preview", -1)]
+    [InlineData("shown", 6000)] // still at it when it says it is done
+    [InlineData("shown", 6000, " +hidden")]
+    public void Real_clicks_and_keys_go_on_while_a_previewer_loads(string place, int ms, string takesKeyboard = "")
+    {
+        Guid slow = Start($"{place} 1 {ms}{takesKeyboard}");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            var load = s.Loads(slow, ms < 0 ? 6000 : 30_000);
+            foreach (char letter in "bcd") { s.Keeps(letter); Thread.Sleep(300); }
+            s.Goes(AtOnce, 'e');
+            s.ClickPreview(); // nobody takes this one yet
+            s.Goes(AtOnce, 'f');
+            s.Keeps('g');
+            Assert.Equal(place == "shown", load.IsCompleted);
+            Assert.Equal(ms > 0, load.GetAwaiter().GetResult());
+            s.Keeps('h');
+            if (ms > 0)
+            {
+                Assert.True(Until(s.Answers, 9000));
+                Thread.Sleep(1500); // tied by now, unless it would take the keyboard
+                s.Goes(AtOnce, 'i'); // the click from before may have given it to the previewer
+                s.TypeInPreview('y', pause: 300);
+            }
+            s.Goes(AtOnce, 'j');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("")]
+    [InlineData(" +focus")]
+    [InlineData(" +hidden")]
+    public void A_click_into_the_preview_gives_it_the_keyboard_as_soon_as_the_file_shows(string takesKeyboard)
+    {
+        Guid slow = Start("preview 1 2000" + takesKeyboard);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x', pause: 300);
+            s.Goes(AtOnce, 'b');
+            Thread.Sleep(1500);
+            s.Keeps('c');
+            s.TypeInPreview('y', pause: 300);
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
     [InlineData(2600)] // the click and the letter come before it hangs,
     [InlineData(2720)] // on either side of that,
     [InlineData(3000)] // or after
@@ -193,12 +251,12 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     /// <summary>Shows a window with a preview, a button and a text box, and does to it what a person does, from another thread.</summary>
-    static void Play(PreviewHandlerHost.HangRules hang, Action<Stage> what)
+    static void Play(PreviewHandlerHost.HangRules hang, Action<Stage> what, int settle = 0)
     {
         Exception? failure = null;
         OnWindowThread(() =>
         {
-            var stage = new Stage(hang);
+            var stage = new Stage(hang, settle);
             stage.Form.Shown += (_, _) => new Thread(() =>
             {
                 try
@@ -231,9 +289,9 @@ public sealed partial class PreviewHandlerHostTests
         public readonly Stopwatch Loaded = new();
         public int Stopped => Volatile.Read(ref _stopped);
 
-        public Stage(PreviewHandlerHost.HangRules hang)
+        public Stage(PreviewHandlerHost.HangRules hang, int settle)
         {
-            Host = New(hang: hang);
+            Host = New(hang: hang, settle: settle);
             Host.Location = new Point(10, 10);
             _button.Click += (_, _) => Interlocked.Increment(ref _pressed);
             _box.TextChanged += (_, _) => Volatile.Write(ref _text, _box.Text);
@@ -303,12 +361,23 @@ public sealed partial class PreviewHandlerHostTests
             return $"in our box \"{_box.Text}\"; our thread: {Of(ours)}; the previewer's: {Of(theirs)}; in front {(GetForegroundWindow() == Form.Handle ? "ours" : Tell(GetForegroundWindow()))}; at {Loaded.ElapsedMilliseconds}; stopped {Stopped} {Host.Error}; {fields}";
         });
 
-        public bool Load(Guid previewer, int patience = 15_000)
+        public bool Load(Guid previewer, int patience = 15_000) => Loads(previewer, patience).GetAwaiter().GetResult();
+
+        /// <summary>Has a file loaded and doesn't wait for it. (<see cref="Loaded"/> runs from its start until it shows, and anew from then on.)</summary>
+        public Task<bool> Loads(Guid previewer, int patience = 15_000)
         {
-            bool loaded = (bool)Form.Invoke(() => Host.Load(@"C:\some\file.doc", previewer, outOfProcess: true, patience));
+            _window = 0;
             Loaded.Restart();
-            _window = loaded ? Window(Host) : 0;
-            return loaded;
+            var loads = (Task<bool>)Form.Invoke(() => Host.LoadAsync(@"C:\some\file.doc", previewer, outOfProcess: true, patience));
+            return Ends();
+
+            async Task<bool> Ends()
+            {
+                bool loaded = await loads.ConfigureAwait(false);
+                if (loaded) _window = Window(Host);
+                Loaded.Restart();
+                return loaded;
+            }
         }
 
         /// <summary>Clicks the button until it was pressed; for how long.</summary>
@@ -343,11 +412,11 @@ public sealed partial class PreviewHandlerHostTests
             PressMouse();
         }
 
-        /// <summary>Types a letter into the box; how long it took to get there.</summary>
-        public long Type(char letter)
+        /// <summary>Types a letter into the box; how long it took to get there. Without the click only if the keyboard is there already.</summary>
+        public long Type(char letter, bool click = true)
         {
             var clock = Stopwatch.StartNew();
-            Click(_atBox);
+            if (click) Click(_atBox);
             Thread.Sleep(50);
             Step();
             Key(letter);
@@ -355,6 +424,9 @@ public sealed partial class PreviewHandlerHostTests
             Said.Append($"typed {clock.ElapsedMilliseconds} ms; ");
             return clock.ElapsedMilliseconds;
         }
+
+        /// <summary>The keyboard is in the box, and a letter gets there at once.</summary>
+        public void Keeps(char letter) => Assert.True(Type(letter, click: false) < AtOnce, $"{Said}{Focus()}");
 
         public void Goes(int withinMs, char letter, int againEvery = int.MaxValue) =>
             Assert.True(Press(againEvery) < withinMs & Type(letter) < Math.Max(withinMs, AtOnce), $"{Said}{Focus()}");

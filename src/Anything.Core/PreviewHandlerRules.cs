@@ -26,7 +26,7 @@ public static class PreviewHandlerRules
     /// <summary>RPC_E_CALL_CANCELED: Rock Preview stopped waiting for the handler's program.</summary>
     public const int CallCanceled = unchecked((int)0x80010002);
 
-    /// <summary>How long a previewer in a process of its own may take to show a file. The window waits meanwhile.</summary>
+    /// <summary>How long a previewer in a process of its own may take to show a file. The window goes on meanwhile.</summary>
     public const int PatienceMs = 15_000, LongPatienceMs = 60_000;
 
     /// <summary>How long one may take to follow the pane's size, or to put a file away.</summary>
