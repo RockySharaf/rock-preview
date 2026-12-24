@@ -247,19 +247,18 @@ public sealed class RtfObjectTests
     [Fact]
     public void A_book_in_a_right_to_left_script_does_not_stop_the_window()
     {
-        // RichEdit takes about 9 ms for a thousand of these letters, and again at every change of width: a million of them
-        // kept the window waiting for half a minute.
+        // RichEdit takes about 9 ms to lay out a thousand of these letters in one paragraph: with a million of them the window
+        // waited for half a minute.
         string word = string.Concat("שלום".Select(c => $@"\u{(int)c}?"));
         string rtf = @"{\rtf1\ansi\rtlpar\rtlch first " + Many(i => $"{word}{i} ", 6_000_000) + @"last\par}";
         PreviewFixtures.OnWindowThread(() =>
         {
             var clock = System.Diagnostics.Stopwatch.StartNew();
             using var view = Show(rtf);
-            Assert.InRange(clock.ElapsedMilliseconds, 0, 15_000); // about 1.5 s on a fast PC
-            Assert.True(view.CutShort);
-            Assert.StartsWith("first שלום0 שלום1 שלום2", view.Text);
-            Assert.DoesNotContain("last", view.Text);
-            Assert.InRange(view.TextLength, 5_000, 500_000);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 15_000); // under 1 s on a fast PC
+            string text = view.Text;
+            Assert.StartsWith("first שלום0 שלום1 שלום2", text);
+            Assert.NotEqual(view.CutShort, text.TrimEnd().EndsWith(" last")); // a fast PC shows all of it
         });
     }
 
