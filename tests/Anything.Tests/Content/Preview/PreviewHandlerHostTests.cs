@@ -822,7 +822,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
     /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the file,
     /// "shown": at once; "loses": as its window hears that it loses the keyboard (it counts that in "Lost"), "left": right after that; "told": when its window gets message 0x8000; "click": in the middle of a click in there, with "+shy" none
-    /// activates its window; "... waits": but answers calls and sent messages meanwhile; "+three": it has three windows in the frame,
+    /// activates its window; "wheel": at a turn of the mouse wheel over it; "... waits": but answers calls and sent messages meanwhile; "+three": it has three windows in the frame,
     /// "+owned": one that ours owns and that can be seen, "+tip": one that can't, "+inner": another thread's in its own, "+both": which
     /// hangs when it does; "+replaces": it has a new window after the hang; "+mute": four threads that never answer have windows in its
     /// own; "+elsewhere": the other thread has a window in another one of its own; "+focus": it gives its windows the keyboard as it loads,
@@ -1151,6 +1151,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                     if (m.Msg == 8) { SetProp(m.HWnd, "Lost", (IntPtr)(++_lost)); Program.At("loses"); } // WM_KILLFOCUS
                     if (m.Msg == 2) Program.At("destroy");
                     if (m.Msg == 0x21) Program.At("click"); // WM_MOUSEACTIVATE
+                    if (m.Msg == 0x20A) Program.At("wheel"); // WM_MOUSEWHEEL
                     if (m.Msg == 0x21 && Program.Has("+shy")) { m.Result = (IntPtr)3; return; } // MA_NOACTIVATE
                     base.WndProc(ref m);
                     if (m.Msg != 8 || Program.Place != "left") return;

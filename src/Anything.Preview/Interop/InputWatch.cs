@@ -60,16 +60,38 @@ internal sealed class InputWatch : IMessageFilter
         };
         if (button == 0 && m.Msg is not (WM_KEYDOWN or WM_SYSKEYDOWN or WM_HOTKEY)) return false;
         int changes = Volatile.Read(ref s_changes); // what they change now is for the next click: this one Windows has counted already
+        int time = GetMessageTime(), key = button switch { WM_LBUTTONDOWN => VK_LBUTTON, WM_RBUTTONDOWN => VK_RBUTTON, WM_MBUTTONDOWN => VK_MBUTTON, _ => 0 };
+        bool held = key != 0 && GetKeyState(key) < 0; // not if the message is only posted
         if (_ties.Count > 0)
             foreach (var tie in _ties.ToArray()) tie.Before(click: button != 0, hotkey: m.Msg == WM_HOTKEY);
-        return button != 0 && Counts(m, button, changes);
+        if (held && changes != Volatile.Read(ref s_changes)) Release(m, button, key);
+        return button != 0 && Counts(m, button, changes, time);
+    }
+
+    /// <summary>
+    /// A click that some program makes for the user, by voice say, is over as soon as it begins: its release is there already. If the mouse
+    /// was put here only just before, Windows still counts both for the preview's program. Cut off from us now, that one gets the release,
+    /// and what was clicked here would stay pressed and take the next click, too. So it is made up for.
+    /// </summary>
+    private static void Release(in Message m, int button, int key)
+    {
+        int its = key != VK_MBUTTON && SystemInformation.MouseButtonsSwapped ? VK_LBUTTON + VK_RBUTTON - key : key;
+        if (GetAsyncKeyState(its) < 0) return; // it comes later
+        if (PeekMessageW(out _, 0, button + 1, button + 1, PM_QS_INPUT)) return; // or is ours (what GetQueueStatus says is still from before)
+        var keys = new byte[256];
+        if (GetKeyboardState(keys))
+        {
+            keys[key] &= 0x7F;
+            SetKeyboardState(keys);
+        }
+        PostMessageW(m.HWnd, button + 1, m.WParam & ~(key == VK_MBUTTON ? MK_MBUTTON : key), m.LParam);
     }
 
     /// <summary>True: Windows had counted it wrong, and the window has been given what it should have been.</summary>
-    private bool Counts(in Message m, int button, int changes)
+    private bool Counts(in Message m, int button, int changes, int time)
     {
         var (last, size) = (_last, SystemInformation.DoubleClickSize);
-        int time = GetMessageTime(), at = unchecked((int)m.LParam);
+        int at = unchecked((int)m.LParam);
         bool ours = (last.Ours || last.Changes != changes) && last.Nth > 0 && (last.Window, last.Button) == (m.HWnd, button) &&
             time - last.Time <= SystemInformation.DoubleClickTime &&
             Math.Abs((short)at - (short)last.At) <= size.Width / 2 && Math.Abs((at >> 16) - (last.At >> 16)) <= size.Height / 2;
@@ -84,8 +106,16 @@ internal sealed class InputWatch : IMessageFilter
 
     private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
     private const int DBLCLK = 2, GCL_STYLE = -26, CS_DBLCLKS = 8; // the first: from what tells of a click to what does of a second one
+    private const uint PM_QS_INPUT = 0x4070000;
+    private const int VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, MK_MBUTTON = 0x10; // (MK_ is the same for the first two)
 
     [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out MSG message, IntPtr window, int first, int last, uint what);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] keys);
+    [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] keys);
     [DllImport("user32.dll")] private static extern int GetMessageTime();
     [DllImport("user32.dll")] private static extern IntPtr GetClassLongPtrW(IntPtr window, int what);
 }

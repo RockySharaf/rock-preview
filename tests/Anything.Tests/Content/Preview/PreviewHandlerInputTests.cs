@@ -28,7 +28,7 @@ public sealed class ScreenFactAttribute : FactAttribute
 /// </summary>
 public sealed partial class PreviewHandlerHostTests
 {
-    const int AtOnce = 1500;
+    const int AtOnce = 1500, Soon = 600;
 
     [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("nowhere")]
@@ -353,6 +353,67 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("click 2 4000", true)]
+    [InlineData("click 1 4000", false)]
+    [InlineData("wheel 1 4000", true)]
+    [InlineData("wheel 1 4000", false)]
+    public void Clicks_and_keys_go_on_soon_beside_a_previewer_that_hangs_at_a_click_or_the_wheel(string place, bool withTheKeyboard)
+    {
+        Guid slow = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.PassOverPreview(1500); // tied by now: one line for all clicks and keys
+            if (withTheKeyboard) s.TypeInPreview('x', pause: 600);
+            if (place[0] == 'c') s.ClickPreview();
+            else s.TurnWheelOverPreview();
+            if (!withTheKeyboard) Assert.True(s.Type('b', click: false) < Soon, $"{s.Said}{s.Focus()}");
+            s.Goes(Soon, 'c');
+            s.Goes(AtOnce, 'd');
+            Assert.True(Until(s.Answers, 9000));
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'e');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("click 2 300")]
+    [InlineData("click 2 1500")]
+    public void A_tap_beside_a_previewer_that_is_busy_with_a_click_is_a_whole_click(string place)
+    {
+        Guid slow = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x', pause: 600);
+            s.ClickPreview();
+            Assert.True(s.Tap() < 4000, $"{s.Said}{s.Focus()}");
+            s.Goes(AtOnce, 'b');
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'c');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenFact, Trait("Needs", "screen")]
+    public void A_previewer_that_was_busy_has_the_keyboard_after_a_click_beside_it_that_takes_none()
+    {
+        Guid slow = Start("click 2 1500");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x', pause: 600);
+            s.ClickPreview();
+            s.ClickLabel();
+            Assert.True(Until(s.Answers, 5000));
+            s.TypeInPreview('y', click: false, pause: 600);
+            s.Goes(AtOnce, 'b');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("nowhere +shy", true)]        // no click activates its window
     [InlineData("click 1 5000", false)]       // it hangs in the middle of it
     [InlineData("told 1 6000", false)]        // it hangs already
@@ -606,7 +667,7 @@ public sealed partial class PreviewHandlerHostTests
                 string Name(nint w) => w == 0 ? "none" : w == Form.Handle ? "ours" : w == _box.Handle ? "the box" : w == Host.Handle ? "the pane" : w == _window ? "the previewer" : GetWindowThreadProcessId(w, 0) == theirs ? "another of the previewer's" : "another";
                 return $"active {Name(info.Active)}, focus {Name(info.Focus)}";
             }
-            object? tie = typeof(PreviewHandlerHost).GetField("_tie", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(Host);
+            var tie = Host.Tie();
             string fields = tie == null ? "no tie" : string.Join(", ", tie.GetType().GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
                 .Select(f => f.GetValue(tie) is System.Collections.ICollection c ? $"{f.Name} {c.Count}" : $"{f.Name} {f.GetValue(tie)}"));
             return $"in our box \"{_box.Text}\"; our thread: {Of(ours)}; the previewer's: {Of(theirs)}; in front {(GetForegroundWindow() == Form.Handle ? "ours" : Tell(GetForegroundWindow()))}; at {Loaded.ElapsedMilliseconds}; stopped {Stopped} {Host.Error}; {fields}";
@@ -642,6 +703,18 @@ public sealed partial class PreviewHandlerHostTests
                 else if (moves && clock.ElapsedMilliseconds > 500) mouse_event(1, (uint)(clock.ElapsedMilliseconds / 10 % 2 == 0 ? 1 : -1), 0, 0, 0);
             }
             Said.Append($"pressed {clock.ElapsedMilliseconds} ms, ");
+            return clock.ElapsedMilliseconds;
+        }
+
+        /// <summary>The mouse is put on the button, and the click comes with it, as some programs do it for the user; how long until it was pressed.</summary>
+        public long Tap()
+        {
+            int before = Volatile.Read(ref _pressed);
+            var clock = Stopwatch.StartNew();
+            SetCursorPos(_atButton.X, _atButton.Y);
+            PressMouse();
+            Until(() => Volatile.Read(ref _pressed) != before, 15_000);
+            Said.Append($"tapped {clock.ElapsedMilliseconds} ms, ");
             return clock.ElapsedMilliseconds;
         }
 
@@ -683,6 +756,13 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(Press(againEvery) < withinMs & Type(letter) < Math.Max(withinMs, AtOnce), $"{Said}{Focus()}");
 
         public void ClickPreview() => Click(_atPreview);
+
+        public void TurnWheelOverPreview()
+        {
+            Move(_atPreview);
+            mouse_event(0x800, 0, 0, unchecked((uint)-120), 0);
+            Thread.Sleep(100);
+        }
 
         public void ClickLabel() => Click(_atLabel);
 
@@ -792,9 +872,11 @@ public sealed partial class PreviewHandlerHostTests
         PressMouse();
     }
 
+    /// <summary>As a real mouse goes there. (Of one that SetCursorPos has put there Windows may know only later, and take a click for one at the old place.)</summary>
     static void Move(Point to)
     {
-        SetCursorPos(to.X, to.Y);
+        var screen = Screen.PrimaryScreen!.Bounds;
+        mouse_event(0x8001, (uint)((to.X * 65536 + screen.Width / 2) / screen.Width), (uint)((to.Y * 65536 + screen.Height / 2) / screen.Height), 0, 0);
         Thread.Sleep(30);
     }
 

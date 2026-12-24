@@ -883,6 +883,25 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [Fact]
+    public void One_that_is_busy_for_a_moment_as_the_user_goes_on_has_put_the_file_away_all_the_same_when_that_is_to_be_free()
+    {
+        Guid busy = Start("told 1 1200");
+        OnWindowThread(() =>
+        {
+            using var host = New(hang: new(AnswerMs: 800, GiveUpMs: 20_000), patience: 3000);
+            Assert.True(host.Load(File1, busy, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => false, 1000);
+            PostMessageW(window, 0x8000, 0, 0);
+            Pump(() => !InputTie.Answers(window, 50), 2000);
+            host.Tie()!.Unanswered(50); // the user has clicked beside it
+            host.Unload();
+            OutsideHandler.WaitUntilFree(file => file == File1);
+            Assert.False(IsWindow(window));
+        });
+    }
+
+    [Fact]
     public void What_one_file_leaves_in_the_window_is_gone_before_the_program_has_the_next()
     {
         Guid previewer = Start("destroy 1 500 waits +leaves");
