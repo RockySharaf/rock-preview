@@ -42,6 +42,10 @@ internal static class PreviewFixtures
                 test();
             }
             catch (Exception e) { failure = e; }
+            // Whatever is cut between a previewer and this thread's windows ends with them. A later thread may get the same number.
+            uint its = InputTie.GetCurrentThreadId();
+            lock (InputTie.Untied)
+                foreach (var tie in InputTie.Untied.Keys.Where(tie => tie.With == its).ToList()) InputTie.Untied.Remove(tie);
         });
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();

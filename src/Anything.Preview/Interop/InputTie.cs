@@ -192,8 +192,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         lock (_gate)
         {
             (_loading, _settling, _wellMs, _well) = (false, true, settleMs, Environment.TickCount64);
-            var programs = Inside(_frame, _ours).ConvertAll(ThreadOf);
-            lock (Untied) _cut.UnionWith(Untied.Keys.Where(tie => programs.Contains(tie.Thread))); // from a hang before, too
+            Share(Inside(_frame, _ours).ConvertAll(ThreadOf)); // from a hang before, too
             if (!answer) _silentSince = _noticed = _well;
             _ask.Change(10, System.Threading.Timeout.Infinite);
         }
@@ -389,8 +388,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             if (_cut.Count == 0) // another pane may have cut it, and waits for this in its own window
                 lock (Untied)
-                    if (Untied.Count > 0 && Inside(_frame, _ours).ConvertAll(ThreadOf) is var programs)
-                        _cut.UnionWith(Untied.Keys.Where(tie => programs.Contains(tie.Thread)));
+                    if (Untied.Count > 0) Share(Inside(_frame, _ours).ConvertAll(ThreadOf));
             if (_cut.Count == 0) return false;
             _held = false;
             if (click && UnderTheMouse() is var there && (there != 0 || !_beside)) (_clicked, _clickedIn, _touched) = (Environment.TickCount64, there, true);
@@ -443,6 +441,15 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         lock (Untied)
             if (_own.Programs() is var programs && !programs.Any(program => Untied.ContainsKey((program, _ours))))
                 foreach (uint program in programs) Cut(program, _ours, atRest: true);
+    }
+
+    /// <summary>
+    /// What another pane has cut between these programs, or between one of them and us, is this one's business as well. (Not what is cut
+    /// between one of them and somebody whose windows are elsewhere.)
+    /// </summary>
+    private void Share(List<uint> programs)
+    {
+        lock (Untied) _cut.UnionWith(Untied.Keys.Where(tie => programs.Contains(tie.Thread) && (tie.With == _ours || programs.Contains(tie.With))));
     }
 
     /// <summary>A pane that has gone may have left something cut that has a window in this one as well.</summary>

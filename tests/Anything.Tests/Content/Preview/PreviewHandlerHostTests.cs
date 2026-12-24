@@ -417,10 +417,32 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
         });
     }
 
+    [Fact]
+    public void What_is_cut_between_a_previewer_and_a_program_elsewhere_does_not_keep_the_keyboard_from_it()
+    {
+        Guid slow = Start("later 12 2500");
+        uint its = (uint)_programs[^1].Threads.Cast<ProcessThread>().MinBy(thread => thread.StartTime)!.Id;
+        OnWindowThread(() =>
+        {
+            // By another pane, which has the previewer's window inside a third program's, as with Office, and still loads its file.
+            using var elsewhere = new InputTie(0, 100_000, 100_000, loading: true);
+            lock (InputTie.Untied) InputTie.Untied[(its, 4)] = [elsewhere];
+            try
+            {
+                using var host = New();
+                Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+                Assert.Equal(its, ThreadOf(Window(host)));
+                ComesBack(Window(host), () => { });
+            }
+            finally { lock (InputTie.Untied) InputTie.Untied.Remove((its, 4)); }
+        });
+    }
+
     /// <summary>Gives a window the keyboard and waits until it was taken from it and given back.</summary>
     static void ComesBack(IntPtr window, Action meanwhile)
     {
-        SetFocus(window);
+        // A program may wait two seconds for Windows' text input the first time, on a desktop without its program (ctfmon).
+        Pump(() => { SetFocus(window); return GetFocus() == window; }, 5000);
         Assert.Equal(window, GetFocus());
         bool taken = false;
         Pump(() =>
