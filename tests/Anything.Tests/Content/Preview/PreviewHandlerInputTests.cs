@@ -5,6 +5,8 @@ using System.Text;
 using System.Windows.Forms;
 using Anything.Preview.Interop;
 using Xunit;
+using Xunit.Abstractions;
+using Xunit.Sdk;
 using static Anything.Tests.Content.Preview.PreviewFixtures;
 
 namespace Anything.Tests.Content.Preview;
@@ -23,9 +25,21 @@ public sealed class ScreenFactAttribute : FactAttribute
 }
 
 /// <summary>
+/// What needs a finger comes last. Once there was one, a program asks Windows' touch keyboard whenever a text box of its takes the focus,
+/// and while it waits for the answer, Windows throws away a click or a key of its now and then: the release of the click that gave it the
+/// focus, say. Such a box takes no more letters until the next click.
+/// </summary>
+public sealed class FingersLast(IMessageSink told) : ITestCaseOrderer
+{
+    public IEnumerable<T> OrderTestCases<T>(IEnumerable<T> cases) where T : ITestCase =>
+        new DefaultTestCaseOrderer(told).OrderTestCases(cases).OrderBy(x => x.DisplayName.Contains("finger: True"));
+}
+
+/// <summary>
 /// Windows ties the mouse and the keyboard of a window to those of a program with a window in it. Before that was seen to
 /// (InputTie), a click beside a previewer that hangs waited nine seconds, or for as long as it hung (measured on GitHub).
 /// </summary>
+[TestCaseOrderer("Anything.Tests.Content.Preview.FingersLast", "Anything.Tests")]
 public sealed partial class PreviewHandlerHostTests
 {
     const int AtOnce = 1500, Soon = 600;
