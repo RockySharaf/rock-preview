@@ -611,7 +611,12 @@ internal sealed class PreviewHandlerHost : Control
     {
         // Windows passes these up from a window in the frame as its program takes a click or a move of the mouse.
         bool click = m.Msg == WM_MOUSEACTIVATE || m.Msg == WM_PARENTNOTIFY && (ushort)m.WParam >= WM_MOUSEFIRST;
-        if ((click || m.Msg == WM_SETCURSOR) && InSendMessage() && _tie is { } tie && tie.Takes(click)) _watch.Interval = 50;
+        if ((click || m.Msg == WM_SETCURSOR) && InSendMessage() && _tie is { } tie && tie.Takes(click))
+        {
+            bool runs = _watch.Enabled;
+            if (click) _watch.Stop(); // counted from now, however soon it was to be
+            (_watch.Interval, _watch.Enabled) = (50, runs);
+        }
         base.WndProc(ref m);
     }
 

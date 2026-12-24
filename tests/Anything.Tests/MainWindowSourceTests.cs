@@ -100,6 +100,14 @@ public sealed class MainWindowSourceTests
     }
 
     [Fact]
+    public void The_previews_hear_which_program_takes_the_keyboard_from_the_window()
+    {
+        // Windows tells only the window that stands by itself. Before all else, as what follows may keep a message to itself.
+        string told = Method(Source("MainForm.Browse.cs"), "protected override void WndProc(ref Message m)");
+        Assert.Matches(@"^[^{]*\{\s*Anything\.Preview\.Interop\.InputTie\.Hear\(m\);", told);
+    }
+
+    [Fact]
     public void Results_marked_out_of_date_are_searched_again_once_they_show_and_not_before()
     {
         string browse = Source("MainForm.Browse.cs");

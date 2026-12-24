@@ -211,6 +211,89 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(0)] // as with a tap
+    [InlineData(20)]
+    [InlineData(50)]
+    public void A_click_gives_a_previewer_the_keyboard_however_soon_after_the_mouse_has_come(int ms)
+    {
+        Guid good = Start("nowhere");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            for (char letter = 'a'; letter < 'd'; letter++)
+            {
+                s.Goes(AtOnce, letter);
+                Assert.True(s.Load(good));
+                Thread.Sleep(800); // the user hasn't come yet, so nothing is tied
+                s.ComeAndClick(ms);
+                s.TypeInPreview((char)(letter + 10), click: false, pause: 300);
+            }
+            s.Goes(AtOnce, 'd');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
+    }
+
+    [ScreenFact, Trait("Needs", "screen")]
+    public void A_previewer_that_takes_a_while_over_a_click_has_the_keyboard_after_it()
+    {
+        Guid slow = Start("click 1 400 waits"); // it answers meanwhile, so nothing but the click itself is in the way
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.TypeInPreview('x', pause: 900);
+            s.Goes(AtOnce, 'b');
+            s.TypeInPreview('y');
+            s.Goes(AtOnce, 'c');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("nowhere +shy", true)]        // no click activates its window
+    [InlineData("click 1 5000", false)]       // it hangs in the middle of it
+    [InlineData("told 1 6000", false)]        // it hangs already
+    [InlineData("told 1 6000 waits", false)]  // it does, and answers all the same
+    public void The_keyboard_is_nowhere_for_a_moment_only_after_a_click_into_a_previewer(string place, bool gets)
+    {
+        Guid previewer = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(previewer));
+            if (place.StartsWith("told")) s.HangsAtStep = 1;
+            s.ClickPreview();
+            Thread.Sleep(500);
+            Assert.True(Until(s.InFront, 3000), s.Focus());
+            if (gets) s.TypeInPreview('x', click: false);
+            else s.Keeps('b');
+            s.Goes(AtOnce, 'c');
+            Assert.Equal(0, s.Stopped);
+        }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(0)]
+    [InlineData(1200)]
+    public void Another_program_comes_to_the_front_however_long_it_takes(int after)
+    {
+        Guid good = Start("nowhere");
+        var other = Process.Start(new ProcessStartInfo(Program.Value, "window told 1 2500") { UseShellExecute = false })!;
+        _programs.Add(other);
+        Assert.True(Until(() => { other.Refresh(); return other.MainWindowHandle != 0; }, 10_000));
+        nint window = other.MainWindowHandle;
+        Play(new(), s =>
+        {
+            s.LeaveMouseOnPreview();
+            Assert.True(s.Load(good));
+            Thread.Sleep(after);
+            PostMessageW(window, 0x8000, 0, 0);
+            Thread.Sleep(50);
+            Assert.True(SetForegroundWindow(window)); // as with Alt+Tab
+            Thread.Sleep(4000);
+            Assert.True(GetForegroundWindow() == window, s.Focus());
+            s.Goes(AtOnce, 'b');
+        }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("preview 1 2000 +asks +loudly")] // while it loads
     [InlineData("shown 1 2000 +asks +loudly")]   // right after the file shows
     [InlineData("later 25 2000 +asks +loudly")]
@@ -307,6 +390,16 @@ public sealed partial class PreviewHandlerHostTests
         if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
 
+    /// <summary>A window with a preview, as the main one is.</summary>
+    sealed class Around : Form
+    {
+        protected override void WndProc(ref Message m)
+        {
+            InputTie.Hear(m);
+            base.WndProc(ref m);
+        }
+    }
+
     sealed class Stage
     {
         readonly TextBox _box = new() { Bounds = new Rectangle(400, 40, 200, 30) };
@@ -316,7 +409,7 @@ public sealed partial class PreviewHandlerHostTests
         int _pressed, _stopped;
         string _text = "";
 
-        public readonly Form Form = new() { TopMost = true, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(150, 150, 700, 400) };
+        public readonly Form Form = new Around() { TopMost = true, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(150, 150, 700, 400) };
         public readonly PreviewHandlerHost Host;
         public readonly StringBuilder Said = new();
         public readonly Stopwatch Loaded = new();
@@ -466,6 +559,15 @@ public sealed partial class PreviewHandlerHostTests
 
         public void ClickPreview() => Click(_atPreview);
 
+        public void ComeAndClick(int ms)
+        {
+            SetCursorPos(_atPreview.X, _atPreview.Y);
+            Thread.Sleep(ms);
+            PressMouse();
+        }
+
+        public void LeaveMouseOnPreview() => Move(_atPreview);
+
         /// <summary>The mouse comes to the preview, stays there for a moment and goes back, without a click.</summary>
         public void PassOverPreview(int ms)
         {
@@ -475,6 +577,8 @@ public sealed partial class PreviewHandlerHostTests
         }
 
         public bool Answers() => InputTie.Answers(_window, 100);
+
+        public bool InFront() => GetForegroundWindow() == GetAncestor(_window, 2);
 
         /// <summary>Its program is tied to the window within a tenth of a second or so after the mouse has come.</summary>
         public void TypeInPreview(char letter, bool click = true, int pause = 200)

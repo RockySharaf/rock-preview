@@ -712,22 +712,24 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
     /// <summary>
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
-    /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the
-    /// file, "shown": at once; "told": when its window gets message 0x8000; "... waits": but answers calls and sent messages meanwhile; "+three":
-    /// it has three windows in the frame, "+owned": one that ours owns and that can be seen, "+tip": one that can't, "+inner": another thread's in its own, "+both": which hangs when it does; "+replaces": it has a new window after the
-    /// hang; "+mute": four threads that never answer have windows in its own; "+elsewhere": the other thread has a window in another
-    /// one of its own; "+focus": it gives its windows the keyboard as it loads, "+hidden": one of its own that nobody sees, as Excel does;
-    /// "+stream": it takes the file as a stream, and reads it when its window gets message 0x8001, "+slowly": all of it as it loads, a
-    /// little at a time; when the file is put away, "+leaves": it leaves its windows to us, "+late": it destroys them later, "+swaps":
-    /// with the next file; "nowhere 1 400 +rejects": for 400 milliseconds from the first call on, and again from message 0x8003 on (or for as
-    /// long as that says), it turns every call away as Office does when it is busy; "made": it stops right after its object was made, "destroy": as its window
-    /// goes; "+asks": instead of stopping it asks a question, out of sight, which takes itself for answered in the end, "+loudly": one that
-    /// wants the keyboard, "+small": one with a small title bar, "+early": in a window it has had all the time, "+ends": and the program ends with that; "+takes": it gives its window
-    /// the keyboard when that gets message 0x8005; "+seizes": it gives its window the keyboard ten times a second once the file shows; "+afterwards": it puts its
-    /// window into ours only a second after that; "+beside": another of its threads has a window called "beside" that ours owns,
-    /// and stops at the place "beside";
-    /// "+holds": it has the file open until it puts it away); its class. It writes the name of each file it is given, with "+tells" also
-    /// "away" when it puts one away, and with "+counts" "free" when nobody has its object any more.
+    /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the file,
+    /// "shown": at once; "told": when its window gets message 0x8000; "click": in the middle of a click in there, with "+shy" none
+    /// activates its window; "... waits": but answers calls and sent messages meanwhile; "+three": it has three windows in the frame,
+    /// "+owned": one that ours owns and that can be seen, "+tip": one that can't, "+inner": another thread's in its own, "+both": which
+    /// hangs when it does; "+replaces": it has a new window after the hang; "+mute": four threads that never answer have windows in its
+    /// own; "+elsewhere": the other thread has a window in another one of its own; "+focus": it gives its windows the keyboard as it loads,
+    /// "+hidden": one of its own that nobody sees, as Excel does; "+stream": it takes the file as a stream, and reads it when its window
+    /// gets message 0x8001, "+slowly": all of it as it loads, a little at a time; when the file is put away, "+leaves": it leaves its
+    /// windows to us, "+late": it destroys them later, "+swaps": with the next file; "nowhere 1 400 +rejects": for 400 milliseconds from
+    /// the first call on, and again from message 0x8003 on (or for as long as that says), it turns every call away as Office does when it
+    /// is busy; "made": it stops right after its object was made, "destroy": as its window goes; "+asks": instead of stopping it asks a
+    /// question, out of sight, which takes itself for answered in the end, "+loudly": one that wants the keyboard, "+small": one with a
+    /// small title bar, "+early": in a window it has had all the time, "+ends": and the program ends with that; "+takes": it gives its
+    /// window the keyboard when that gets message 0x8005; "+seizes": it gives its window the keyboard ten times a second once the file
+    /// shows; "+afterwards": it puts its window into ours only a second after that; "+beside": another of its threads has a window called
+    /// "beside" that ours owns, and stops at the place "beside"; "+holds": it has the file open until it puts it away); its class. It
+    /// writes the name of each file it is given, with "+tells" also "away" when it puts one away, and with "+counts" "free" when nobody has
+    /// its object any more.
     /// </summary>
     Guid Start(string place)
     {
@@ -1034,6 +1036,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 protected override void WndProc(ref Message m)
                 {
                     if (m.Msg == 2) Program.At("destroy");
+                    if (m.Msg == 0x21) Program.At("click"); // WM_MOUSEACTIVATE
+                    if (m.Msg == 0x21 && Program.Has("+shy")) { m.Result = (IntPtr)3; return; } // MA_NOACTIVATE
                     base.WndProc(ref m);
                     if (m.Msg != 8 || Program.Place != "left") return;
                     Program.Leaving = true;
@@ -1073,8 +1077,10 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 static int Main(string[] args)
                 {
                     SetProcessDPIAware(); // as the tests are
-                    if (args[0] == "window") // another program's window, for the tests with a real mouse
+                    if (args[0] == "window") // another program's window, for the tests with a real mouse; "window told 1 2000": as with a previewer
                     {
+                        Application.AddMessageFilter(new Told());
+                        if (args.Length > 1) { _place = args[1]; _times = int.Parse(args[2]); _ms = int.Parse(args[3]); }
                         Application.Run(new Form { TopMost = true, StartPosition = FormStartPosition.Manual, Bounds = new System.Drawing.Rectangle(150, 560, 300, 120), Text = "other" });
                         return 0;
                     }

@@ -682,6 +682,7 @@ internal sealed partial class MainForm
 
     protected override void WndProc(ref Message m)
     {
+        Anything.Preview.Interop.InputTie.Hear(m);
         if (HandleTitleBarMessage(ref m)) return;
         if (HandleAppCommand(ref m)) return;
         if (MenuKey.Handle(ref m, _commands)) return;
