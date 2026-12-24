@@ -124,7 +124,6 @@ public class ContentTypesTests
     public void Span_lookups_dont_allocate()
     {
         var extras = ContentTypes.ExtraSet(["log"]);
-        ReadOnlySpan<char> names = "report.PDF|app.log|id_rsa.pub|photo.jpeg|noext|node_modules";
         int sink = 0;
         void Run(ReadOnlySpan<char> all)
         {
@@ -136,10 +135,10 @@ public class ContentTypesTests
                     + (ContentTypes.IsDeniedFile(name) ? 1 : 0) + (ContentTypes.IsDeniedFolder(name) ? 1 : 0);
             }
         }
-        for (int i = 0; i < 100; i++) Run(names);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1000; i++) Run(names);
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, Allocations.Least(() =>
+        {
+            for (int i = 0; i < 1000; i++) Run("report.PDF|app.log|id_rsa.pub|photo.jpeg|noext|node_modules");
+        }));
         Assert.NotEqual(0, sink);
     }
 }

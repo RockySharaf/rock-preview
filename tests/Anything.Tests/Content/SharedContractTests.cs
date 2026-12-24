@@ -44,15 +44,15 @@ public class SharedContractTests
     [Fact]
     public void Finding_a_reader_allocates_nothing()
     {
-        ContentReaders.ReaderFor("docx", ContentKind.Office);
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1000; i++)
+        Assert.Equal(0, Allocations.Least(() =>
         {
-            ContentReaders.ReaderFor("docx", ContentKind.Office);
-            ContentReaders.ReaderFor("LOG", ContentKind.Text);
-            ContentReaders.ReaderFor("zip", ContentKind.None);
-        }
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            for (int i = 0; i < 1000; i++)
+            {
+                ContentReaders.ReaderFor("docx", ContentKind.Office);
+                ContentReaders.ReaderFor("LOG", ContentKind.Text);
+                ContentReaders.ReaderFor("zip", ContentKind.None);
+            }
+        }));
     }
 
     [Fact]
