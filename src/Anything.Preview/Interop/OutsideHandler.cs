@@ -523,7 +523,7 @@ internal sealed class GivenFile : IDisposable
         {
             try
             {
-                object? item = Shell.CreateShellItem(path);
+                var item = Shell.CreateShellItem(path);
                 lock (_gate) _shellItem = item;
                 if (item != null) { asItem.Initialize(item, 0); return true; }
             }

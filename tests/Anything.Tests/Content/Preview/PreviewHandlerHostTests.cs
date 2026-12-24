@@ -835,7 +835,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// small title bar, "+early": in a window it has had all the time, "+ends": and the program ends with that; "+takes": it gives its
     /// window the keyboard when that gets message 0x8005; "+seizes": it gives its window the keyboard ten times a second once the file
     /// shows; "+afterwards": it puts its window into ours only a second after that; "+beside": another of its threads has a window called
-    /// "beside" that ours owns, and stops at the place "beside"; "+holds": it has the file open until it puts it away); its class. It
+    /// "beside" that ours owns, and stops at the place "beside"; "+holds": it has the file open until it puts it away; "+fails": there is no
+    /// memory to make its object); its class. It
     /// writes the name of each file it is given, with "+tells" also "away" when it puts one away, and with "+counts" "free" when nobody has
     /// its object any more.
     /// </summary>
@@ -1077,6 +1078,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 public void CreateInstance(object outer, ref Guid type, out IntPtr made)
                 {
                     Program.At("create");
+                    if (Program.Has("+fails")) throw new OutOfMemoryException();
                     IntPtr unknown = Marshal.GetIUnknownForObject(Program.Has("+stream") ? (object)new ByStream() : new ByName());
                     try { Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, ref type, out made)); }
                     finally { if (Program.Has("+counts")) Count(unknown); else Marshal.Release(unknown); }

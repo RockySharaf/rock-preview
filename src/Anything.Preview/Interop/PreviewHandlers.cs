@@ -92,8 +92,15 @@ internal interface IInitializeWithStream
 [ComImport, Guid("7f73be3f-fb79-493c-a6c7-7ee14e245841"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IInitializeWithItem
 {
-    void Initialize([MarshalAs(UnmanagedType.IUnknown)] object psi, uint grfMode);
+    void Initialize(IShellItem psi, uint grfMode);
 }
+
+/// <summary>
+/// Is only handed on. Declared as what it is, and not as an "object": that would go as its IUnknown, which Windows turns into
+/// the right interface only on the way into another process.
+/// </summary>
+[ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IShellItem { }
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct RECT { public int Left, Top, Right, Bottom; }
@@ -295,7 +302,8 @@ internal sealed class CallLimit : IDisposable
 
 /// <summary>
 /// WinForms host for a shell IPreviewHandler (Office, Outlook, Visio, PowerToys, Adobe…). Must live on the UI STA
-/// thread. Tries out-of-process activation first (prevhost.exe surrogate, like Explorer), then in-process.
+/// thread. Runs the handler in a process of its own (Windows' preview host prevhost.exe, as Explorer does, or its own
+/// program), and in ours only if Windows has none for it.
 /// Initialization order: IInitializeWithFile → IInitializeWithStream → IInitializeWithItem.
 /// The window never waits for a handler in a process of its own, except for a moment when its file has to be free
 /// (<see cref="OutsideHandler"/>). One that stops answering is given up on (<see cref="Watch"/>) and left behind with the
@@ -359,10 +367,11 @@ internal sealed class PreviewHandlerHost : Control
     internal HandlerMemory Memory { get; init; } = HandlerMemory.Session;
 
     /// <summary>
-    /// Has the handler show the file. In a process of its own it has <paramref name="patienceMs"/> for that. When it can't be
-    /// created there it is in ours, on this thread, unless <paramref name="outOfProcess"/> (see
-    /// <see cref="PreviewResult.HandlerOutOfProcess"/>). The answer is false, and the host empty, when that failed. It is false
-    /// at once when the file isn't wanted any more: when another one is asked for, or after <see cref="Unload"/>.
+    /// Has the handler show the file. In a process of its own it has <paramref name="patienceMs"/> for that. When Windows has
+    /// none for it, it runs in ours, on this thread, unless <paramref name="outOfProcess"/> (see
+    /// <see cref="PreviewResult.HandlerOutOfProcess"/>); not when its own one fails, or the same fault could end Rock Preview.
+    /// The answer is false, and the host empty, when that failed. It is false at once when the file isn't wanted any more: when
+    /// another one is asked for, or after <see cref="Unload"/>.
     /// </summary>
     public Task<bool> LoadAsync(string path, Guid clsid, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
     {
@@ -409,7 +418,7 @@ internal sealed class PreviewHandlerHost : Control
         load.Seen = true;
         (_load, _shown, Started) = (null, load, load.Started);
         string? why = load.Shown ? null : load.NoTurn ? NoTurn(load) : load.NotCreated == 0 ? load.Error
-            : _outOfProcess ? CreateError(load.Clsid, load.NotCreated, 0) : LoadHere(load);
+            : _outOfProcess || load.NotCreated != PreviewHandlerRules.ClassNotRegistered ? CreateError(load.Clsid, load.NotCreated, 0) : LoadHere(load);
         if (turn != _turn) return; // something else is wanted by now
         if (!Busy) Memory.Note(load.Clsid, load.Path, Started, loaded: why == null, load.Ms + clock.ElapsedMilliseconds, clock.ElapsedMilliseconds);
         if (why != null)
@@ -434,7 +443,7 @@ internal sealed class PreviewHandlerHost : Control
         return PreviewHandlerRules.BusyAdvice(BusyProgram);
     }
 
-    /// <summary>Loads the file into a handler in this process and on this thread, as there is none outside. Or says why it can't.</summary>
+    /// <summary>Loads the file into a handler in this process and on this thread, as Windows has no other for it. Or says why it can't.</summary>
     private string? LoadHere(OutsideHandler load)
     {
         load.Leave(silent: false);

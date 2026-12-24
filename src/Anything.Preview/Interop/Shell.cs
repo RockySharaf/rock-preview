@@ -360,9 +360,9 @@ internal static class Shell
         StaPool.Shared.RunAsync<Dictionary<string, PropValue>>(() => ReadPropertiesSta(path, keys), ct, true, 8000);
 
     /// <summary>Creates an IShellItem for IInitializeWithItem (call on the thread that will use it).</summary>
-    public static object? CreateShellItem(string path)
+    public static IShellItem? CreateShellItem(string path)
     {
         var iid = IID_IShellItem;
-        return SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var o) == 0 ? o : null;
+        return SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var o) == 0 ? (IShellItem)o : null;
     }
 }
