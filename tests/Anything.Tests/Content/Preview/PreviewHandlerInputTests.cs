@@ -261,6 +261,27 @@ public sealed partial class PreviewHandlerHostTests
         });
     }
 
+    [ScreenFact, Trait("Needs", "screen")]
+    public void Clicks_beside_a_previewer_with_one_into_it_between_them_are_no_double_click()
+    {
+        Guid good = Start("nowhere");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(good));
+            s.TypeInPreview('x');
+            for (char letter = 'f'; letter < 'j'; letter++)
+            {
+                s.ClickItem();
+                s.TypeInPreview(letter, pause: 150); // in less time than there may be between the two halves of one
+            }
+            s.ClickItem();
+            Thread.Sleep(200);
+            Assert.True(s.Opened == 0, $"opened {s.Opened} times; {s.Focus()}");
+            s.DoubleClick(list: true);
+            Assert.True(Until(() => s.Opened > 0, AtOnce), s.Focus());
+        });
+    }
+
     [ScreenTheory, Trait("Needs", "screen")]
     [InlineData(false)]
     [InlineData(true)] // with a menu of ours, for a while
@@ -631,6 +652,8 @@ public sealed partial class PreviewHandlerHostTests
         public void ClickPreview() => Click(_atPreview);
 
         public void ClickLabel() => Click(_atLabel);
+
+        public void ClickItem() => Click(_atItem);
 
         public void DoubleClick(bool list)
         {

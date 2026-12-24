@@ -417,6 +417,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     /// </summary>
     public bool Takes(bool click)
     {
+        if (click) _click = default; // the next one beside it is a first one, however soon it comes
         if (GetCursorPos(out var at) && WindowFromPoint(at) == _frame) return false; // that was the frame, where nothing of theirs is
         Late();
         lock (_gate)
