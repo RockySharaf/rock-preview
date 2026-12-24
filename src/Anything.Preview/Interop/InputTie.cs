@@ -59,6 +59,8 @@ internal sealed class InputTie : IDisposable
     private long _at;                                 // when the user last was at the preview,
     private bool _waits;                              // something of ours waited when we last looked (see Line),
     private bool _its;                                // or what waits of the mouse is the program's (see Ours)
+    private long _holds;                              // since when that has the mouse, though no button is pressed any more (see Holds),
+    private bool _behind;                             // and whether a click of ours waits for it already
     private bool _held, _ended, _had;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
     private volatile bool _settling;                  // it is done, and may go on with it: that is cut still
@@ -82,7 +84,7 @@ internal sealed class InputTie : IDisposable
             Keep();
             if (_lent)
             {
-                if (!Elsewhere() && InTheMiddle()) return;
+                if (!Elsewhere() && (InTheMiddle() || StillHolds && Environment.TickCount64 - _holds < _patienceMs)) return;
                 Look();
                 Refocus();
             }
@@ -370,7 +372,9 @@ internal sealed class InputTie : IDisposable
             // keyboard nowhere a second ago.
             else if (!Nowhere() && _stranded && _clicked < _nowhere && GetForegroundWindow() == 0) _held = true;
             if (_lent && Elsewhere()) MovedOn();
-            if (!_held)
+            bool holds = StillHolds;
+            _held |= holds && Environment.TickCount64 - _holds >= _patienceMs;
+            if (!_held && !holds)
             {
                 Adopt(inside);
                 if (_silentSince != 0 && JustClicked && !Nowhere() && inside.TrueForAll(window => Answers(window, 50))) _silentSince = 0;
@@ -407,10 +411,11 @@ internal sealed class InputTie : IDisposable
     {
         bool tied = _cut.Count == 0 && !_loading;
         uint waiting = tied ? GetQueueStatus(QS_KEY | QS_MOUSE | QS_FINGER) >> 16 : 0;
-        bool ours = Ours(waiting), still = ours && _waits;
-        if (still) Lend(waits: true);
+        int buttons = Buttons();
+        bool ours = Ours(waiting, buttons), still = ours && _waits;
+        if (still || tied && Holds(buttons)) Lend(waits: true);
         _waits = ours && !still;
-        _line.Interval = _waits || _its ? LoadingMs : ApartMs;
+        _line.Interval = _waits || _its || _holds != 0 ? LoadingMs : ApartMs;
         if (UnderTheMouse() != 0 || GetFocus() is var focus && focus != 0 && ThreadOf(focus) != _ours) _at = Environment.TickCount64;
         _line.Enabled = waiting != 0 || tied && Environment.TickCount64 - _at < _patienceMs; // it may be busy still with what they did there
     }
@@ -424,13 +429,12 @@ internal sealed class InputTie : IDisposable
     /// that. Only of a finger's or a pen's Windows knows from the start whose it is. (It may also count a turn of the wheel in the preview for
     /// us, for as long as the program is busy with that. No click or key of ours waits for it: at worst the next turn gets lost.)
     /// </summary>
-    private bool Ours(uint waiting)
+    private bool Ours(uint waiting, int buttons)
     {
         IntPtr its = InfoOf(_ours).Capture, focus = GetFocus();
         if (its == 0 && GetCursorPos(out var at)) its = WindowFromPoint(at);
         bool there = ThreadOf(its) != _ours, mouse = (waiting & QS_MOUSEBUTTON) != 0;
         long now = Environment.TickCount64;
-        int buttons = Buttons();
         if (now - _asked > 2 * ApartMs) buttons &= DOWN; // else one that was pressed since may have been somewhere else
         if (there && buttons != 0) _pressed = now;
         _asked = now;
@@ -440,6 +444,30 @@ internal sealed class InputTie : IDisposable
         return (waiting & QS_FINGER) != 0 && !(_its && clicked) ||
             (waiting & QS_KEY) != 0 && !clicked && (focus == 0 || ThreadOf(focus) == _ours);
     }
+
+    /// <summary>
+    /// A window that takes a click has the mouse until its program hears that the button isn't pressed any more. While that is busy with the
+    /// press, each click is for this window, wherever it is: Windows tells us nothing of one in ours, and cut off after it, that would be lost.
+    /// So they are cut off when the user has come back to ours, before they click. One that was quicker comes when the program is done.
+    /// </summary>
+    private bool Holds(int buttons)
+    {
+        bool here = GetCursorPos(out var at) && ThreadOf(WindowFromPoint(at)) == _ours, down = (buttons & DOWN) != 0;
+        bool heard = GetKeyState(VK_LBUTTON) >= 0 && GetKeyState(VK_RBUTTON) >= 0 && GetKeyState(VK_MBUTTON) >= 0; // of the release
+        if (heard || !HasTheMouse() || down && !here) (_holds, _behind) = (0, false);
+        else
+        {
+            _behind |= here && buttons != 0;
+            if (_holds == 0 && !down) _holds = Environment.TickCount64;
+        }
+        return here && !_behind && _holds != 0 && Environment.TickCount64 - _holds >= ApartMs;
+    }
+
+    /// <summary>They were cut off because of that, and it hasn't changed: tied now, the program would have all our clicks again.</summary>
+    private bool StillHolds => _lent && _holds != 0 && HasTheMouse();
+
+    /// <summary>One of the windows in the frame has it, whether or not they are tied.</summary>
+    private bool HasTheMouse() => Inside(_frame, _ours).ConvertAll(ThreadOf).Append(_ours).Any(thread => InfoOf(thread).Capture is var its && IsChild(_frame, its));
 
     /// <summary>The program answers again and its window is where it was: it gets the focus back, unless the user has moved on.</summary>
     public void Refocus()
@@ -492,6 +520,16 @@ internal sealed class InputTie : IDisposable
         if (_keep.Enabled) Keep();
         if (click) (_beside, _clicked, _pressed) = (true, 0, 0);
         if (click || hotkey) Lend();
+    }
+
+    /// <summary>
+    /// While they are cut off for a click beside, or before one, the keyboard is still the program's as far as the user knows: what they type is for
+    /// that, and no window of ours has it. (Of a key with others held down, as for a capital letter, the program couldn't tell what it is.)
+    /// </summary>
+    public bool PassesOn(in Message key)
+    {
+        if (!_lent || _focus == 0 || Elsewhere() || Control.ModifierKeys != Keys.None) return false;
+        return PostMessageW(_focus, key.Msg - WM_SYSKEYDOWN + WM_KEYDOWN, key.WParam, key.LParam);
     }
 
     /// <summary>
@@ -921,7 +959,7 @@ internal sealed class InputTie : IDisposable
         InputWatch.Its.Remove(this);
     }
 
-    private const int WM_ACTIVATEAPP = 0x1C;
+    private const int WM_ACTIVATEAPP = 0x1C, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104;
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSEBUTTON = 4, QS_MOUSE = 6, QS_FINGER = 0x1800, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
     private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, DOWN = 0x8000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
@@ -937,6 +975,8 @@ internal sealed class InputTie : IDisposable
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint which);

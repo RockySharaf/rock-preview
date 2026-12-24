@@ -369,6 +369,10 @@ public sealed partial class PreviewHandlerHostTests
     [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("click 2 4000", true)]
     [InlineData("click 1 4000", false)]
+    [InlineData("pressed 2 4000", true)]
+    [InlineData("pressed 1 4000", false)]
+    [InlineData("pressed 2 4000 waits", true)] // it answers meanwhile, so nothing but the click itself is in the way
+    [InlineData("pressed 1 4000 waits", false)]
     [InlineData("wheel 1 4000", true)]
     [InlineData("wheel 1 4000", false)]
     public void Clicks_and_keys_go_on_soon_beside_a_previewer_that_hangs_at_a_click_or_the_wheel(string place, bool withTheKeyboard)
@@ -385,7 +389,11 @@ public sealed partial class PreviewHandlerHostTests
                 s.Type('a'); // the last click there was, but not one into the preview
                 Thread.Sleep(300);
             }
-            if (place[0] == 'c') s.ClickPreview();
+            if (place[0] != 'w')
+            {
+                s.ClickPreview();
+                if (place[0] == 'p') s.ComeBack(); // until its program hears of the release it has the mouse, and each click is for it
+            }
             else
             {
                 s.TurnWheelOverPreview();
@@ -394,6 +402,7 @@ public sealed partial class PreviewHandlerHostTests
             s.Goes(Soon, 'c');
             s.Goes(AtOnce, 'd');
             Assert.True(Until(s.Answers, 9000));
+            if (place.EndsWith("waits")) Thread.Sleep(4000);
             s.TypeInPreview('y');
             s.Goes(AtOnce, 'e');
             Assert.Equal(0, s.Stopped);
@@ -429,9 +438,11 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
-    [InlineData("click 1 400")]
-    [InlineData("click 1 1200")]
-    public void A_key_after_a_click_into_a_previewer_waits_until_that_is_through_with_the_click(string place)
+    [InlineData("click 1 400", false)]
+    [InlineData("click 1 1200", false)]
+    [InlineData("pressed 1 1200", true)]
+    [InlineData("pressed 1 1200 waits", true)]
+    public void A_key_after_a_click_into_a_previewer_waits_until_that_is_through_with_the_click(string place, bool mouseIsBack)
     {
         Guid slow = Start(place);
         Play(new(GiveUpMs: 20_000), s =>
@@ -440,7 +451,12 @@ public sealed partial class PreviewHandlerHostTests
             s.PassOverPreview(1000);
             // With one that isn't tied yet, no window has the keyboard until it is through, and what is typed meanwhile is lost.
             Assert.True(Until(Tied, 3000), s.Focus());
-            s.TypeInPreview('x', pause: 100);
+            if (mouseIsBack)
+            {
+                s.ClickPreview();
+                s.ComeBack();
+            }
+            s.TypeInPreview('x', click: !mouseIsBack, pause: 100);
             s.Goes(AtOnce, 'b');
             Assert.Equal(0, s.Stopped);
         });
@@ -950,6 +966,13 @@ public sealed partial class PreviewHandlerHostTests
         }
 
         public void LeaveMouseOnPreview() => Move(_atPreview);
+
+        /// <summary>The mouse goes from the preview to the button, no quicker than a person's, and rests there for a moment.</summary>
+        public void ComeBack()
+        {
+            Thread.Sleep(200);
+            Move(_atButton, 200);
+        }
 
         /// <summary>The mouse comes to the preview, stays there for a moment and goes back, without a click.</summary>
         public void PassOverPreview(int ms)

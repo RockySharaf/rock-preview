@@ -8,7 +8,7 @@ namespace Anything.Preview.Interop;
 
 /// <summary>
 /// Sees the clicks and keys for all windows of a thread that has previews, before those do. The ties hear of them first (see
-/// <see cref="InputTie.Before"/>). And it counts the clicks: Windows begins anew with that whenever another thread is tied to ours
+/// <see cref="InputTie.Before"/> and <see cref="InputTie.PassesOn"/>). And it counts the clicks: Windows begins anew with that whenever another thread is tied to ours
 /// or cut from it. The first click on a file brings its preview, and with that a frame of another thread, so this often happens
 /// between the two halves of a double click. The second one would come as one more first click then: instead of the file, the
 /// box for a new name would open.
@@ -52,6 +52,8 @@ internal sealed class InputWatch : IMessageFilter
 
     public bool PreFilterMessage(ref Message m)
     {
+        var typed = m; // a key without Alt comes like this only while no window has the focus
+        if (m.Msg is WM_SYSKEYDOWN or WM_SYSKEYUP && ((long)m.LParam & WITH_ALT) == 0 && _ties.Exists(tie => tie.PassesOn(typed))) return true;
         int button = m.Msg switch
         {
             WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN => m.Msg,
@@ -106,10 +108,10 @@ internal sealed class InputWatch : IMessageFilter
         return true;
     }
 
-    private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
+    private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
     private const int DBLCLK = 2, GCL_STYLE = -26, CS_DBLCLKS = 8; // the first: from what tells of a click to what does of a second one
     private const uint PM_QS_INPUT = 0x4070000;
-    private const int VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, MK_MBUTTON = 0x10; // (MK_ is the same for the first two)
+    private const int VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, MK_MBUTTON = 0x10, WITH_ALT = 0x20000000; // (MK_ is the same for the first two)
 
     [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
