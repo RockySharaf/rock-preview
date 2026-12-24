@@ -538,9 +538,23 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             SetWindowLongPtrW(window, GWLP_HWNDPARENT, has ? 0 : owner);
             if (has && !IsForInput(window)) Freed[window] = owner;
             else Freed.Remove(window);
+            if (!has && IsWindowVisible(window)) PutBefore(window, owner);
             return true;
         }, 0);
         return any;
+    }
+
+    /// <summary>
+    /// Windows keeps a window in front of its owner, but leaves one where it is that has just got one, and ours may have come to the
+    /// front meanwhile. Moved from a thread that is tied to nobody: with one that is, Windows waits for the window's program.
+    /// </summary>
+    private static void PutBefore(IntPtr window, IntPtr owner)
+    {
+        IntPtr first = 0;
+        EnumWindows((it, _) => (first = it == window || it == owner ? it : 0) == 0, 0);
+        if (first == owner)
+            System.Threading.ThreadPool.UnsafeQueueUserWorkItem(_ => SetWindowPos(window, GetWindow(owner, GW_HWNDPREV), 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS), null);
     }
 
     /// <summary>The one it has, or had before (see <see cref="Own"/>); 0 if none.</summary>
@@ -706,13 +720,15 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
-    private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
+    private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
+    private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
     private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
 
     private delegate bool EachWindow(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumThreadWindows(uint thread, EachWindow each, IntPtr data);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint which);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr GetWindowLongPtrW(IntPtr window, int what);
     [DllImport("user32.dll")] private static extern IntPtr SetWindowLongPtrW(IntPtr window, int what, IntPtr value);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, EachWindow each, IntPtr data);

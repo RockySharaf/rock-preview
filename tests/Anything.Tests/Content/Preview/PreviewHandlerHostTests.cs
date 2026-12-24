@@ -91,8 +91,8 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             var host = New();
             Assert.True(host.Load(@"C:\some\file.doc", sizing, outOfProcess: true, 20_000), host.Error);
             Within(4000, () => { host.Size = new Size(400, 200); return true; });
-            // Asked once, not again at every step while the user drags the edge.
-            Within(1000, () => { for (int i = 0; i < 50; i++) host.Size = new Size(401 + i, 200); return true; });
+            // Asked once, not again at every step while the user drags the edge: that would take minutes.
+            Within(4000, () => { for (int i = 0; i < 50; i++) host.Size = new Size(401 + i, 200); return true; });
 
             Assert.True(Within(12_000, () => host.Load(@"C:\some\file.doc", leaving, outOfProcess: true, 20_000)), host.Error);
             Within(6000, () => { host.Dispose(); return true; });
@@ -660,9 +660,14 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     {
         SetFocus(host.Handle);
         Assert.Equal(host.Handle, GetFocus());
+        return FocusOf(ThreadOf(window)) == host.Handle;
+    }
+
+    static IntPtr FocusOf(uint thread)
+    {
         var info = new GuiInfo { Size = Marshal.SizeOf<GuiInfo>() };
-        Assert.True(GetGUIThreadInfo(GetWindowThreadProcessId(window, 0), ref info));
-        return info.Focus == host.Handle;
+        Assert.True(GetGUIThreadInfo(thread, ref info));
+        return info.Focus;
     }
 
     static bool Within(int ms, Func<bool> what)
@@ -899,7 +904,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                     DialogBoxIndirectParam(IntPtr.Zero, looks, _window, delegate(IntPtr question, int message, IntPtr w, IntPtr l)
                     {
                         if (message == 0x110) { MoveWindow(question, -30000, -30000, 10, 10, false); SetTimer(question, (IntPtr)1, ms, IntPtr.Zero); }
-                        if (message == 0x113 && Program.Has("+ends")) Environment.FailFast(null);
+                        if (message == 0x113 && Program.Has("+ends")) System.Diagnostics.Process.GetCurrentProcess().Kill();
                         if (message == 0x113) EndDialog(question, IntPtr.Zero);
                         return IntPtr.Zero;
                     }, IntPtr.Zero);

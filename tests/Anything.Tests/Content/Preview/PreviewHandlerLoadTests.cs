@@ -302,6 +302,42 @@ public sealed partial class PreviewHandlerHostTests
         });
     }
 
+    /// <summary>Also when ours has come to the front since the last time, as it does with every click into it.</summary>
+    [Theory]
+    [InlineData("tip")]
+    [InlineData("beside")] // another thread's
+    public void A_tooltip_of_the_previewers_shows_in_front_of_our_window(string name)
+    {
+        Guid previewer = Start("nowhere +" + name);
+        uint program = (uint)_programs[^1].Id;
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            Assert.True(form.Host.Load(File1, previewer, outOfProcess: true), form.Host.Error);
+            Pump(() => WindowOf(program, name) != 0, 3000);
+            IntPtr tip = WindowOf(program, name);
+            for (int i = 0; i < 3; i++)
+            {
+                Pump(() => false, 1200);
+                SetWindowPos(form.Handle, 0, 0, 0, 0, 0, 0x13); // to the front, without the keyboard
+                ShowWindowAsync(tip, 4); // without the keyboard
+                Pump(() => IsWindowVisible(tip), 3000);
+                Pump(InFront, 1000);
+                Assert.True(InFront(), "round " + i);
+                Assert.Equal(0, GetWindowLongW(tip, -20) & 8); // but not in front of every other program's
+                ShowWindowAsync(tip, 0);
+                Pump(() => !IsWindowVisible(tip), 3000);
+            }
+
+            bool InFront()
+            {
+                IntPtr window = form.Handle;
+                while (window != 0 && window != tip) window = GetWindow(window, 3); // the one before
+                return window != 0;
+            }
+        });
+    }
+
     /// <summary>A dialog of Windows', to choose a file say, locks our window first and may take some seconds to show then.</summary>
     [Theory]
     [InlineData("#32770", true)]
@@ -617,12 +653,14 @@ public sealed partial class PreviewHandlerHostTests
             PostMessageW(form.Box.Handle, 0x202, 0, 0);
             Pump(() => false, 50);
             _ = Task.Run(() => SendMessageW(host.Handle, 0x210, 0x201, 0)); // as Windows tells of a click in the previewer's window
+            bool wants = true; // until some program comes to the front, which takes the keyboard from every other
             for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 1500; Thread.Sleep(5))
             {
+                wants &= FocusOf(its) != 0;
                 Application.DoEvents();
                 Assert.Equal(form.Box.Handle, GetFocus());
             }
-            Assert.Equal(0, Ties(its, ours));
+            if (wants) Assert.Equal(0, Ties(its, ours));
         });
     }
 
