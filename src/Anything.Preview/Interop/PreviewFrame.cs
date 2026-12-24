@@ -58,7 +58,7 @@ internal sealed class PreviewFrame
     private void Attach()
     {
         InputTie.Detach(_its, _ours);
-        if (_tied) AttachThreadInput(_its, _ours, true);
+        if (_tied) InputTie.Attach(_its, _ours);
     }
 
     /// <summary>The programs with a window right in it, each by the thread of that window.</summary>
@@ -79,6 +79,7 @@ internal sealed class PreviewFrame
     {
         IntPtr focus = GetFocus();
         SetParent(Window, inside ? _host : HWND_MESSAGE);
+        InputWatch.Changed();
         lock (_gate) Attach();
         if (focus != 0 && GetFocus() != focus) SetFocus(focus);
     }
@@ -206,7 +207,6 @@ internal sealed class PreviewFrame
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
     [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle what, int ms);
 }
 

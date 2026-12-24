@@ -340,6 +340,7 @@ internal sealed class PreviewHandlerHost : Control
 
     public PreviewHandlerHost()
     {
+        _ = InputWatch.Its;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         BackColor = Color.White;
         _watch.Tick += (_, _) => Watch();

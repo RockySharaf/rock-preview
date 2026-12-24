@@ -81,6 +81,7 @@ public sealed class PreviewPane : UserControl
 
     public PreviewPane()
     {
+        _ = InputWatch.Its; // there before the first preview: a click asks for that
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
         DoubleBuffered = true;
         BackColor = SystemColors.Window;

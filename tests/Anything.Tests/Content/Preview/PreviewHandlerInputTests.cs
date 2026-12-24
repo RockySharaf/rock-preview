@@ -283,6 +283,39 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("nowhere", false, true)]
+    [InlineData("nowhere", true, true)]
+    [InlineData("nowhere", true, false)]
+    [InlineData("nowhere +inner", true, true)]
+    [InlineData("loses 1 4000", true, true)]
+    public void A_double_click_is_one_though_it_brings_another_preview(string place, bool withTheKeyboard, bool another)
+    {
+        Guid previewer = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(previewer));
+            s.Follow(another ? previewer : null);
+            for (int nth = 0, slow = 0; nth < 4; nth++)
+            {
+                if (withTheKeyboard) s.TypeInPreview((char)('k' + nth));
+                Thread.Sleep(600); // the last click is long over
+                int opened = s.Opened;
+                if (s.DoubleClickAcrossTheChange(nth % 2))
+                {
+                    Assert.True(Until(() => s.Opened > opened, AtOnce), $"{nth}: {s.Said}{s.Focus()}");
+                    PressMouse(); // the third press is a first one again
+                    Thread.Sleep(100);
+                    Assert.Equal(opened + 1, s.Opened);
+                }
+                else Assert.True(++slow < 3, "This PC takes too long for a double click.");
+                Assert.True(another && s.Coming!.Result || Until(() => s.Load(previewer), 9000), s.Host.Error); // busy with the last one for a while
+            }
+            s.Goes(AtOnce, 'b');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
     [InlineData(false)]
     [InlineData(true)] // with a menu of ours, for a while
     public void The_keyboard_stays_with_a_previewer_when_a_click_beside_it_takes_none(bool menu)
@@ -488,7 +521,7 @@ public sealed partial class PreviewHandlerHostTests
         public readonly StringBuilder Said = new();
         public readonly Stopwatch Loaded = new();
         public int Stopped => Volatile.Read(ref _stopped);
-        public volatile int Doubles, Opened, Drags, Chosen;
+        public volatile int Doubles, Opened, Drags, Chosen, Changes;
 
         public Stage(PreviewHandlerHost.HangRules hang, int settle)
         {
@@ -659,6 +692,36 @@ public sealed partial class PreviewHandlerHostTests
         {
             Click(list ? _atItem : _atLabel);
             PressMouse();
+        }
+
+        /// <summary>The file on its way since something in the list was chosen last.</summary>
+        public volatile Task<bool>? Coming;
+
+        /// <summary>From now on another file comes a little after something else in the list is chosen, as in the app: with a previewer or without.</summary>
+        public void Follow(Guid? previewer) => Form.Invoke(() =>
+        {
+            var soon = new System.Windows.Forms.Timer { Interval = 120 };
+            _list.SelectedIndexChanged += (_, _) => { soon.Stop(); soon.Start(); };
+            soon.Tick += (_, _) =>
+            {
+                soon.Stop();
+                if (previewer is { } its) Coming = Loads(its); else Host.Unload();
+                Changes++;
+            };
+        });
+
+        /// <summary>The second press comes right after the preview has changed. False if that took too long for a double click.</summary>
+        public bool DoubleClickAcrossTheChange(int item)
+        {
+            var at = (Point)Form.Invoke(() => _list.PointToScreen(_list.Items[item].Bounds.Location + new Size(20, _list.Items[item].Bounds.Height / 2)));
+            int before = Changes;
+            Move(at);
+            var clock = Stopwatch.StartNew();
+            PressMouse();
+            Until(() => Changes > before, 2000);
+            long ms = clock.ElapsedMilliseconds;
+            PressMouse();
+            return ms < SystemInformation.DoubleClickTime - 50;
         }
 
         public void Drag()

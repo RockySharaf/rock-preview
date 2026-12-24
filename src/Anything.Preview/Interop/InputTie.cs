@@ -13,7 +13,7 @@ namespace Anything.Preview.Interop;
 /// it waits for its answer. So the tie is made only when the user comes to the preview with the mouse, once the file is loaded
 /// and the program is done with it; and it is cut when they go on elsewhere, and while that hangs. Its window stays where it is.
 /// </summary>
-internal sealed class InputTie : IMessageFilter, IDisposable
+internal sealed class InputTie : IDisposable
 {
     private const int ClickPatienceMs = 250, HeldTimes = 10, WellMs = 300, LoadingMs = 15, ApartMs = 100, GoneMs = 1000, NowhereMs = 1000, ClickMs = 30;
 
@@ -51,8 +51,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private long _nowhere;                            // since when the keyboard is nowhere (see Nowhere),
     private bool _stranded;                           // and whether a click into a window in the frame is why
     private long _amid;                               // when one was last tied just as a click came in (see Mend)
-    private bool _lent;                               // cut only for a click beside, or for our hotkey: nothing is wrong (see PreFilterMessage)
-    private (IntPtr Window, int Button, int Time, int At, int Nth) _click; // the last one there since such a cut (see Counts)
+    private bool _lent;                               // cut only for a click beside, or for our hotkey: nothing is wrong (see Before)
     private bool _held, _ended, _had;
     private int _heldTimes;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
@@ -71,7 +70,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         _patienceMs = (uint)patienceMs;
         (_loading, _touched) = (loading, !loading);
         _users = GetFocus();
-        Application.AddMessageFilter(this);
+        InputWatch.Its.Add(this);
         _keep.Tick += (_, _) =>
         {
             Keep();
@@ -417,7 +416,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     /// </summary>
     public bool Takes(bool click)
     {
-        if (click) _click = default; // the next one beside it is a first one, however soon it comes
+        if (click) InputWatch.Its.Elsewhere();
         if (GetCursorPos(out var at) && WindowFromPoint(at) == _frame) return false; // that was the frame, where nothing of theirs is
         Late();
         lock (_gate)
@@ -442,42 +441,34 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     /// A click beside the preview takes the keyboard from the program that has it, and so does our hotkey. Tied, ours waits while that
     /// takes note; and if it hangs just then, all that the user does next waits as well. So before that they are cut off from each other.
     /// </summary>
-    public bool PreFilterMessage(ref Message m)
+    public void Before(bool click, bool hotkey)
     {
-        int button = m.Msg switch
-        {
-            WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN => m.Msg,
-            WM_LBUTTONDOWN + DBLCLK or WM_RBUTTONDOWN + DBLCLK or WM_MBUTTONDOWN + DBLCLK or WM_XBUTTONDOWN + DBLCLK => m.Msg - DBLCLK,
-            _ => 0,
-        };
-        if (_keep.Enabled && (button != 0 || m.Msg is WM_KEYDOWN or WM_SYSKEYDOWN or WM_HOTKEY)) Keep();
-        if (button != 0) (_beside, _clicked) = (true, 0);
-        bool cut = (button != 0 || m.Msg == WM_HOTKEY) && Lend();
-        return button is not (0 or WM_XBUTTONDOWN) && Counts(m, button, cut);
+        if (_keep.Enabled) Keep();
+        if (click) (_beside, _clicked) = (true, 0);
+        if (click || hotkey) Lend();
     }
 
     /// <summary>
     /// Cuts them off if one of the programs has the keyboard, until the click is dealt with. If a window of ours has it by then, the user
     /// has <see cref="MovedOn"/>. Else they are tied again, and the program has noticed nothing.
     /// </summary>
-    private bool Lend()
+    private void Lend()
     {
         IntPtr focus = GetFocus();
-        if (focus == 0 || ThreadOf(focus) == _ours) return false;
+        if (focus == 0 || ThreadOf(focus) == _ours) return;
         var inside = Inside(_frame, _ours);
         var programs = inside.ConvertAll(ThreadOf);
-        if (!programs.Contains(ThreadOf(focus))) return false;
-        if (PreviewFrames.Mine().Exists(frame => frame != _own && IsChild(frame.Window, focus))) return false; // the business of that pane
+        if (!programs.Contains(ThreadOf(focus))) return;
+        if (PreviewFrames.Mine().Exists(frame => frame != _own && IsChild(frame.Window, focus))) return; // the business of that pane
         lock (_gate)
         {
-            if (_ended) return false;
+            if (_ended) return;
             foreach (uint program in programs)
                 if (Cut(program, _ours, this)) _cut.Add((program, _ours));
             Others(inside, atRest: false);
             (_lent, _touched, _focus, _users) = (true, true, focus, 0);
         }
         (_keep.Interval, _keep.Enabled) = (LoadingMs, true); // it comes after all there is to do
-        return true;
     }
 
     /// <summary>A window of ours has the keyboard, or another program does.</summary>
@@ -492,24 +483,6 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         (_lent, _touched, _focus) = (false, false, 0);
         GetCursorPos(out _mouse);
         _own?.TakeFocus();
-    }
-
-    /// <summary>
-    /// Windows counts clicks anew once a tie is cut: what is the second half of a double click comes as one more first click then, and the
-    /// next as a second one. True: the window has been given what it should have been.
-    /// </summary>
-    private bool Counts(in Message m, int button, bool cut)
-    {
-        var (last, size) = (_click, SystemInformation.DoubleClickSize);
-        int time = GetMessageTime(), at = unchecked((int)m.LParam), nth = m.Msg == button ? 1 : 2;
-        if (last.Nth > 0 && (last.Window, last.Button) == (m.HWnd, button) && time - last.Time <= SystemInformation.DoubleClickTime &&
-            Math.Abs((short)at - (short)last.At) <= size.Width / 2 && Math.Abs((at >> 16) - (last.At >> 16)) <= size.Height / 2) nth = last.Nth + 1;
-        else if (!cut) { _click = default; return false; }
-        _click = (m.HWnd, button, time, at, nth);
-        int right = nth % 2 == 0 && (GetClassLongPtrW(m.HWnd, GCL_STYLE) & CS_DBLCLKS) != 0 ? button + DBLCLK : button;
-        if (right == m.Msg) return false;
-        SendMessageW(m.HWnd, right, m.WParam, m.LParam);
-        return true;
     }
 
     private void Cut(uint thread)
@@ -773,7 +746,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             Untied.Remove((thread, with));
             Own(thread, with, owned);
             Detach(thread, with); // those of windows that are new since, or have their owner again
-            for (int ties = Between(thread, with); ties > 0; ties--) AttachThreadInput(thread, with, true);
+            for (int ties = Between(thread, with); ties > 0; ties--) Attach(thread, with);
             foreach (var frame in PreviewFrames.Holding(thread, with))
                 if (!frame.Programs().Any(other => Untied.ContainsKey((other, with)))) frame.Tied = true;
         }
@@ -824,7 +797,14 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     {
         int ties = 0;
         while (ties < 1000 && AttachThreadInput(thread, with, false)) ties++;
+        if (ties > 0) InputWatch.Changed();
         return ties > 0;
+    }
+
+    internal static void Attach(uint thread, uint with)
+    {
+        AttachThreadInput(thread, with, true);
+        InputWatch.Changed();
     }
 
     /// <summary>How many windows of a thread are right in or owned by one of another's.</summary>
@@ -886,11 +866,10 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         }
         _ask.Dispose();
         _keep.Dispose();
-        Application.RemoveMessageFilter(this);
+        InputWatch.Its.Remove(this);
     }
 
-    private const int WM_ACTIVATEAPP = 0x1C, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
-    private const int DBLCLK = 2, GCL_STYLE = -26, CS_DBLCLKS = 8; // the first: from what tells of a click to what does of a second one
+    private const int WM_ACTIVATEAPP = 0x1C;
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
     private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
@@ -908,9 +887,6 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
-    [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] private static extern int GetMessageTime();
-    [DllImport("user32.dll")] private static extern IntPtr GetClassLongPtrW(IntPtr window, int what);
     [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint which);
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
