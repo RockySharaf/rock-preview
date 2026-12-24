@@ -280,7 +280,7 @@ internal sealed class DocumentView : RichTextBox
     internal static long LastBatchMs;
     /// <summary>How long the last <see cref="Highlight"/> took on the UI thread (diagnostics, PreviewHarness --match).</summary>
     internal static long LastHighlightMs;
-    private const int WM_SETREDRAW = 0x000B, EM_GETEVENTMASK = 0x0400 + 59, EM_SETEVENTMASK = 0x0400 + 69, ENM_REQUESTRESIZE = 0x40000, EM_GETLINECOUNT = 0x00BA, EM_GETSCROLLPOS = 0x0400 + 221, EM_SETSCROLLPOS = 0x0400 + 222;
+    private const int WM_SETREDRAW = 0x000B, EM_GETEVENTMASK = 0x0400 + 59, EM_SETEVENTMASK = 0x0400 + 69, ENM_REQUESTRESIZE = 0x40000, EM_GETLINECOUNT = 0x00BA, EM_POSFROMCHAR = 0x00D6, EM_CHARFROMPOS = 0x00D7, EM_GETSCROLLPOS = 0x0400 + 221, EM_SETSCROLLPOS = 0x0400 + 222;
     private const int EM_EXSETSEL = 0x0400 + 55, EM_GETCHARFORMAT = 0x0400 + 58, EM_SETCHARFORMAT = 0x0400 + 68, EM_GETTEXTRANGE = 0x0400 + 75,
         EM_GETTEXTEX = 0x0400 + 94, EM_GETTEXTLENGTHEX = 0x0400 + 95;
     private const int SCF_SELECTION = 1, CFM_BACKCOLOR = 0x04000000, CFE_AUTOBACKCOLOR = 0x04000000, CFM_COLOR = 0x40000000;
@@ -417,8 +417,12 @@ internal sealed class DocumentView : RichTextBox
             try
             {
                 next = Next(LoadPart(rtf, part, MaxWaitMs));
-                // The first document in a script waits for its fonts too.
-                if (next < rtf.Length && part == FirstPart && !CutShort) next = Next(LoadPart(rtf, part, MaxWaitMs));
+                if (next < rtf.Length && part == FirstPart && !CutShort)
+                {
+                    // The first document in a script waits for its fonts too. That time says nothing of the rest, and doesn't count.
+                    clock.Restart();
+                    next = Next(LoadPart(rtf, part, MaxWaitMs));
+                }
                 if (CutShort |= next < 2 * part) return;
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException) { } // for how the part ends: the next one may do
@@ -541,8 +545,8 @@ internal sealed class DocumentView : RichTextBox
 
     /// <summary>Matches coloured, and the current one with its line (diagnostics).</summary>
     internal (int Count, int Current, int Line, int FirstVisibleLine, int Y, int Height) MatchState =>
-        (_hits.Count, _current, _current >= 0 ? GetLineFromCharIndex(_hits[_current].Start) : -1, GetLineFromCharIndex(GetCharIndexFromPosition(new Point(2, 2))),
-         _current >= 0 ? GetPositionFromCharIndex(_hits[_current].Start).Y : -1, ClientSize.Height);
+        (_hits.Count, _current, _current >= 0 ? GetLineFromCharIndex(_hits[_current].Start) : -1, GetLineFromCharIndex(CharAt(new Point(2, 2))),
+         _current >= 0 ? PlaceOf(_hits[_current].Start).Y : -1, ClientSize.Height);
 
     /// <summary>
     /// The characters RichEdit holds where the current match is coloured, read back by position (EM_GETTEXTRANGE), so
@@ -570,8 +574,8 @@ internal sealed class DocumentView : RichTextBox
             ColourHit(next, PreviewColors.CurrentMatch);
         });
         int start = _hits[next].Start;
-        _seeking = -1; // for the match before
-        if (!LaidOut(start) || GetPositionFromCharIndex(start).Y is var y && (y < 0 || y > ClientSize.Height - Font.Height * 2)) ScrollToChar(start);
+        (_seeking, _placed) = (-1, start); // no longer for the match before
+        if (!LaidOut(start) || PlaceOf(start).Y is var y && (y < 0 || y > ClientSize.Height - Font.Height * 2)) ScrollToChar(start);
         return true;
     }
 
@@ -628,8 +632,8 @@ internal sealed class DocumentView : RichTextBox
         if (_current >= 0 && !_coloured.Contains(_current)) todo.Add(_current);
         if (_blocks == null && ClientSize.Width > 0 && ClientSize.Height > 0 && _coloured.Count < MaxColouredOneByOne)
         {
-            int first = GetCharIndexFromPosition(Point.Empty);
-            int last = GetCharIndexFromPosition(new Point(ClientSize.Width - 1, ClientSize.Height - 1));
+            int first = CharAt(Point.Empty);
+            int last = CharAt(new Point(ClientSize.Width - 1, ClientSize.Height - 1));
             int room = Math.Min(MaxColouredPerScreen, MaxColouredOneByOne - _coloured.Count);
             for (int i = FirstHitEndingAfter(first); i < _hits.Count && _hits[i].Start <= last && todo.Count < room; i++)
                 if (i != _current && !_coloured.Contains(i)) todo.Add(i);
@@ -856,23 +860,35 @@ internal sealed class DocumentView : RichTextBox
         }
     }
 
+    /// <summary>
+    /// Where a character of the stored text is, and which one is at a place. RichTextBox has methods for both. But they compare the
+    /// answer with the length of its Text, and to get that copy all of it, each time. It is also too short (see <see cref="StoredText"/>).
+    /// </summary>
+    private Point PlaceOf(int index)
+    {
+        var place = Point.Empty;
+        SendMessage(Handle, EM_POSFROMCHAR, ref place, (IntPtr)index);
+        return place;
+    }
+
+    private int CharAt(Point place) => (int)SendMessage(Handle, EM_CHARFROMPOS, IntPtr.Zero, ref place);
+
     /// <summary>Has RichEdit lay out the text up to a character, for a little while; false when there is more to do.</summary>
     private bool LaidOut(int index)
     {
         if (_laidOutFor != ClientSize.Width) (_laidOutFor, _laidOut) = (ClientSize.Width, 0);
         if (_laidOut == 0) _step = FirstStep;
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        for (long before = 0; _laidOut < index;)
+        for (long before = 0, now; _laidOut < index; before = now)
         {
-            if (before > LayOutMs) return false;
             int next = Math.Min(_laidOut + _step, index);
-            GetPositionFromCharIndex(next);
+            PlaceOf(next);
             _laidOut = next;
-            long now = clock.ElapsedMilliseconds;
+            now = clock.ElapsedMilliseconds;
             _step = (int)Math.Clamp(_step * StepMs / Math.Max(1, now - before), Math.Max(FirstStep / 4, _step / 4), Math.Min(MaxStep, _step * 4));
-            before = now;
+            if (now >= LayOutMs) break;
         }
-        return true;
+        return _laidOut >= index;
     }
 
     /// <summary>Puts the character a third of the way down, now or once the view has a size (RichEdit can't place text before).</summary>
@@ -898,7 +914,7 @@ internal sealed class DocumentView : RichTextBox
         // when the queued layout work is done.
         for (int pass = 0; pass < 3; pass++)
         {
-            int y = GetPositionFromCharIndex(c).Y;
+            int y = PlaceOf(c).Y;
             if (Math.Abs(y - want) <= Font.Height) break;
             var scroll = Point.Empty;
             SendMessage(Handle, EM_GETSCROLLPOS, IntPtr.Zero, ref scroll);
@@ -1044,6 +1060,9 @@ internal sealed class DocumentView : RichTextBox
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref Point lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, ref Point wParam, IntPtr lParam);
 
     /// <param name="find">Colours its matches in each paragraph (\highlight4); null = no colours, the RTF as always.</param>
     /// <param name="colors">The text colours; null = the set for this run.</param>

@@ -60,6 +60,28 @@ public sealed class LongDocumentTests
     });
 
     [Fact]
+    public void A_match_after_many_tables_shows() => Run((window, view) =>
+    {
+        // What ends their cells and rows isn't in the Text of a RichTextBox: the match is beyond its end.
+        var rtf = new StringBuilder(@"{\rtf1\ansi ");
+        for (int i = 0; i < 1000; i++) rtf.Append(@"\trowd\cellx2000\cellx4000\pard\intbl ").Append(i).Append(@"\cell x\cell\row ");
+        view.SetDocument(new PreviewResult("a.rtf", PreviewKind.Document, "RTF") { Rtf = rtf.Append(@"\pard here it is\par}").ToString() });
+        view.Highlight(s => Every(s, "here"));
+        Arrives(view, "here");
+        Assert.InRange(FirstLine(view), 900, 1000);
+    });
+
+    [Fact]
+    public void The_way_to_a_match_takes_no_copies_of_the_text() => Run((window, view) =>
+    {
+        view.SetDocument(Book());
+        view.Highlight(s => Every(s, Last));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Arrives(view, Last);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 2 * view.TextLength);
+    });
+
+    [Fact]
     public void A_view_that_has_no_room_yet_goes_to_the_match_later() => Run((window, view) =>
     {
         view.Hide();
@@ -104,6 +126,8 @@ public sealed class LongDocumentTests
         view.FindNext(true); // the last one
         Assert.True(view.Seeking);
         view.FindNext(false); // and back
+        Assert.False(view.Seeking);
+        window.Width -= 100; // which leaves the view there
         Assert.False(view.Seeking);
         Pump(300);
         Shows(view, First);
