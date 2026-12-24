@@ -21,6 +21,7 @@ internal sealed class PreviewFrame
     private readonly object _gate = new();
     private uint _its; // the thread it belongs to
     private bool _tied, _left;
+    private volatile bool _taking;
 
     /// <summary>To be made on the thread of the window it is to be in.</summary>
     public PreviewFrame(IntPtr host, int width, int height)
@@ -91,6 +92,19 @@ internal sealed class PreviewFrame
     }
 
     /// <summary>
+    /// The user has gone elsewhere: the program loses the keyboard, if it has it. That may wait for the program, though none of ours does.
+    /// Not while it is tied to ours: that would lose it.
+    /// </summary>
+    public void TakeFocus()
+    {
+        _taking = true;
+        if (!PostThreadMessageW(_its, WM_APP + 1, 0, 0)) _taking = false;
+    }
+
+    /// <summary>It is still at that.</summary>
+    public bool Taking => _taking;
+
+    /// <summary>
     /// The program is done with it: it goes, with whatever is left in it. That waits for the program, though none of ours does.
     /// When the program doesn't answer, it goes once there is nothing left in it. On any thread.
     /// </summary>
@@ -113,6 +127,11 @@ internal sealed class PreviewFrame
                 if (m.W != 0) break;
                 closing = true;
                 SetTimer(0, 0, 1000, 0);
+            }
+            else if (m is { Window: 0, What: WM_APP + 1 })
+            {
+                if (!Tied && InputTie.ThreadOf(GetForegroundWindow()) != InputTie.ThreadOf(GetFocus())) SetFocus(0); // or the user is with it, outside of ours
+                _taking = false;
             }
             else DispatchMessageW(ref m);
             if (closing && GetWindow(Window, GW_CHILD) == 0) break;
@@ -184,6 +203,7 @@ internal sealed class PreviewFrame
     [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr SetParent(IntPtr window, IntPtr parent);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);

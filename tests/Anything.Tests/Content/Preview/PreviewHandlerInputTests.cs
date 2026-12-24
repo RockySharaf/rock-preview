@@ -181,7 +181,8 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
-    [InlineData("left 1 4000", 1)] // hangs as it loses the keyboard
+    [InlineData("loses 1 4000", 1)] // hangs as it loses the keyboard,
+    [InlineData("left 1 4000", 1)] // right after that
     [InlineData("left 1 4000", 2)] // (and a double click)
     [InlineData("left 1 4000", 0)] // (and a click as soon as it answers)
     [InlineData("later 4 4000 waits", 1)]
@@ -198,7 +199,8 @@ public sealed partial class PreviewHandlerHostTests
                 Until(() => s.Loaded.ElapsedMilliseconds > 700, 5000);
                 s.ClickPreview();
             }
-            s.Goes(5000, 'b', againEvery: 500);
+            if (place[0] == 'l' && place.EndsWith("waits")) s.Goes(5000, 'b', againEvery: 500);
+            else s.Goes(AtOnce, 'b');
             if (clicks == 0) Assert.True(Until(s.Answers, 9000));
             else Thread.Sleep(7000);
             if (clicks == 2) s.ClickPreview();
@@ -230,6 +232,55 @@ public sealed partial class PreviewHandlerHostTests
             s.Goes(AtOnce, 'd');
             Assert.Equal(0, s.Stopped);
         }, settle: 500);
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("nowhere", true)]
+    [InlineData("nowhere", false)]
+    [InlineData("loses 1 4000", true)] // hangs as it loses the keyboard
+    [InlineData("nowhere +inner", true)]
+    public void Double_clicks_and_drags_beside_a_previewer_with_the_keyboard_are_what_they_were(string place, bool list)
+    {
+        Guid previewer = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(previewer));
+            for (char letter = 'u'; letter < 'x'; letter++)
+            {
+                s.TypeInPreview(letter);
+                s.DoubleClick(list);
+                Assert.True(Until(() => (list ? s.Opened : s.Doubles) == letter - 'u' + 1, AtOnce), s.Said + s.Focus());
+                Assert.True(Until(s.Answers, 9000)); // one of them hangs the first time
+                if (!list) { s.TypeInPreview((char)(letter - 20), click: false, pause: 100); continue; }
+                s.TypeInPreview((char)(letter - 10));
+                s.Drag();
+                Assert.True(Until(() => s.Drags == letter - 'u' + 1, AtOnce), s.Said + s.Focus());
+            }
+            s.Goes(AtOnce, 'b');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(false)]
+    [InlineData(true)] // with a menu of ours, for a while
+    public void The_keyboard_stays_with_a_previewer_when_a_click_beside_it_takes_none(bool menu)
+    {
+        Guid good = Start("nowhere");
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(good));
+            s.TypeInPreview('x');
+            for (char letter = 'f'; letter < 'k'; letter++)
+            {
+                if (menu) s.ChooseFromMenu();
+                else s.ClickLabel();
+                s.TypeInPreview(letter, click: false, pause: 60);
+            }
+            Assert.Equal(0, s.Lost);
+            s.Goes(AtOnce, 'b');
+            Assert.Equal((1, 0), (s.Lost, s.Stopped));
+        });
     }
 
     [ScreenFact, Trait("Needs", "screen")]
@@ -404,7 +455,9 @@ public sealed partial class PreviewHandlerHostTests
     {
         readonly TextBox _box = new() { Bounds = new Rectangle(400, 40, 200, 30) };
         readonly Button _button = new() { Bounds = new Rectangle(400, 120, 120, 40), Text = "press" };
-        Point _atBox, _atButton, _atPreview;
+        readonly Label _label = new() { Bounds = new Rectangle(540, 120, 120, 40), Text = "takes no keyboard" };
+        readonly ListView _list = new() { Bounds = new Rectangle(400, 180, 260, 150), View = View.List, Items = { "one", "two" } };
+        Point _atBox, _atButton, _atPreview, _atLabel, _atItem;
         IntPtr _window;
         int _pressed, _stopped;
         string _text = "";
@@ -414,6 +467,7 @@ public sealed partial class PreviewHandlerHostTests
         public readonly StringBuilder Said = new();
         public readonly Stopwatch Loaded = new();
         public int Stopped => Volatile.Read(ref _stopped);
+        public volatile int Doubles, Opened, Drags, Chosen;
 
         public Stage(PreviewHandlerHost.HangRules hang, int settle)
         {
@@ -422,7 +476,11 @@ public sealed partial class PreviewHandlerHostTests
             _button.Click += (_, _) => Interlocked.Increment(ref _pressed);
             _box.TextChanged += (_, _) => Volatile.Write(ref _text, _box.Text);
             Host.Stopped += (_, _) => Interlocked.Increment(ref _stopped);
-            Form.Controls.AddRange([Host, _box, _button]);
+            _label.MouseDoubleClick += (_, _) => Doubles++;
+            _label.MouseUp += (_, e) => { if (e.Button == MouseButtons.Right) Chosen += Menu(); };
+            _list.ItemActivate += (_, _) => Opened++;
+            _list.ItemDrag += (_, _) => Drags++;
+            Form.Controls.AddRange([Host, _box, _button, _label, _list]);
         }
 
         public void Prepare() => Form.Invoke(() =>
@@ -437,8 +495,21 @@ public sealed partial class PreviewHandlerHostTests
                 Form.TopMost = true;
             }
             Point Middle(Control c) => c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
-            (_atBox, _atButton, _atPreview) = (Middle(_box), Middle(_button), Middle(Host));
+            (_atBox, _atButton, _atPreview, _atLabel) = (Middle(_box), Middle(_button), Middle(Host), Middle(_label));
+            var item = _list.Items[1].Bounds;
+            _atItem = _list.PointToScreen(new Point(item.X + 20, item.Y + item.Height / 2));
         });
+
+        /// <summary>One of Windows' own; what is chosen from it.</summary>
+        int Menu()
+        {
+            nint menu = CreatePopupMenu();
+            AppendMenuW(menu, 0, 1, "one");
+            AppendMenuW(menu, 0, 2, "two");
+            int chosen = TrackPopupMenu(menu, 0x100, _atLabel.X, _atLabel.Y, 0, Form.Handle, 0); // TPM_RETURNCMD
+            DestroyMenu(menu);
+            return chosen;
+        }
 
         static string Tell(nint w)
         {
@@ -559,6 +630,38 @@ public sealed partial class PreviewHandlerHostTests
 
         public void ClickPreview() => Click(_atPreview);
 
+        public void ClickLabel() => Click(_atLabel);
+
+        public void DoubleClick(bool list)
+        {
+            Click(list ? _atItem : _atLabel);
+            PressMouse();
+        }
+
+        public void Drag()
+        {
+            Move(_atItem);
+            mouse_event(2, 0, 0, 0, 0);
+            for (int i = 1; i <= 20; i++) { SetCursorPos(_atItem.X + 2 * i, _atItem.Y + 2 * i); Thread.Sleep(5); }
+            mouse_event(4, 0, 0, 0, 0);
+            Thread.Sleep(30);
+        }
+
+        /// <summary>The second item of the menu, by the keyboard.</summary>
+        public void ChooseFromMenu()
+        {
+            int before = Chosen;
+            Move(_atLabel);
+            mouse_event(8, 0, 0, 0, 0);
+            mouse_event(16, 0, 0, 0, 0);
+            Thread.Sleep(400);
+            foreach (byte key in new byte[] { 0x28, 0x28, 0x0D }) { keybd_event(key, 0, 0, 0); keybd_event(key, 0, 2, 0); Thread.Sleep(30); }
+            Assert.True(Until(() => Chosen == before + 2, AtOnce), $"{Chosen - before} was chosen. {Focus()}");
+        }
+
+        /// <summary>How often the previewer has heard that it lost the keyboard.</summary>
+        public int Lost => (int)GetPropW(_window, "Lost");
+
         public void ComeAndClick(int ms)
         {
             SetCursorPos(_atPreview.X, _atPreview.Y);
@@ -623,6 +726,10 @@ public sealed partial class PreviewHandlerHostTests
         keybd_event(key, 0, 2, 0);
     }
 
+    [DllImport("user32.dll")] static extern nint CreatePopupMenu();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool AppendMenuW(nint menu, uint flags, nint id, string text);
+    [DllImport("user32.dll")] static extern int TrackPopupMenu(nint menu, uint flags, int x, int y, int none, nint window, nint nothing);
+    [DllImport("user32.dll")] static extern bool DestroyMenu(nint menu);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")] static extern int GetWindowLongW(nint window, int which);

@@ -373,12 +373,9 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             using var host = New(hang: new(AskMs: 100_000, WatchMs: 100));
             Assert.True(host.Load(@"C:\some\file.doc", told, outOfProcess: true, 20_000), host.Error);
             IntPtr window = Window(host);
-            using var tie = new InputTie(GetWindow(host.Handle, 5), 100_000, 100); // as another pane's would be
-            SetFocus(window);
+            using var tie = new InputTie(GetWindow(host.Handle, 5), 20, 100); // as another pane's would be, which notices first
             PostMessageW(window, 0x8000, 0, 0);
-            Thread.Sleep(200);
-            var click = Message.Create(host.Handle, 0x201, 0, 0);
-            tie.PreFilterMessage(ref click);
+            Thread.Sleep(400);
             Assert.False(SharesInput(host, window));
             Pump(() => InputTie.Answers(window, 50), 3000);
             Pump(() => SharesInput(host, window), 1000);
@@ -441,9 +438,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// <summary>Gives a window the keyboard and waits until it was taken from it and given back.</summary>
     static void ComesBack(IntPtr window, Action meanwhile)
     {
-        // A program may wait two seconds for Windows' text input the first time, on a desktop without its program (ctfmon).
-        Pump(() => { SetFocus(window); return GetFocus() == window; }, 5000);
-        Assert.Equal(window, GetFocus());
+        HasFocus(window);
         bool taken = false;
         Pump(() =>
         {
@@ -544,6 +539,119 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             Within(2000, () => { Application.DoEvents(); SetFocus(host.Handle); return true; });
             Assert.Equal(host.Handle, GetFocus());
         });
+    }
+
+    [Theory]
+    [InlineData(0x201)] // a click beside it,
+    [InlineData(0x206)] // the second half of a double one,
+    [InlineData(0x312)] // or the hotkey
+    public void Nothing_waits_for_a_previewer_that_hangs_as_it_loses_the_keyboard(int message)
+    {
+        Guid slow = Start("loses 1 2500");
+        OnWindowThread(() =>
+        {
+            using var host = New(hang: new(AskMs: 100_000)); // nothing else notices it
+            Assert.True(host.Load(@"C:\some\file.doc", slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            HasFocus(window);
+            PostMessageW(host.Handle, (uint)message, 0, 0);
+            Within(1500, () => { Application.DoEvents(); SetFocus(host.Handle); return true; });
+            for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 1500; Thread.Sleep(10)) Within(1000, () => { Application.DoEvents(); return true; });
+            Assert.Equal(host.Handle, GetFocus());
+            Pump(() => InputTie.Answers(window, 100) && FocusOf(ThreadOf(window)) == 0, 5000);
+            Assert.Equal((1, 0), (GetPropW(window, "Lost"), FocusOf(ThreadOf(window))));
+            Pump(() => false, 1000);
+            Assert.Equal(0, Ties(ThreadOf(window), ThreadOf(host.Handle))); // the user hasn't come back
+            host.Touch();
+            Pump(() => SharesInput(host, window), 3000);
+            Assert.Equal(1, Ties(ThreadOf(window), ThreadOf(host.Handle)));
+        });
+    }
+
+    [Fact]
+    public void A_click_that_takes_no_keyboard_leaves_it_to_the_previewer()
+    {
+        Guid good = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using var form = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-30_000, -30_000) };
+            using var host = New();
+            var had = new List<IntPtr>();
+            using var label = new Clicks { At = () => had.Add(GetFocus()) };
+            form.Controls.AddRange([host, label]);
+            _ = form.Handle;
+            Assert.True(host.Load(@"C:\some\file.doc", good, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            HasFocus(window);
+            IntPtr lost = GetPropW(window, "Lost");
+            for (int times = 0; times < 5; times++)
+            {
+                PostMessageW(label.Handle, 0x201, 0, 0);
+                PostMessageW(label.Handle, 0x202, 0, 0);
+                Pump(() => label.Heard.Count == 2 * times + 2 && GetFocus() == window, 1000);
+                Assert.Equal(window, GetFocus());
+                Assert.Equal(1, Ties(ThreadOf(window), ThreadOf(host.Handle)));
+            }
+            Assert.Equal((10, lost), (label.Heard.Count, GetPropW(window, "Lost")));
+            Assert.All(had, focus => Assert.Equal(0, focus)); // it was cut each time the click arrived
+        });
+    }
+
+    [Theory]
+    [InlineData("201 202 201 202", "201 202 203 202")]
+    [InlineData("204 205 204 205", "204 205 206 205")]
+    [InlineData("201 202 204 205", "201 202 204 205")]
+    [InlineData("201 202 201 202 203 202 201 202", "201 202 203 202 201 202 203 202")] // Windows begins to count at the second one
+    [InlineData("203 202 201 202 203 202", "203 202 201 202 203 202")] // the first half of that one was before the previewer had the keyboard
+    [InlineData("201 202 201 202", "201 202 201 202", 5)] // too far apart
+    [InlineData("201 202 201 202", "201 202 201 202", 0, 700)] // too late
+    [InlineData("201 202 201 202", "201 202 201 202", 0, 0, false)]
+    public void A_double_click_is_one_whatever_was_cut_at_its_first_half(string comes, string arrives, int apart = 0, int wait = 0, bool hasFocus = true)
+    {
+        Guid good = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            using var beside = new Clicks { Takes = true };
+            Assert.True(host.Load(@"C:\some\file.doc", good, outOfProcess: true, 20_000), host.Error);
+            if (hasFocus) HasFocus(Window(host));
+            else SetFocus(beside.Handle);
+            int at = 50;
+            foreach (string message in comes.Split(' '))
+            {
+                PostMessageW(beside.Handle, Convert.ToUInt32(message, 16), 0, at << 16 | at);
+                Application.DoEvents();
+                if (message is not ("202" or "205")) continue;
+                at += apart;
+                Thread.Sleep(wait);
+            }
+            Assert.Equal(arrives, string.Join(" ", beside.Heard.Select(message => message.ToString("X"))));
+        });
+    }
+
+    /// <summary>What hears of clicks, and may take the keyboard with them.</summary>
+    sealed class Clicks : Control
+    {
+        public readonly List<int> Heard = new();
+        public bool Takes;
+        public Action At = () => { };
+        public Clicks() => _ = Handle;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg is < 0x201 or > 0x209) { base.WndProc(ref m); return; }
+            Heard.Add(m.Msg);
+            At();
+            if (Takes) SetFocus(Handle);
+        }
+    }
+
+    /// <summary>Gives a window the keyboard, and has its program deal with that. (It may wait two seconds for Windows' text input the
+    /// first time, on a desktop without its program, ctfmon.)</summary>
+    static void HasFocus(IntPtr window)
+    {
+        Pump(() => { SetFocus(window); return GetFocus() == window && InputTie.Answers(window, 100); }, 8000);
+        Assert.Equal(window, GetFocus());
     }
 
     [Fact]
@@ -713,7 +821,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// <summary>
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
     /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the file,
-    /// "shown": at once; "told": when its window gets message 0x8000; "click": in the middle of a click in there, with "+shy" none
+    /// "shown": at once; "loses": as its window hears that it loses the keyboard (it counts that in "Lost"), "left": right after that; "told": when its window gets message 0x8000; "click": in the middle of a click in there, with "+shy" none
     /// activates its window; "... waits": but answers calls and sent messages meanwhile; "+three": it has three windows in the frame,
     /// "+owned": one that ours owns and that can be seen, "+tip": one that can't, "+inner": another thread's in its own, "+both": which
     /// hangs when it does; "+replaces": it has a new window after the hang; "+mute": four threads that never answer have windows in its
@@ -1033,8 +1141,12 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             // "left": stops in the very moment its window has lost the focus.
             class Left : NativeWindow
             {
+                [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr window, string name, IntPtr value);
+                int _lost;
+
                 protected override void WndProc(ref Message m)
                 {
+                    if (m.Msg == 8) { SetProp(m.HWnd, "Lost", (IntPtr)(++_lost)); Program.At("loses"); } // WM_KILLFOCUS
                     if (m.Msg == 2) Program.At("destroy");
                     if (m.Msg == 0x21) Program.At("click"); // WM_MOUSEACTIVATE
                     if (m.Msg == 0x21 && Program.Has("+shy")) { m.Result = (IntPtr)3; return; } // MA_NOACTIVATE

@@ -11,7 +11,7 @@ namespace Anything.Preview.Interop;
 /// that thread's can be tied to ours: one line for all their clicks and keys, one focus. That gives a previewer the keyboard
 /// inside our window. But when its program hangs, our clicks wait behind the ones it doesn't take, and taking the focus from
 /// it waits for its answer. So the tie is made only when the user comes to the preview with the mouse, once the file is loaded
-/// and the program is done with it; and it is cut while that hangs. Its window stays where it is.
+/// and the program is done with it; and it is cut when they go on elsewhere, and while that hangs. Its window stays where it is.
 /// </summary>
 internal sealed class InputTie : IMessageFilter, IDisposable
 {
@@ -51,6 +51,8 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private long _nowhere;                            // since when the keyboard is nowhere (see Nowhere),
     private bool _stranded;                           // and whether a click into a window in the frame is why
     private long _amid;                               // when one was last tied just as a click came in (see Mend)
+    private bool _lent;                               // cut only for a click beside, or for our hotkey: nothing is wrong (see PreFilterMessage)
+    private (IntPtr Window, int Button, int Time, int At, int Nth) _click; // the last one there since such a cut (see Counts)
     private bool _held, _ended, _had;
     private int _heldTimes;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
@@ -73,7 +75,13 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         _keep.Tick += (_, _) =>
         {
             Keep();
-            if (Comes()) Touch();
+            if (_lent)
+            {
+                if (!Elsewhere() && InTheMiddle()) return;
+                Look();
+                Refocus();
+            }
+            else if (Comes()) Touch();
             else if (_apart && _users == 0) _keep.Interval = 10 * ApartMs; // the user is elsewhere; until the next Look, that is
         };
         _keep.Enabled = loading;
@@ -230,8 +238,8 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         lock (_gate)
         {
             if (_ended) return;
-            (_loading, _settling, _apart, _focus) = (true, false, false, 0);
-            _users = GetFocus() is var now && Within(now) ? _host : now;
+            _users = GetFocus() is var now && (Within(now) || _lent && now == 0) ? _host : now;
+            (_loading, _settling, _apart, _lent, _focus) = (true, false, false, false, 0);
             _ask.Change(LoadingMs, System.Threading.Timeout.Infinite);
         }
         Part();
@@ -245,7 +253,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         _apart = (now || _apart) && _cut.Count > 0;
         bool keep = _settling || _apart;
         if (keep && !_keep.Enabled) _users = GetFocus();
-        _keep.Interval = _settling ? LoadingMs : ApartMs;
+        _keep.Interval = _settling || _lent ? LoadingMs : ApartMs;
         _keep.Enabled = keep;
     }
 
@@ -349,14 +357,15 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         else if (_empty == 0) _empty = Environment.TickCount64;
         // A program can hang and still answer (one in .NET that waits for something). Then the clicks tell: a timer comes after
         // every one there is for this thread, so if some are waiting still, another program is first in line and doesn't move.
-        _heldTimes = GetQueueStatus(QS_KEY | QS_MOUSE) >> 16 != 0 ? _heldTimes + 1 : 0;
+        _heldTimes = !_lent && GetQueueStatus(QS_KEY | QS_MOUSE) >> 16 != 0 ? _heldTimes + 1 : 0;
         bool well = false, mended = false;
         lock (_gate)
         {
             lock (Untied) _cut.RemoveWhere(tie => !Untied.ContainsKey(tie)); // another pane has tied them again
-            if (_cut.Count == 0) (_held, _beside) = (false, false);
+            if (_cut.Count == 0) (_held, _beside, _lent) = (false, false, false);
             // One can hang and answer here, too: then it hasn't taken a click that has left the keyboard nowhere a second ago.
             else if (!Nowhere() && _stranded && _clicked < _nowhere && GetForegroundWindow() == 0) _held = true;
+            if (_lent && Elsewhere()) MovedOn();
             if (_heldTimes >= HeldTimes)
             {
                 _heldTimes = 0;
@@ -368,15 +377,16 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                 Adopt(inside);
                 if (_silentSince != 0 && JustClicked && !Nowhere() && inside.TrueForAll(window => Answers(window, 50))) _silentSince = 0;
                 // One that has only just come round may be about to take a click from before (see Takes).
-                well = _silentSince == 0 && (JustClicked || Environment.TickCount64 - _well >= _wellMs);
+                well = _silentSince == 0 && (_lent || JustClicked || Environment.TickCount64 - _well >= _wellMs);
                 if (well)
                 {
                     (_settling, _wellMs) = (false, WellMs);
                     mended = Mend();
                 }
             }
+            _lent &= !mended && _silentSince == 0 && !_held;
             // With the focus nowhere, Windows would tell that program, not us, when the user goes to another window.
-            if (_cut.Count > 0 && _focus != 0 && GetFocus() == 0) SetFocus(_host);
+            if (_cut.Count > 0 && _focus != 0 && !_lent && GetFocus() == 0) SetFocus(_host);
             Suspicious = _heldTimes > 0 || _settling || Nowhere() || _silentSince == 0 && !_held && (JustClicked || _cut.Count > 0 && !mended);
             KeepApart(well);
             bool atRest = !_settling && !_held && _silentSince == 0;
@@ -417,7 +427,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                     if (Untied.Count > 0) Share(Inside(_frame, _ours).ConvertAll(ThreadOf));
             if (_cut.Count == 0 && !(click && Environment.TickCount64 - _amid < 1000)) return false;
             _held = false;
-            if (click && UnderTheMouse() is var there && (there != 0 || !_beside)) (_clicked, _clickedIn, _touched) = (Environment.TickCount64, there, true);
+            if (click && UnderTheMouse() is var there && (there != 0 || !_beside)) (_clicked, _clickedIn, _touched, _lent) = (Environment.TickCount64, there, true, false);
             return click || !_apart;
         }
     }
@@ -427,19 +437,78 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     private bool JustClicked => Environment.TickCount64 - _clicked < 1000;
 
-    /// <summary>A click outside of the program that has the focus takes it away, and so does our hotkey: that would wait for it.</summary>
+    /// <summary>
+    /// A click beside the preview takes the keyboard from the program that has it, and so does our hotkey. Tied, ours waits while that
+    /// takes note; and if it hangs just then, all that the user does next waits as well. So before that they are cut off from each other.
+    /// </summary>
     public bool PreFilterMessage(ref Message m)
     {
-        if (_keep.Enabled && m.Msg is WM_KEYDOWN or WM_SYSKEYDOWN or WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY) Keep();
-        if (m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN) (_beside, _clicked) = (true, 0);
-        if (m.Msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN or WM_HOTKEY &&
-            ThreadOf(GetFocus()) is var program && program != 0 && program != _ours && Inside(_frame, _ours).Exists(window => ThreadOf(window) == program) &&
-            !Answers(GetFocus(), ClickPatienceMs))
+        int button = m.Msg switch
         {
-            Unanswered(ClickPatienceMs);
-            lock (_gate) Cut(program);
+            WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN => m.Msg,
+            WM_LBUTTONDOWN + DBLCLK or WM_RBUTTONDOWN + DBLCLK or WM_MBUTTONDOWN + DBLCLK or WM_XBUTTONDOWN + DBLCLK => m.Msg - DBLCLK,
+            _ => 0,
+        };
+        if (_keep.Enabled && (button != 0 || m.Msg is WM_KEYDOWN or WM_SYSKEYDOWN or WM_HOTKEY)) Keep();
+        if (button != 0) (_beside, _clicked) = (true, 0);
+        bool cut = (button != 0 || m.Msg == WM_HOTKEY) && Lend();
+        return button is not (0 or WM_XBUTTONDOWN) && Counts(m, button, cut);
+    }
+
+    /// <summary>
+    /// Cuts them off if one of the programs has the keyboard, until the click is dealt with. If a window of ours has it by then, the user
+    /// has <see cref="MovedOn"/>. Else they are tied again, and the program has noticed nothing.
+    /// </summary>
+    private bool Lend()
+    {
+        IntPtr focus = GetFocus();
+        if (focus == 0 || ThreadOf(focus) == _ours) return false;
+        var inside = Inside(_frame, _ours);
+        var programs = inside.ConvertAll(ThreadOf);
+        if (!programs.Contains(ThreadOf(focus))) return false;
+        if (PreviewFrames.Mine().Exists(frame => frame != _own && IsChild(frame.Window, focus))) return false; // the business of that pane
+        lock (_gate)
+        {
+            if (_ended) return false;
+            foreach (uint program in programs)
+                if (Cut(program, _ours, this)) _cut.Add((program, _ours));
+            Others(inside, atRest: false);
+            (_lent, _touched, _focus, _users) = (true, true, focus, 0);
         }
-        return false;
+        (_keep.Interval, _keep.Enabled) = (LoadingMs, true); // it comes after all there is to do
+        return true;
+    }
+
+    /// <summary>A window of ours has the keyboard, or another program does.</summary>
+    private bool Elsewhere() => GetFocus() != 0 || GetActiveWindow() != GetAncestor(_host, GA_ROOT);
+
+    /// <summary>
+    /// The program hears that it has lost the keyboard from the frame's thread, which may wait for it. It is left alone from now on, as
+    /// before the user came to it.
+    /// </summary>
+    private void MovedOn()
+    {
+        (_lent, _touched, _focus) = (false, false, 0);
+        GetCursorPos(out _mouse);
+        _own?.TakeFocus();
+    }
+
+    /// <summary>
+    /// Windows counts clicks anew once a tie is cut: what is the second half of a double click comes as one more first click then, and the
+    /// next as a second one. True: the window has been given what it should have been.
+    /// </summary>
+    private bool Counts(in Message m, int button, bool cut)
+    {
+        var (last, size) = (_click, SystemInformation.DoubleClickSize);
+        int time = GetMessageTime(), at = unchecked((int)m.LParam), nth = m.Msg == button ? 1 : 2;
+        if (last.Nth > 0 && (last.Window, last.Button) == (m.HWnd, button) && time - last.Time <= SystemInformation.DoubleClickTime &&
+            Math.Abs((short)at - (short)last.At) <= size.Width / 2 && Math.Abs((at >> 16) - (last.At >> 16)) <= size.Height / 2) nth = last.Nth + 1;
+        else if (!cut) { _click = default; return false; }
+        _click = (m.HWnd, button, time, at, nth);
+        int right = nth % 2 == 0 && (GetClassLongPtrW(m.HWnd, GCL_STYLE) & CS_DBLCLKS) != 0 ? button + DBLCLK : button;
+        if (right == m.Msg) return false;
+        SendMessageW(m.HWnd, right, m.WParam, m.LParam);
+        return true;
     }
 
     private void Cut(uint thread)
@@ -501,7 +570,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         // One that was tied just as a click came in may have lost the keyboard to ours again, as that was brought to the front.
         bool clicked = JustClicked, amid = clicked && _amid != 0;
         if (_cut.Count == 0 && !amid) return true;
-        var alone = clicked ? new() : _cut.Where(tie => tie.With == _ours && (!_touched || TakesFocus(tie.Thread))).ToHashSet();
+        var alone = clicked || _lent ? new() : _cut.Where(tie => tie.With == _ours && (!_touched || TakesFocus(tie.Thread))).ToHashSet();
         if (alone.Count > 0)
         {
             _focus = 0; // the user has moved on
@@ -509,8 +578,11 @@ internal sealed class InputTie : IMessageFilter, IDisposable
                 foreach (var tie in alone)
                     if (Untied.TryGetValue(tie, out var by)) by.Remove(this); // another pane may see to it
         }
-        if ((_cut.Count > alone.Count || amid) && (!Answer(50) || InTheMiddle() || JustClicked != clicked)) // while that waits, a click may come in
+        bool answers = true; // while that waits, a click may come in
+        if ((_cut.Count > alone.Count || amid) &&
+            (_own is { Taking: true } || !(answers = Answer(_lent ? ClickPatienceMs : 50u)) || InTheMiddle() || JustClicked != clicked))
         {
+            if (_lent && !answers) Unanswered(ClickPatienceMs);
             if (clicked) _clicked = Environment.TickCount64;
             else _well = Environment.TickCount64;
             return false;
@@ -535,9 +607,10 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         return true;
     }
 
-    /// <summary>A mouse button is down, or one of the programs shows a menu: tied now, it would lose the mouse. Or a click isn't over.</summary>
+    /// <summary>A mouse button is down, or one of the programs or ours shows a menu: tied now, it would lose the mouse. Or a click isn't over.</summary>
     private bool InTheMiddle() => GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0 || GetAsyncKeyState(VK_MBUTTON) < 0 || Nowhere() ||
-        Environment.TickCount64 - _clicked < ClickMs || Inside(_frame, _ours).Exists(window => (InfoOf(ThreadOf(window)).Flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0);
+        Environment.TickCount64 - _clicked < ClickMs ||
+        Inside(_frame, _ours).ConvertAll(ThreadOf).Append(_ours).Any(thread => (InfoOf(thread).Flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0);
 
     /// <summary>
     /// A click into a window of a program that isn't tied takes the keyboard from ours, which gets it back when that program has dealt
@@ -715,6 +788,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             if (!Untied.TryGetValue(tie, out var by)) return true;
             if (by.Any(pane => pane._loading || pane._settling && !JustClicked)) return false;
+            if (PreviewFrames.Holding(tie.Thread, tie.With).Exists(frame => frame.Taking)) return false; // ours would lose the keyboard
             foreach (var pane in by) pane._settling = false;
             Tie(tie.Thread, tie.With, tie.With == _ours ? SeenOrForInput : _ => true);
             return true;
@@ -815,6 +889,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     private const int WM_ACTIVATEAPP = 0x1C, WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
+    private const int DBLCLK = 2, GCL_STYLE = -26, CS_DBLCLKS = 8; // the first: from what tells of a click to what does of a second one
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
     private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
@@ -832,6 +907,9 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint to, bool attached);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern int GetMessageTime();
+    [DllImport("user32.dll")] private static extern IntPtr GetClassLongPtrW(IntPtr window, int what);
     [DllImport("user32.dll")] private static extern uint GetQueueStatus(uint which);
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
