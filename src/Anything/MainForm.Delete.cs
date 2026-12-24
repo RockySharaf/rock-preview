@@ -131,12 +131,18 @@ internal sealed partial class MainForm
         _deleteWatch.Start();
     }
 
-    /// <summary>Lets go of the previewed file when the delete takes it in, remembering it to show again if it is still there after.</summary>
+    /// <summary>
+    /// Lets go of the previewed file when the delete takes it in, remembering it to show again if it is still there after. Waits for
+    /// other programs that are still putting away what the delete takes in, this file or one shown before.
+    /// </summary>
     void HoldPreviewFor(DeleteUnderWay delete)
     {
-        if (_preview.CurrentPath is not { } shown || !delete.Holds(shown, _tab)) return;
-        ClearPreview(free: true);
-        delete.Held = shown;
+        if (_preview.CurrentPath is { } shown && delete.Holds(shown, _tab))
+        {
+            ClearPreview();
+            delete.Held = shown;
+        }
+        Anything.Preview.Interop.OutsideHandler.WaitUntilFree(path => delete.Holds(path, _tab));
     }
 
     /// <summary>

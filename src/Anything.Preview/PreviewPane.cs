@@ -289,10 +289,10 @@ public sealed class PreviewPane : UserControl
     }
 
     /// <summary>
-    /// Clears the pane and releases everything (media, handlers, bitmaps). Another program that shows the file does so a little
-    /// later; it is waited for only when the file is to be <paramref name="free"/> afterwards, to be renamed or deleted.
+    /// Clears the pane and releases everything (media, handlers, bitmaps). Another program that shows the file puts it away a
+    /// little later (<see cref="OutsideHandler.WaitUntilFree"/>).
     /// </summary>
-    public void Clear(bool free = false)
+    public void Clear()
     {
         _cts?.Cancel();
         _generation++;
@@ -300,7 +300,7 @@ public sealed class PreviewPane : UserControl
         _match = null;
         _showOriginal = _download = false;
         _renderedWith = null;
-        ResetContent(free);
+        ResetContent();
         _name.Text = "";
         _sub.Text = "";
         _footer.Text = "";
@@ -314,7 +314,7 @@ public sealed class PreviewPane : UserControl
         return new Size(Math.Max(0, s.Width), Math.Max(0, s.Height));
     }
 
-    private void ResetContent(bool free = false)
+    private void ResetContent()
     {
         _loadingTimer.Stop();
         _loading.Visible = false;
@@ -328,7 +328,7 @@ public sealed class PreviewPane : UserControl
         _headLines = 0;
         _banner.Set(null, null, null);
         _mediaView?.Stop();
-        _handlerHost?.Unload(wait: free);
+        _handlerHost?.Unload();
         _imageView?.Clear();
         _infoView?.Clear();
         _textView?.SetText("");

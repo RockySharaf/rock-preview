@@ -744,15 +744,17 @@ internal sealed partial class MainForm
 
     /// <summary>
     /// Lets go of the previewed file before it (or a folder holding it) is renamed from the results: a played or paused
-    /// media file stays open in the player, and the shell would report it as in use by Rock Preview. True when it did:
+    /// media file stays open in the player, and the shell would report it as in use by Rock Preview. Another program
+    /// may still be putting away one that was shown just before: that is waited for. True when it let go of a file:
     /// when the rename then doesn't happen (cancelled, or it failed), <see cref="QueuePreview"/> shows the selection
     /// again, as a selection change would. Deletes hold the preview back for as long as they run (MainForm.Delete.cs).
     /// </summary>
     bool ReleasePreviewOf(IEnumerable<string> paths)
     {
-        if (!Anything.Core.FileOpRules.Touches(_preview.CurrentPath, paths)) return false;
-        ClearPreview(free: true);
-        return true;
+        bool shown = Anything.Core.FileOpRules.Touches(_preview.CurrentPath, paths);
+        if (shown) ClearPreview();
+        Anything.Preview.Interop.OutsideHandler.WaitUntilFree(path => Anything.Core.FileOpRules.Touches(path, paths));
+        return shown;
     }
 
     void RenameFocused()

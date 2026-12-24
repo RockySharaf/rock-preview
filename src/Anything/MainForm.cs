@@ -743,7 +743,7 @@ internal sealed partial class MainForm : Form
             if (sel.Length > 0 && sel[0] < _ids.Length) path = PathOf(_ids[sel[0]]);
         }
         if (path is null) { ClearPreview(); return; }
-        if (HeldByDelete(path)) { ClearPreview(free: true); return; } // a delete is still working on it: the shell would find it open
+        if (HeldByDelete(path)) { ClearPreview(); return; } // a delete is still working on it: the shell would find it open
         ShowPreview(path);
     }
 

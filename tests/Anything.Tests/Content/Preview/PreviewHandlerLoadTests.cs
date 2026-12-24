@@ -113,7 +113,7 @@ public sealed partial class PreviewHandlerHostTests
             Assert.Equal(comes, window != 0);
             uint its = ThreadOf(window), ours = ThreadOf(host.Handle);
 
-            Within(1500, () => { if (closed) form.Close(); else host.Unload(wait: false); return true; });
+            Within(1500, () => { if (closed) form.Close(); else host.Unload(); return true; });
             Assert.True(load is { IsCompleted: true, Result: false });
             if (!closed) Assert.Null(Inside(host));
             Assert.Equal(window != 0, IsWindow(window)); // it knows nothing yet
@@ -313,10 +313,13 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [Theory]
-    [InlineData(true)] // its program has another pane's to load
-    [InlineData(false)] // it is still on its way into the previewer
-    public void A_file_is_free_once_its_pane_was_emptied_though_the_program_is_busy(bool shows)
+    [InlineData("shown")]   // its program has another pane's to load
+    [InlineData("loading")] // it is still on its way into the previewer
+    [InlineData("again")]   // and the user went to another file and came back meanwhile
+    [InlineData("before")]  // or has gone on to another file
+    public void A_file_is_soon_free_when_that_is_waited_for_though_the_program_is_busy(string its)
     {
+        bool shows = its == "shown";
         Guid program = Start(shows ? "init 2 1500 +holds" : "init 1 1500 +holds");
         var said = _programs[^1].StandardOutput;
         string first = _dir.File("first.file", [1]), second = _dir.File("second.file", [2]);
@@ -333,7 +336,10 @@ public sealed partial class PreviewHandlerHostTests
             var given = said.ReadLineAsync();
             Pump(() => given.IsCompleted, 10_000);
             Assert.Equal(shows ? second : first, given.Result);
-            one.Unload();
+            if (its is "again" or "before") one.Loads(second, program);
+            if (its == "again") one.Loads(first, program);
+            if (its != "before") one.Unload();
+            OutsideHandler.WaitUntilFree(file => file == first);
             File.Delete(first); // to give it another name, say
         });
     }
@@ -361,7 +367,7 @@ public sealed partial class PreviewHandlerHostTests
         {
             using var host = New();
             Assert.True(host.Load(File1, slow, outOfProcess: true, 20_000), host.Error);
-            Within(1200, () => { host.Unload(wait: false); return true; });
+            Within(1200, () => { host.Unload(); return true; });
             Goes(() => Task.Delay(3000).ContinueWith(_ => true));
             Pump(() => PreviewFrames.Mine().Count == 0, 5000);
             Assert.Empty(PreviewFrames.Mine());
@@ -545,7 +551,7 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(Goes(() => host.Loads(File1, busy)), host.Error);
             PostMessageW(Window(host), 0x8003, 0, 0);
             Thread.Sleep(100);
-            Within(1200, () => { host.Unload(wait: false); return true; });
+            Within(1200, () => { host.Unload(); return true; });
             Assert.Equal(File1, said.ReadLine());
             var away = said.ReadLineAsync();
             Pump(() => away.IsCompleted, 5000);
@@ -593,6 +599,7 @@ public sealed partial class PreviewHandlerHostTests
             Pump(() => false, 1000);
             Pump(() => !InputTie.Answers(window, 100), 2000);
             host.Unload();
+            OutsideHandler.WaitUntilFree(file => file == File1);
             Assert.False(IsWindow(window));
             Pump(() => PreviewFrames.Mine().Count == 0, 2000);
             Assert.Empty(PreviewFrames.Mine());
@@ -632,6 +639,7 @@ public sealed partial class PreviewHandlerHostTests
             for (var clock = Stopwatch.StartNew(); GetPropW(window, "Read") == 0 && clock.ElapsedMilliseconds < 20_000; Thread.Sleep(10)) { } // no message gets through here
             Assert.Equal(12_345, GetPropW(window, "Read"));
             host.Unload();
+            OutsideHandler.WaitUntilFree(file => file == path);
             File.Delete(path); // nothing holds it
         });
     }
@@ -682,7 +690,7 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [Fact]
-    public void Emptying_the_pane_waits_for_nobody_unless_the_file_is_to_be_free()
+    public void Emptying_the_pane_waits_for_nobody_and_the_file_is_free_soon_after()
     {
         string file = _dir.File("some" + Known(Start("unload 1 1000 +again +holds")), [1, 2, 3, 0, 4]);
         OnWindowThread(() =>
@@ -693,7 +701,8 @@ public sealed partial class PreviewHandlerHostTests
             Within(800, () => { pane.Clear(); return true; });
             Assert.True(Goes(Show));
             Assert.Equal(file, Assert.IsType<PreviewHandlerHost>(pane.ActiveView).LoadedPath);
-            pane.Clear(free: true);
+            pane.Clear();
+            OutsideHandler.WaitUntilFree(path => path == file);
             File.Delete(file);
 
             async Task<bool> Show() { await pane.ShowAsync(file); return true; }

@@ -155,6 +155,18 @@ internal sealed class OutsideHandler
     private static readonly ConcurrentDictionary<OutsideHandler, bool> Going = new();
 
     /// <summary>
+    /// For files that are about to be renamed or deleted: waits until those that no pane shows any more are free, put away by every
+    /// handler that was given one. It isn't for long, and one that is known not to answer isn't waited for.
+    /// </summary>
+    public static void WaitUntilFree(Func<string, bool> which, int atMostMs = PreviewHandlerRules.ShortPatienceMs)
+    {
+        var clock = Stopwatch.StartNew();
+        foreach (var its in Going.Keys)
+            if (its is { Left: true, Given: true, Silent: false } && which(its.Path))
+                its.Away((int)Math.Max(0, atMostMs - clock.ElapsedMilliseconds));
+    }
+
+    /// <summary>
     /// For the end of the app, on the thread its windows were on: waits until the files left while they were loading have been put
     /// away. Without that, each would leave a hidden Excel behind, say. (While this thread waits it still answers what a
     /// handler's program asks of the frame.) One that is known not to answer isn't waited for.

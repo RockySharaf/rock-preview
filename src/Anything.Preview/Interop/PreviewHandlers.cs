@@ -359,7 +359,7 @@ internal sealed class PreviewHandlerHost : Control
     public Task<bool> LoadAsync(string path, Guid clsid, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
     {
         int turn = _turn + 1;
-        Unload(wait: false);
+        Unload();
         if (turn != _turn) return Task.FromResult(false); // another one was asked for while the last was put away
         (Error, Started, Busy, BusyProgram) = (null, false, false, null);
         (_outOfProcess, _patienceMs) = (outOfProcess, patienceMs);
@@ -400,7 +400,7 @@ internal sealed class PreviewHandlerHost : Control
         if (!Busy) Memory.Note(load.Clsid, load.Path, Started, loaded: why == null, load.Ms + clock.ElapsedMilliseconds);
         if (why != null)
         {
-            Unload(wait: false);
+            Unload();
             Error = why;
             return;
         }
@@ -472,9 +472,8 @@ internal sealed class PreviewHandlerHost : Control
         // Left before it showed, that it was quick says nothing for the handler: it was given only part of the file, or not told to
         // show it. Nor does it say anything against it that its program took long to start.
         if (its.Silent || its.Given && its.Ms >= HandlerMemory.SlowMs) Note(its);
-        var programs = its.Tie.Programs();
-        its.Tie.Dispose();
-        foreach (uint program in programs) InputTie.End(program, InputTie.GetCurrentThreadId());
+        its.Tie.Dispose(); // first, or it could cut one more after they were counted
+        foreach (uint program in its.Tie.Programs()) InputTie.End(program, InputTie.GetCurrentThreadId());
     }
 
     /// <summary>
@@ -569,7 +568,7 @@ internal sealed class PreviewHandlerHost : Control
     private void GiveUp(string why)
     {
         Memory.Note(_shown!.Clsid, _shown.Path, started: true, loaded: false, PreviewHandlerRules.PatienceMs);
-        Unload(wait: false);
+        Unload();
         Error = why;
         Stopped?.Invoke(this, EventArgs.Empty);
     }
@@ -593,10 +592,10 @@ internal sealed class PreviewHandlerHost : Control
     private const int WM_SETCURSOR = 0x20, WM_MOUSEACTIVATE = 0x21, WM_MOUSEFIRST = 0x200, WM_PARENTNOTIFY = 0x210;
 
     /// <summary>
-    /// Empties the host. Unless told not to <paramref name="wait"/>, it gives a handler that was given the file a moment to put it
-    /// away, so that it is free afterwards. One that hangs is never waited for: it puts it away when it can.
+    /// Empties the host. A handler in a process of its own puts the file away a little later, when it can: until then the file may
+    /// be in use (<see cref="OutsideHandler.WaitUntilFree"/>).
     /// </summary>
-    public void Unload(bool wait = true)
+    public void Unload()
     {
         _turn++;
         _watch.Stop();
@@ -610,7 +609,7 @@ internal sealed class PreviewHandlerHost : Control
         if (its != null)
         {
             its.Leave(silent);
-            if (its.Away(wait && its.Given && !silent ? ShortPatienceMs : 0)) Clear(its);
+            if (its.Away()) Clear(its);
         }
         if (here is { } file)
         {
@@ -652,7 +651,7 @@ internal sealed class PreviewHandlerHost : Control
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
-        Unload(wait: false);
+        Unload();
         base.OnHandleDestroyed(e);
     }
 
@@ -660,7 +659,7 @@ internal sealed class PreviewHandlerHost : Control
     {
         if (disposing)
         {
-            Unload(wait: false);
+            Unload();
             _watch.Dispose();
         }
         base.Dispose(disposing);
