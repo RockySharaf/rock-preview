@@ -118,20 +118,34 @@ public sealed class PreviewPaneTests
         memory.Note(Word, "a.docx", started: true, loaded: true, ms: 800);
         Assert.Null(memory.WhyNot(Word, "a.docx"));
 
-        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 12_000);
+        // Asked for with "Show original": longer than the previewer gets otherwise.
+        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 40_000);
         Assert.Equal("was slow with this file", memory.WhyNot(Word, "A.DOCX"));
         Assert.Null(memory.WhyNot(Word, "b.docx")); // once can be the program starting
 
-        // Asked for with "Show original", and quick this time.
-        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 800);
+        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 800); // and quick this time
         Assert.Null(memory.WhyNot(Word, "a.docx"));
+    }
+
+    [Fact]
+    public void Only_a_previewer_that_the_window_waits_for_is_slow_after_a_few_seconds()
+    {
+        var memory = new HandlerMemory();
+        foreach (string file in new[] { "a.docx", "b.docx", "c.docx" }) memory.Note(Word, file, started: true, loaded: true, ms: 14_000);
+        Assert.Null(memory.WhyNot(Word, "a.docx")); // the window goes on: it may take that long again
+        Assert.Null(memory.WhyNot(Word, "d.docx"));
+
+        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 14_000, heldMs: 3900);
+        Assert.Null(memory.WhyNot(Word, "a.docx"));
+        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 4100, heldMs: 4100);
+        Assert.Equal("was slow with this file", memory.WhyNot(Word, "a.docx"));
     }
 
     [Fact]
     public void A_previewer_slow_twice_in_a_row_is_left_out_until_it_is_quick()
     {
         var memory = new HandlerMemory();
-        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 12_000);
+        memory.Note(Word, "a.docx", started: true, loaded: true, ms: 20_000);
         memory.Note(Word, "b.docx", started: true, loaded: false, ms: 2_000);
         Assert.Equal("could not show the last files", memory.WhyNot(Word, "c.docx"));
         Assert.Null(memory.WhyNot(Excel, "c.xlsx"));
@@ -140,7 +154,7 @@ public sealed class PreviewPaneTests
         Assert.Null(memory.WhyNot(Word, "d.docx"));
         Assert.Equal("was slow with this file", memory.WhyNot(Word, "a.docx"));
 
-        memory.Note(Word, "d.docx", started: true, loaded: true, ms: 12_000);
+        memory.Note(Word, "d.docx", started: true, loaded: true, ms: 20_000);
         Assert.Null(memory.WhyNot(Word, "e.docx")); // two in a row, counted anew
     }
 

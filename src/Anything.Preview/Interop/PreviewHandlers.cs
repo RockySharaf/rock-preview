@@ -190,12 +190,13 @@ internal sealed class ReadOnlyComStream : IStream, IDisposable
 
 /// <summary>
 /// The previewers not to start again while Rock Preview runs. There is nothing to see of a file until its previewer is done.
-/// So one whose previewer was slow, or took its time to fail, isn't given to it again; after two such files in a row, or when
-/// it can't be started at all, no other file is either, until one loads quickly.
+/// So one that took its time to fail isn't given the file again, nor is one that needed longer than it would get now, or that
+/// kept the window waiting (only one in our own process does). After two such files in a row, or when it can't be started at
+/// all, it is given no other file either, until one loads quickly.
 /// </summary>
 internal sealed class HandlerMemory
 {
-    /// <summary>Loads that take this long are slow. A failure this quick costs nothing: the file may be tried again.</summary>
+    /// <summary>A file that kept the window waiting this long was slow. A failure this quick costs nothing: it may be tried again.</summary>
     internal const long SlowMs = 4000, QuickFailureMs = 300;
     private const int InARow = 2, MaxFiles = 1000;
 
@@ -205,14 +206,19 @@ internal sealed class HandlerMemory
     private readonly Dictionary<Guid, (int Count, string Why)> _handlers = new();
     private readonly Dictionary<string, string> _files = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>How long a previewer may take over a file while the window goes on.</summary>
+    internal long PatienceMs { get; init; } = PreviewHandlerRules.PatienceMs;
+
     /// <summary>How giving a file to a previewer ended. Not for one that was busy: that passes.</summary>
     /// <param name="started">False when the previewer could not be created.</param>
-    public void Note(Guid handler, string path, bool started, bool loaded, long ms)
+    /// <param name="ms">How long that took.</param>
+    /// <param name="heldMs">For how long of it the window was kept waiting.</param>
+    public void Note(Guid handler, string path, bool started, bool loaded, long ms, long heldMs = 0)
     {
         if (!loaded && ms < QuickFailureMs) return;
         lock (_files)
         {
-            if (loaded && ms < SlowMs)
+            if (loaded && ms < PatienceMs && heldMs < SlowMs)
             {
                 _handlers.Remove(handler);
                 _files.Remove(path);
@@ -405,7 +411,7 @@ internal sealed class PreviewHandlerHost : Control
         string? why = load.Shown ? null : load.NoTurn ? NoTurn(load) : load.NotCreated == 0 ? load.Error
             : _outOfProcess ? CreateError(load.Clsid, load.NotCreated, 0) : LoadHere(load);
         if (turn != _turn) return; // something else is wanted by now
-        if (!Busy) Memory.Note(load.Clsid, load.Path, Started, loaded: why == null, load.Ms + clock.ElapsedMilliseconds);
+        if (!Busy) Memory.Note(load.Clsid, load.Path, Started, loaded: why == null, load.Ms + clock.ElapsedMilliseconds, clock.ElapsedMilliseconds);
         if (why != null)
         {
             Unload();
@@ -479,7 +485,7 @@ internal sealed class PreviewHandlerHost : Control
         its.Dropped = true;
         // Left before it showed, that it was quick says nothing for the handler: it was given only part of the file, or not told to
         // show it. Nor does it say anything against it that its program took long to start.
-        if (its.Silent || its.Given && its.Ms >= HandlerMemory.SlowMs) Note(its);
+        if (its.Silent || its.Given && its.Ms >= Memory.PatienceMs) Note(its);
         its.Tie.Dispose(); // first, or it could cut one more after they were counted
         its.Tie.Forget();
         if (!_unlock.Enabled) Unlock();

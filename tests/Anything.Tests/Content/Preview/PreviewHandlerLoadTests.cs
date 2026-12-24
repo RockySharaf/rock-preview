@@ -745,11 +745,13 @@ public sealed partial class PreviewHandlerHostTests
     [Fact]
     public void A_slow_file_is_remembered_even_if_it_was_left_and_a_quick_one_says_nothing()
     {
-        Guid slow = Start("init 1 4600"), quick = Start("init 1 800");
-        var given = _programs.TakeLast(2).Select(program => program.StandardOutput.ReadLineAsync()).ToList();
+        Guid slow = Start("init 1 4600"), quick = Start("init 1 800"), patiently = Start("init 1 4600");
+        var given = _programs.TakeLast(3).Take(2).Select(program => program.StandardOutput.ReadLineAsync()).ToList();
         OnWindowThread(() =>
         {
-            var memory = new HandlerMemory();
+            HandlerMemory memory = new() { PatienceMs = 4000 }, patient = new();
+            using var shows = New(memory: patient);
+            var shown = shows.Loads(File1, patiently);
             memory.Note(quick, "first.doc", started: true, loaded: true, ms: 10_000);
             using PreviewHandlerHost one = New(memory: memory), other = New(memory: memory);
             Within(2000, () => { one.Loads(File1, slow); return true; });
@@ -761,6 +763,9 @@ public sealed partial class PreviewHandlerHostTests
             Assert.Equal("was slow with this file", memory.WhyNot(slow, File1));
             memory.Note(quick, "second.doc", started: true, loaded: true, ms: 10_000);
             Assert.Equal("was slow with the last files", memory.WhyNot(quick, "third.doc")); // two in a row still
+            Pump(() => shown.IsCompleted, 10_000);
+            Assert.True(shown.Result, shows.Error);
+            Assert.Null(patient.WhyNot(patiently, File1)); // it may take that long again: the window goes on
         });
     }
 
