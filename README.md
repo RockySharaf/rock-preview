@@ -263,9 +263,9 @@ While one loads a file you can go on working, and pick another file without wait
 When an Office program is busy (a hidden copy can wait on a message nobody sees), Rock Preview shows the file's text or
 a simpler view meanwhile, and the line under the preview says so, naming the program when it can. Hover that line for
 what to do: close that Office program (in Task Manager if none of its windows is open) and select the file again.
-A previewer that was slow with a file, or failed after a wait, isn't started for that file again while Rock Preview
-runs, and after two such files in a row it is left out for every file: the simpler view shows at once. **Show original**
-above it asks the previewer anyway, and once it is quick again it is used as before.
+A previewer that hasn't shown a file after 15 seconds, or failed after a wait, isn't started for that file again while
+Rock Preview runs, and after two such files in a row it is left out for every file: the simpler view shows at once.
+**Show original** above it asks the previewer anyway, and once it is quick again it is used as before.
 Videos and songs are opened only when you press **Play**, so the one selected can still be deleted, renamed or moved.
 Selecting a file that is only online (OneDrive and other cloud drives) doesn't download it: you see Windows' picture of
 it or its details, and **Download and preview** gets the file.
