@@ -665,6 +665,31 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [Fact]
+    public void A_dialog_of_ours_has_the_keyboard_back_at_once_when_a_previewer_that_loads_takes_it()
+    {
+        Guid slow = Start("preview 1 1500");
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            using var dialog = new Away { Owner = form };
+            EnableWindow(form.Handle, false); // as for any dialog
+            SetFocus(dialog.Box.Handle);
+            bool taken = false;
+            Assert.True(Goes(() => form.Host.Loads(File1, slow), () =>
+            {
+                if (taken || Window(form.Host) == 0) return;
+                taken = true;
+                Pump(() => false, 50);
+                SetFocus(0);
+                Pump(() => GetFocus() != 0, 500);
+                Assert.Equal(dialog.Box.Handle, GetFocus());
+            }), form.Host.Error);
+            Assert.True(taken);
+            EnableWindow(form.Handle, true);
+        });
+    }
+
+    [Fact]
     public void The_keyboard_stays_where_the_user_put_it_when_one_that_hung_answers_again()
     {
         Guid slow = Start("later 10 2500 +focus");

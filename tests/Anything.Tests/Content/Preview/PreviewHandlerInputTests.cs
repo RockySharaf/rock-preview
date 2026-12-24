@@ -212,14 +212,19 @@ public sealed partial class PreviewHandlerHostTests
 
     [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("preview 1 2000 +asks +loudly")] // while it loads
+    [InlineData("shown 1 2000 +asks +loudly")]   // right after the file shows
     [InlineData("later 25 2000 +asks +loudly")]
     public void The_window_goes_on_once_a_question_of_a_previewers_is_answered(string place)
     {
         Guid asking = Start(place);
         Play(new(GiveUpMs: 20_000), s =>
         {
-            Assert.True(s.Load(asking));
+            var loads = s.Loads(asking);
+            if (place[0] == 'p') Asks(s);
+            Assert.True(loads.Result);
+            if (place[0] == 's') Asks(s);
             s.PassOverPreview(1500);
+            if (place[0] == 'l') { Thread.Sleep(1200); Asks(s); }
             Thread.Sleep(4000);
             s.Keeps('b');
             s.Goes(AtOnce, 'c');
@@ -227,6 +232,13 @@ public sealed partial class PreviewHandlerHostTests
             s.Goes(AtOnce, 'd');
             Assert.Equal(0, s.Stopped);
         }, settle: 500);
+
+        void Asks(Stage s)
+        {
+            Thread.Sleep(1000);
+            GetWindowThreadProcessId(GetForegroundWindow(), out uint program);
+            Assert.True(program == _programs[^1].Id, "The question doesn't have the keyboard. " + s.Focus());
+        }
     }
 
     [ScreenFact, Trait("Needs", "screen")]

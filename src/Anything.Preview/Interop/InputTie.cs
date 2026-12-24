@@ -155,16 +155,22 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     /// <summary>
     /// Where the focus is, it stays, whatever a program does with it as it makes its windows: with one that ours owns it was tied
-    /// to us for a moment, and may have taken it.
+    /// to us for a moment, and may have taken it. Only a question that locks our window gets it, and Windows gives it back after that.
     /// </summary>
     private void Keep()
     {
         Part();
-        if (GetFocus() is var now && now != 0) { _users = now; return; }
+        IntPtr now = GetFocus(), front = GetForegroundWindow(), root = GetAncestor(now != 0 ? now : _users, GA_ROOT);
+        if (root != 0 && !IsWindowEnabled(root))
+        {
+            // It hasn't if its program was cut off before it could be seen. What the user types would go to a window that is locked.
+            if (front == root && Question(root) is var question && question != 0) SetForegroundWindow(question);
+            return;
+        }
+        if (now != 0) { _users = now; return; }
         HashSet<uint> programs;
         lock (_gate) programs = _cut.Select(tie => tie.Thread).Union(_others).ToHashSet();
         if (_users == 0 || programs.Count == 0) return;
-        IntPtr root = GetAncestor(_users, GA_ROOT), front = GetForegroundWindow();
         if (GetActiveWindow() == 0)
         {
             if (front == 0) return; // the user is on the way from one window to another
@@ -577,6 +583,20 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private static bool Asks(IntPtr window, IntPtr owner) => !IsWindowEnabled(owner) &&
         ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0 || (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION);
 
+    /// <summary>What another program asks in front of a window of ours that is locked until it is answered; 0 while nothing is to be seen.</summary>
+    private IntPtr Question(IntPtr ours)
+    {
+        IntPtr question = 0;
+        lock (Untied)
+            EnumWindows((window, _) =>
+            {
+                if (OwnerOf(window) == ours && ThreadOf(window) != _ours && IsWindowVisible(window) && IsWindowEnabled(window) && Asks(window, ours) &&
+                    (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_NOACTIVATE) == 0) question = window;
+                return question == 0;
+            }, 0);
+        return question;
+    }
+
     /// <summary>
     /// Whether there is something that has to be answered before the window of ours around another one can be used again: one to be
     /// seen that ours owns, or a dialog of our own, which may take a while to show. Null when ours isn't locked.
@@ -729,7 +749,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
-    private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
+    private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
 
     private delegate bool EachWindow(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each, IntPtr data);
