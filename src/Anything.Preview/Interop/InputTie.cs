@@ -25,6 +25,8 @@ internal sealed class InputTie : IDisposable
 
     private static bool _seen;                        // somebody sees this desktop: on one that nobody does, no window is ever in front
     [ThreadStatic] private static uint _lostTo;       // the thread that has taken the keyboard from our windows; 0 while one of them has it
+    [ThreadStatic] private static long _pressed;      // when the user last clicked into a program tied to ours: the keyboard may go there with that
+    [ThreadStatic] private static long _asked;        // when we last asked which buttons were pressed (see Ours)
 
     private readonly IntPtr _frame, _host;            // the window with the program's in it, and ours around it
     private readonly PreviewFrame? _own;              // that frame
@@ -54,6 +56,9 @@ internal sealed class InputTie : IDisposable
     private long _amid;                               // when one was last tied just as a click came in (see Mend)
     private bool _lent;                               // cut only for a click beside, or for our hotkey: nothing is wrong (see Before)
     private bool _busy;                               // then, with something that the click was waiting for (see Line)
+    private long _at;                                 // when the user last was at the preview,
+    private bool _waits;                              // something of ours waited when we last looked (see Line),
+    private bool _its;                                // or what waits of the mouse is the program's (see Ours)
     private bool _held, _ended, _had;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
     private volatile bool _settling;                  // it is done, and may go on with it: that is cut still
@@ -395,19 +400,43 @@ internal sealed class InputTie : IDisposable
 
     /// <summary>
     /// Tied, there is one line for all clicks and keys: while a program is busy with one, say with a click that takes it two seconds, those for
-    /// our windows wait. So while the user is at the preview, or something waits, this looks ten times a second. A click or a key of ours
-    /// that is there twice does wait, as a timer comes after all there is for this thread to do: then ours is cut off, and hears it.
-    /// Not for a mere move of the mouse, though. Where a program puts the mouse in one place and clicks at once, Windows still counts that as
-    /// a click for the other program, and it is ours once that is done; cut off before, it would be lost.
+    /// our windows wait. So while the user is at the preview, or was just now, this looks ten times a second. A click or a key of ours that is
+    /// there twice does wait, as a timer comes after all there is for this thread to do: then ours is cut off, and hears it.
     /// </summary>
     private void Line()
     {
         bool tied = _cut.Count == 0 && !_loading;
-        uint waiting = tied ? GetQueueStatus(QS_KEY | QS_MOUSE) >> 16 : 0;
-        bool ours = (waiting & ~QS_MOUSEMOVE) != 0, still = ours && _line.Interval == LoadingMs;
+        uint waiting = tied ? GetQueueStatus(QS_KEY | QS_MOUSE | QS_FINGER) >> 16 : 0;
+        bool ours = Ours(waiting), still = ours && _waits;
         if (still) Lend(waits: true);
-        _line.Interval = ours && !still ? LoadingMs : ApartMs;
-        _line.Enabled = waiting != 0 || tied && (UnderTheMouse() != 0 || GetFocus() is var focus && focus != 0 && ThreadOf(focus) != _ours);
+        _waits = ours && !still;
+        _line.Interval = _waits || _its ? LoadingMs : ApartMs;
+        if (UnderTheMouse() != 0 || GetFocus() is var focus && focus != 0 && ThreadOf(focus) != _ours) _at = Environment.TickCount64;
+        _line.Enabled = waiting != 0 || tied && Environment.TickCount64 - _at < _patienceMs; // it may be busy still with what they did there
+    }
+
+    /// <summary>
+    /// Whether a click or a key waits that is for a window of ours. A mere move of the mouse is none: where some program puts the mouse in one
+    /// place and clicks at once, Windows still counts that as a click for the previewer, and it is ours once that is done; cut off before, it
+    /// would be lost. And not all that Windows counts for us is ours. Right after they were tied it may be the release of a tap in the
+    /// preview, whose program is busy with the press. Cut off then, it would never get there: the program would hold the mouse, and take
+    /// the next click, wherever that is. And a key that comes while the program is busy with a click is for whoever has the keyboard after
+    /// that. Only of a finger's or a pen's Windows knows from the start whose it is.
+    /// </summary>
+    private bool Ours(uint waiting)
+    {
+        IntPtr its = InfoOf(_ours).Capture, focus = GetFocus();
+        if (its == 0 && GetCursorPos(out var at)) its = WindowFromPoint(at);
+        bool there = ThreadOf(its) != _ours, mouse = (waiting & QS_MOUSEBUTTON) != 0;
+        long now = Environment.TickCount64;
+        int buttons = Buttons();
+        if (now - _asked > 2 * ApartMs) buttons &= DOWN; // else one that was pressed since may have been somewhere else
+        if (there && buttons != 0) _pressed = now;
+        _asked = now;
+        _its = mouse && (_its || there);
+        if (mouse) return !_its;
+        return (waiting & QS_FINGER) != 0 ||
+            (waiting & QS_KEY) != 0 && (focus == 0 || ThreadOf(focus) == _ours) && now - _pressed >= _patienceMs;
     }
 
     /// <summary>The program answers again and its window is where it was: it gets the focus back, unless the user has moved on.</summary>
@@ -437,7 +466,9 @@ internal sealed class InputTie : IDisposable
             if (_cut.Count == 0) // another pane may have cut it, and waits for this in its own window
                 lock (Untied)
                     if (Untied.Count > 0) Share(Inside(_frame, _ours).ConvertAll(ThreadOf));
-            _line.Enabled |= click; // it may take the program a while
+            _at = Environment.TickCount64;
+            if (click) _pressed = _at;
+            _line.Enabled = true;
             if (_cut.Count == 0 && !(click && Environment.TickCount64 - _amid < 1000)) return false;
             _held = false;
             if (click && UnderTheMouse() is var there && (there != 0 || !_beside)) (_clicked, _clickedIn, _touched, _lent) = (Environment.TickCount64, there, true, false);
@@ -457,7 +488,7 @@ internal sealed class InputTie : IDisposable
     public void Before(bool click, bool hotkey)
     {
         if (_keep.Enabled) Keep();
-        if (click) (_beside, _clicked) = (true, 0);
+        if (click) (_beside, _clicked, _pressed) = (true, 0, 0);
         if (click || hotkey) Lend();
     }
 
@@ -597,9 +628,12 @@ internal sealed class InputTie : IDisposable
     }
 
     /// <summary>A mouse button is down, or one of the programs or ours shows a menu: tied now, it would lose the mouse. Or a click isn't over.</summary>
-    private bool InTheMiddle() => GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0 || GetAsyncKeyState(VK_MBUTTON) < 0 || Nowhere() ||
+    private bool InTheMiddle() => (Buttons() & DOWN) != 0 || Nowhere() ||
         Environment.TickCount64 - _clicked < ClickMs ||
         Inside(_frame, _ours).ConvertAll(ThreadOf).Append(_ours).Any(thread => (InfoOf(thread).Flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0);
+
+    /// <summary>The mouse's buttons, taken together: <see cref="DOWN"/> while one is, and 1 if one was pressed since we last asked.</summary>
+    private static int Buttons() => (ushort)GetAsyncKeyState(VK_LBUTTON) | (ushort)GetAsyncKeyState(VK_RBUTTON) | (ushort)GetAsyncKeyState(VK_MBUTTON);
 
     /// <summary>
     /// A click into a window of a program that isn't tied takes the keyboard from ours, which gets it back when that program has dealt
@@ -886,9 +920,9 @@ internal sealed class InputTie : IDisposable
     }
 
     private const int WM_ACTIVATEAPP = 0x1C;
-    private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSEMOVE = 2, QS_MOUSE = 6, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
+    private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSEBUTTON = 4, QS_MOUSE = 6, QS_FINGER = 0x1800, GW_HWNDPREV = 3, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
     private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
-    private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
+    private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, DOWN = 0x8000, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
 
     private delegate bool EachWindow(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each, IntPtr data);

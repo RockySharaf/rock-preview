@@ -365,9 +365,18 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(s.Load(slow));
             s.PassOverPreview(1500); // tied by now: one line for all clicks and keys
             if (withTheKeyboard) s.TypeInPreview('x', pause: 600);
+            else
+            {
+                Thread.Sleep(300);
+                s.Type('a'); // the last click there was, but not one into the preview
+                Thread.Sleep(300);
+            }
             if (place[0] == 'c') s.ClickPreview();
-            else s.TurnWheelOverPreview();
-            if (!withTheKeyboard) Assert.True(s.Type('b', click: false) < Soon, $"{s.Said}{s.Focus()}");
+            else
+            {
+                s.TurnWheelOverPreview();
+                if (!withTheKeyboard) Assert.True(s.Type('b', click: false) < Soon, $"{s.Said}{s.Focus()}");
+            }
             s.Goes(Soon, 'c');
             s.Goes(AtOnce, 'd');
             Assert.True(Until(s.Answers, 9000));
@@ -378,9 +387,28 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
-    [InlineData("click 2 300")]
-    [InlineData("click 2 1500")]
-    public void A_tap_beside_a_previewer_that_is_busy_with_a_click_is_a_whole_click(string place)
+    [InlineData("click 1 400")]
+    [InlineData("click 1 1200")]
+    public void A_key_after_a_click_into_a_previewer_waits_until_that_is_through_with_the_click(string place)
+    {
+        Guid slow = Start(place);
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            Assert.True(s.Load(slow));
+            s.PassOverPreview(1000);
+            // With one that isn't tied yet, no window has the keyboard until it is through, and what is typed meanwhile is lost.
+            Assert.True(Until(() => { lock (InputTie.Untied) return InputTie.Untied.Count == 0; }, 3000), s.Focus());
+            s.TypeInPreview('x', pause: 100);
+            s.Goes(AtOnce, 'b');
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData("click 2 300", false)]
+    [InlineData("click 2 1500", false)]
+    [InlineData("click 2 1500", true)]
+    public void A_tap_beside_a_previewer_that_is_busy_with_a_click_is_a_whole_click(string place, bool finger)
     {
         Guid slow = Start(place);
         Play(new(GiveUpMs: 20_000), s =>
@@ -388,8 +416,9 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(s.Load(slow));
             s.TypeInPreview('x', pause: 600);
             s.ClickPreview();
-            Assert.True(s.Tap() < 4000, $"{s.Said}{s.Focus()}");
+            Assert.True(s.Tap(finger) < (finger ? Soon : 4000), $"{s.Said}{s.Focus()}");
             s.Goes(AtOnce, 'b');
+            Assert.True(Until(s.Answers, 5000));
             s.TypeInPreview('y');
             s.Goes(AtOnce, 'c');
             Assert.Equal(0, s.Stopped);
@@ -706,17 +735,47 @@ public sealed partial class PreviewHandlerHostTests
             return clock.ElapsedMilliseconds;
         }
 
-        /// <summary>The mouse is put on the button, and the click comes with it, as some programs do it for the user; how long until it was pressed.</summary>
-        public long Tap()
+        /// <summary>
+        /// The mouse is put on the button, and the click comes with it, as some programs do it for the user; or a finger taps it. How long until
+        /// it was pressed.
+        /// </summary>
+        public long Tap(bool finger)
         {
             int before = Volatile.Read(ref _pressed);
             var clock = Stopwatch.StartNew();
-            SetCursorPos(_atButton.X, _atButton.Y);
-            PressMouse();
+            if (finger) TapWithFinger(_atButton);
+            else
+            {
+                SetCursorPos(_atButton.X, _atButton.Y);
+                PressMouse();
+            }
             Until(() => Volatile.Read(ref _pressed) != before, 15_000);
             Said.Append($"tapped {clock.ElapsedMilliseconds} ms, ");
             return clock.ElapsedMilliseconds;
         }
+
+        /// <summary>One that Windows makes up for tests.</summary>
+        static void TapWithFinger(Point at)
+        {
+            Assert.True(InitializeTouchInjection(1, 3), $"no finger: {Marshal.GetLastWin32Error()}"); // one, and nothing is drawn for it
+            var finger = new Finger { Type = 2, X = at.X, Y = at.Y, Flags = 0x10006 }; // it comes down
+            Assert.True(InjectTouchInput(1, ref finger), $"not down: {Marshal.GetLastWin32Error()}");
+            Thread.Sleep(30);
+            finger.Flags = 0x40000; // and goes up
+            Assert.True(InjectTouchInput(1, ref finger), $"not up: {Marshal.GetLastWin32Error()}");
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 144)]
+        struct Finger
+        {
+            [FieldOffset(0)] public int Type;
+            [FieldOffset(12)] public int Flags;
+            [FieldOffset(32)] public int X;
+            [FieldOffset(36)] public int Y;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)] static extern bool InitializeTouchInjection(uint most, uint feedback);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool InjectTouchInput(uint count, ref Finger its);
 
         /// <summary>The step of a click on the button and a letter for the box before which a "told" previewer stops answering.</summary>
         public int HangsAtStep;

@@ -69,22 +69,24 @@ internal sealed class InputWatch : IMessageFilter
     }
 
     /// <summary>
-    /// A click that some program makes for the user, by voice say, is over as soon as it begins: its release is there already. If the mouse
-    /// was put here only just before, Windows still counts both for the preview's program. Cut off from us now, that one gets the release,
-    /// and what was clicked here would stay pressed and take the next click, too. So it is made up for.
+    /// A click may be over before we hear of it: one that had to wait, or that some program makes for the user, by voice say. Just cut off, our
+    /// thread takes the button for pressed still, and learns only in the middle of the click that it isn't: a control that asks before and
+    /// after it takes the focus would count that as no click. So it is told now. And if the mouse was put here only just before, Windows
+    /// still counts both for the preview's program. That one gets the release then, and what was clicked here would stay pressed and take the
+    /// next click, too. So that is made up for.
     /// </summary>
     private static void Release(in Message m, int button, int key)
     {
         int its = key != VK_MBUTTON && SystemInformation.MouseButtonsSwapped ? VK_LBUTTON + VK_RBUTTON - key : key;
         if (GetAsyncKeyState(its) < 0) return; // it comes later
-        if (PeekMessageW(out _, 0, button + 1, button + 1, PM_QS_INPUT)) return; // or is ours (what GetQueueStatus says is still from before)
+        bool ours = PeekMessageW(out _, 0, button + 1, button + 1, PM_QS_INPUT); // (what GetQueueStatus says is still from before)
         var keys = new byte[256];
         if (GetKeyboardState(keys))
         {
             keys[key] &= 0x7F;
             SetKeyboardState(keys);
         }
-        PostMessageW(m.HWnd, button + 1, m.WParam & ~(key == VK_MBUTTON ? MK_MBUTTON : key), m.LParam);
+        if (!ours) PostMessageW(m.HWnd, button + 1, m.WParam & ~(key == VK_MBUTTON ? MK_MBUTTON : key), m.LParam);
     }
 
     /// <summary>True: Windows had counted it wrong, and the window has been given what it should have been.</summary>
