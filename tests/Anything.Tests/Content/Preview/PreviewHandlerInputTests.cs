@@ -387,6 +387,34 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     [ScreenTheory, Trait("Needs", "screen")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_key_or_a_click_comes_soon_after_a_turn_of_the_wheel_in_a_previewer_as_the_mouse_came_there(bool click)
+    {
+        Play(new(GiveUpMs: 20_000), s =>
+        {
+            foreach (char letter in "bcd")
+            {
+                s.Type((char)(letter + 5)); // the keyboard is there
+                Assert.True(s.Load(Start("wheel 1 1000")));
+                s.LeaveMouseOnPreview();
+                Assert.True(Until(Tied, 3000), s.Focus());
+                s.ComeAndTurnWheel(); // Windows counts it for our thread then, until that program is through with it
+                if (click) s.Goes(Soon, letter);
+                else Assert.True(s.Type(letter, click: false) < Soon, $"{s.Said}{s.Focus()}");
+                Assert.True(Until(s.Answers, 3000));
+            }
+            Assert.Equal(0, s.Stopped);
+        });
+    }
+
+    /// <summary>All programs are tied to the window, so there is one line for all clicks and keys.</summary>
+    static bool Tied()
+    {
+        lock (InputTie.Untied) return InputTie.Untied.Count == 0;
+    }
+
+    [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("click 1 400")]
     [InlineData("click 1 1200")]
     public void A_key_after_a_click_into_a_previewer_waits_until_that_is_through_with_the_click(string place)
@@ -397,7 +425,7 @@ public sealed partial class PreviewHandlerHostTests
             Assert.True(s.Load(slow));
             s.PassOverPreview(1000);
             // With one that isn't tied yet, no window has the keyboard until it is through, and what is typed meanwhile is lost.
-            Assert.True(Until(() => { lock (InputTie.Untied) return InputTie.Untied.Count == 0; }, 3000), s.Focus());
+            Assert.True(Until(Tied, 3000), s.Focus());
             s.TypeInPreview('x', pause: 100);
             s.Goes(AtOnce, 'b');
             Assert.Equal(0, s.Stopped);
@@ -819,6 +847,19 @@ public sealed partial class PreviewHandlerHostTests
         public void TurnWheelOverPreview()
         {
             Move(_atPreview);
+            TurnWheel();
+        }
+
+        /// <summary>The mouse comes from the button, and its wheel is turned at once.</summary>
+        public void ComeAndTurnWheel()
+        {
+            Move(_atButton, 130);
+            Move(_atPreview, 0);
+            TurnWheel();
+        }
+
+        static void TurnWheel()
+        {
             mouse_event(0x800, 0, 0, unchecked((uint)-120), 0);
             Thread.Sleep(100);
         }
@@ -913,6 +954,7 @@ public sealed partial class PreviewHandlerHostTests
         {
             if (click) ClickPreview();
             Thread.Sleep(pause);
+            Said.Append(InFront() ? "" : $"typed with {Tell(GetForegroundWindow())} in front; ");
             Key(letter);
             var text = new StringBuilder(100);
             Assert.True(Until(() => SendMessageTimeoutW(_window, 0xD, 100, text, 2, 500, out _) != 0 && text.ToString().Contains(letter), 3000), $"{Said}{letter} is not in \"{text}\"; {Focus()}");
@@ -932,11 +974,11 @@ public sealed partial class PreviewHandlerHostTests
     }
 
     /// <summary>As a real mouse goes there. (Of one that SetCursorPos has put there Windows may know only later, and take a click for one at the old place.)</summary>
-    static void Move(Point to)
+    static void Move(Point to, int ms = 30)
     {
         var screen = Screen.PrimaryScreen!.Bounds;
         mouse_event(0x8001, (uint)((to.X * 65536 + screen.Width / 2) / screen.Width), (uint)((to.Y * 65536 + screen.Height / 2) / screen.Height), 0, 0);
-        Thread.Sleep(30);
+        Thread.Sleep(ms);
     }
 
     static void PressMouse()

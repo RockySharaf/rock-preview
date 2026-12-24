@@ -421,7 +421,8 @@ internal sealed class InputTie : IDisposable
     /// would be lost. And not all that Windows counts for us is ours. Right after they were tied it may be the release of a tap in the
     /// preview, whose program is busy with the press. Cut off then, it would never get there: the program would hold the mouse, and take
     /// the next click, wherever that is. And a key that comes while the program is busy with a click is for whoever has the keyboard after
-    /// that. Only of a finger's or a pen's Windows knows from the start whose it is.
+    /// that. Only of a finger's or a pen's Windows knows from the start whose it is. (It may also count a turn of the wheel in the preview for
+    /// us, for as long as the program is busy with that. No click or key of ours waits for it: at worst the next turn gets lost.)
     /// </summary>
     private bool Ours(uint waiting)
     {
@@ -433,10 +434,11 @@ internal sealed class InputTie : IDisposable
         if (now - _asked > 2 * ApartMs) buttons &= DOWN; // else one that was pressed since may have been somewhere else
         if (there && buttons != 0) _pressed = now;
         _asked = now;
-        _its = mouse && (_its || there);
-        if (mouse) return !_its;
-        return (waiting & QS_FINGER) != 0 ||
-            (waiting & QS_KEY) != 0 && (focus == 0 || ThreadOf(focus) == _ours) && now - _pressed >= _patienceMs;
+        bool clicked = now - _pressed < _patienceMs;
+        _its = mouse && (there || _its && clicked);
+        if (mouse && !_its) return true;
+        return (waiting & QS_FINGER) != 0 && !(_its && clicked) ||
+            (waiting & QS_KEY) != 0 && !clicked && (focus == 0 || ThreadOf(focus) == _ours);
     }
 
     /// <summary>The program answers again and its window is where it was: it gets the focus back, unless the user has moved on.</summary>
