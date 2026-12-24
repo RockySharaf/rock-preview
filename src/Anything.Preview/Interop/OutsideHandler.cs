@@ -240,7 +240,7 @@ internal sealed class OutsideHandler
         {
             // Where the program shows a file already, its window may have the keyboard: it won't answer until this one is loaded.
             foreach (var other in Going.Keys)
-                if (other != this && other.Program == Program) Tie.PartFrom(other.Frame.Window);
+                if (other != this && other.Program == Program) Tie.PartFrom(other.Tie);
             Load();
             if (Shown)
             {
@@ -356,15 +356,10 @@ internal sealed class OutsideHandler
     {
         var r = Room();
         if ((r.Right, r.Bottom) == _told || !TakesTurn(Timeout.Infinite)) return;
-        bool busy = false;
         r = Room(); // it may have changed again while another file was loaded
-        bool answered = Within(_shortPatienceMs, () =>
-        {
-            try { _made!.Handler!.SetRect(ref r); }
-            catch (COMException e) { busy = PreviewHandlerRules.IsBusy(e.HResult); } // it never got there
-        });
-        _told = busy ? default : (r.Right, r.Bottom);
-        if (!answered) Tie.Unanswered(_shortPatienceMs);
+        bool? answered = Answered(_shortPatienceMs, () => _made!.Handler!.SetRect(ref r));
+        _told = answered == null ? default : (r.Right, r.Bottom);
+        if (answered == false) Tie.Unanswered(_shortPatienceMs);
         Pause(worked: false);
     }
 
@@ -377,16 +372,26 @@ internal sealed class OutsideHandler
     /// <summary>
     /// The handler is told to put the file away, and let go. Both are calls, and one that is given up on early may never get
     /// there. So a handler that doesn't answer has plenty of time for them, but nobody waits for it any longer. (When it comes
-    /// round after that, it finds them.)
+    /// round after that, it finds them.) One that is busy with a question of its own, say, turns them away: it is told once it
+    /// listens, or it would have the file open for good.
     /// </summary>
     private void PutAway()
     {
         if (Silent) GoOn();
         else if (Shown && !HasTurn && _turn.Take(_shortPatienceMs)) HasTurnNow = true;
         using var late = new System.Threading.Timer(_ => GoOn(), null, _shortPatienceMs, Timeout.Infinite);
-        bool answered = !_hasFile || _made?.Handler is not { } handler || Within(_patienceMs, handler.Unload);
-        if (_made != null) answered &= Within(answered ? _patienceMs : _shortPatienceMs, () => Marshal.FinalReleaseComObject(_made.Object));
-        Silent = !answered;
+        bool? answered = true;
+        if (_hasFile && _made?.Handler is { } handler)
+        {
+            var clock = Stopwatch.StartNew();
+            while ((answered = Answered(_patienceMs, handler.Unload)) == null)
+            {
+                if (clock.ElapsedMilliseconds >= _patienceMs) Silent = true; // nobody is to wait for it any longer
+                Thread.Sleep(Silent ? 1000 : BusyRetryDelayMs);
+            }
+        }
+        if (_made != null && Answered(answered == true ? _patienceMs : _shortPatienceMs, () => Marshal.FinalReleaseComObject(_made.Object)) != true) answered = false;
+        Silent = answered != true;
         File.Dispose();
 
         void GoOn()
@@ -396,16 +401,13 @@ internal sealed class OutsideHandler
         }
     }
 
-    /// <summary>Whether a call was answered in time. One that a busy program turned away is made again until then.</summary>
-    private static bool Within(int ms, Action what)
+    /// <summary>Whether a call was answered in time; null when the program is busy and turned it away, so it never got there.</summary>
+    private static bool? Answered(int withinMs, Action call)
     {
-        using var limit = new CallLimit(ms);
-        while (!limit.Over)
-        {
-            try { what(); break; }
-            catch (COMException e) when (PreviewHandlerRules.IsBusy(e.HResult)) { Thread.Sleep(BusyRetryDelayMs); }
-            catch { break; }
-        }
+        using var limit = new CallLimit(withinMs);
+        try { call(); }
+        catch (COMException e) when (PreviewHandlerRules.IsBusy(e.HResult)) { return null; }
+        catch { }
         return !limit.Over;
     }
 

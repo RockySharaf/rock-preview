@@ -307,7 +307,8 @@ internal sealed class PreviewHandlerHost : Control
     private bool _silent;        // it doesn't answer
     private int _patienceMs;     // what it has to load the file, and when it hangs later on
     private InputTie? _tie;      // while a handler in a process of its own loads or shows a file
-    private readonly System.Windows.Forms.Timer _watch = new();
+    private readonly System.Windows.Forms.Timer _watch = new(), _unlock = new() { Interval = 1000 };
+    private bool _forNothing;    // our window was locked at the last tick of that one, with nothing to be answered
     private bool _aside;         // the frame is out of our window until the handler answers again
 
     [DllImport("ole32.dll")]
@@ -328,6 +329,7 @@ internal sealed class PreviewHandlerHost : Control
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
         BackColor = Color.White;
         _watch.Tick += (_, _) => Watch();
+        _unlock.Tick += (_, _) => Unlock();
     }
 
     /// <summary>The handler that showed the file hangs or has ended: nothing shows here any more, and <see cref="Error"/> says why.</summary>
@@ -365,7 +367,13 @@ internal sealed class PreviewHandlerHost : Control
         (_outOfProcess, _patienceMs) = (outOfProcess, patienceMs);
         if (!IsHandleCreated) CreateControl();
         var r = ClientRect();
-        var frame = new PreviewFrame(Handle, r.Right, r.Bottom);
+        PreviewFrame frame;
+        try { frame = new PreviewFrame(Handle, r.Right, r.Bottom); }
+        catch (Exception e) // there is no memory for one more thread
+        {
+            Error = e.Message;
+            return Task.FromResult(false);
+        }
         _tie = new InputTie(frame.Window, Hang.AskMs, Hang.AnswerMs, loading: true);
         _load = new OutsideHandler(path, clsid, frame, _tie, patienceMs, ShortPatienceMs, Changed);
         _loading = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -473,7 +481,8 @@ internal sealed class PreviewHandlerHost : Control
         // show it. Nor does it say anything against it that its program took long to start.
         if (its.Silent || its.Given && its.Ms >= HandlerMemory.SlowMs) Note(its);
         its.Tie.Dispose(); // first, or it could cut one more after they were counted
-        foreach (uint program in its.Tie.Programs()) InputTie.End(program, InputTie.GetCurrentThreadId());
+        its.Tie.Forget();
+        if (!_unlock.Enabled) Unlock();
     }
 
     /// <summary>
@@ -538,6 +547,7 @@ internal sealed class PreviewHandlerHost : Control
     {
         if (_tie is not { } tie || _shown is not { } shown) return;
         tie.Look();
+        if (!_unlock.Enabled) Unlock();
         _watch.Interval = tie.Suspicious ? 100 : Hang.WatchMs;
         long silent = tie.SilentMs;
         if (tie.Gone) { GiveUp("closed while it showed the file"); return; }
@@ -553,6 +563,22 @@ internal sealed class PreviewHandlerHost : Control
         tie.Refocus();
         _silent = false;
         Fit(); // the last size may have passed it by
+    }
+
+    /// <summary>
+    /// A question of a handler's locks our window until it is answered. When its program ends before that, say, nobody unlocks it any
+    /// more. So as long as it is locked this looks once a second, and unlocks it when there was nothing to be answered twice.
+    /// </summary>
+    private void Unlock()
+    {
+        bool? asked = IsHandleCreated ? InputTie.Asked(Handle) : null;
+        if (asked == false && _forNothing)
+        {
+            InputTie.Unlock(Handle);
+            asked = null;
+        }
+        _forNothing = asked == false;
+        _unlock.Enabled = asked != null;
     }
 
     /// <summary>As if the user came to the preview with the mouse, for tests: they have none.</summary>
@@ -661,6 +687,7 @@ internal sealed class PreviewHandlerHost : Control
         {
             Unload();
             _watch.Dispose();
+            _unlock.Dispose();
         }
         base.Dispose(disposing);
     }

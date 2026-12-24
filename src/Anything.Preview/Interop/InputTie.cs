@@ -17,14 +17,11 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 {
     private const int ClickPatienceMs = 250, HeldTimes = 10, WellMs = 300, LoadingMs = 15, ApartMs = 100, GoneMs = 1000;
 
-    /// <summary>What is not tied for now. All panes share it, as Windows ties threads, not windows.</summary>
-    private static readonly Dictionary<(uint Thread, uint With), Untying> Untied = new();
+    /// <summary>What is not tied for now, with the panes that keep it so. All of them share it, as Windows ties threads, not windows.</summary>
+    internal static readonly Dictionary<(uint Thread, uint With), HashSet<InputTie>> Untied = new();
 
-    private sealed class Untying
-    {
-        public readonly List<(IntPtr Window, IntPtr Owner)> Freed = new(); // the windows whose owner was taken away
-        public readonly HashSet<InputTie> By = new();                      // the panes that keep it so
-    }
+    /// <summary>The windows whose owner was taken away, with that one (see <see cref="Own"/>). Under the same lock.</summary>
+    private static readonly Dictionary<IntPtr, IntPtr> Freed = new();
 
     private readonly IntPtr _frame, _host;            // the window with the program's in it, and ours around it
     private readonly PreviewFrame? _own;              // that frame
@@ -35,6 +32,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     private readonly Timer _keep = new() { Interval = LoadingMs };
     private readonly object _gate = new();
     private readonly HashSet<(uint Thread, uint With)> _cut = new(); // what this one cut
+    private readonly HashSet<uint> _others = new();   // threads that have windows only outside of the frame (see Others)
     private readonly HashSet<uint> _answered = new(); // those that have answered before (used by Ask only)
     private long _silentSince;                        // 0: every program in the frame answers
     private long _noticed;                            // when one last failed to answer something else than Ask
@@ -66,7 +64,12 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         (_loading, _touched) = (loading, !loading);
         _users = GetFocus();
         Application.AddMessageFilter(this);
-        _keep.Tick += (_, _) => { Keep(); if (Comes()) Touch(); };
+        _keep.Tick += (_, _) =>
+        {
+            Keep();
+            if (Comes()) Touch();
+            else if (_apart && _users == 0) _keep.Interval = 10 * ApartMs; // the user is elsewhere; until the next Look, that is
+        };
         _keep.Enabled = loading;
         _ask = new System.Threading.Timer(_ => Ask());
         _ask.Change(loading ? LoadingMs : everyMs, System.Threading.Timeout.Infinite); // not before the field is set
@@ -102,41 +105,52 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             var inside = Inside(_frame, _ours);
             _had |= inside.Count > 0;
             foreach (uint thread in inside.ConvertAll(ThreadOf))
-                if ((anew || _apart && _cut.Contains((thread, _ours))) && Cut(thread, _ours, anew ? this : null)) _cut.Add((thread, _ours));
-            if (anew || _apart)
-                foreach (uint thread in Beside(inside))
-                    if (Cut(thread, _ours)) _cut.Add((thread, _ours));
+                if ((anew || _apart && _cut.Contains((thread, _ours))) && Cut(thread, _ours, anew ? this : null, atRest: !anew)) _cut.Add((thread, _ours));
+            if (anew) Others(inside, atRest: false); // (at rest, once a second is enough: see Look)
         }
     }
 
     /// <summary>
-    /// Other threads of the programs in the frame that have only windows which ours owns, a tooltip say. (Those of any other program
-    /// are no business of a preview: "Open with", for one.)
+    /// Other threads of the programs in the frame may have no window in there, only some that ours owns: a tooltip, say. The keyboard
+    /// isn't for them, so they are never tied. (Those of any other program are no business of a preview: "Open with", for one.)
     /// </summary>
-    private List<uint> Beside(List<IntPtr> inside)
+    private void Others(List<IntPtr> inside, bool atRest)
     {
         var programs = new HashSet<uint>();
         foreach (IntPtr window in inside)
             if (GetWindowThreadProcessId(window, out uint program) != 0) programs.Add(program);
-        var threads = new HashSet<uint>();
         if (programs.Count > 0)
             EnumWindows((window, _) =>
             {
                 if (GetWindow(window, GW_OWNER) is var owner && owner != 0 && ThreadOf(owner) == _ours &&
-                    GetWindowThreadProcessId(window, out uint program) is var thread && programs.Contains(program)) threads.Add(thread);
+                    GetWindowThreadProcessId(window, out uint program) is var thread && programs.Contains(program)) _others.Add(thread);
                 return true;
             }, 0);
-        threads.ExceptWith(inside.ConvertAll(ThreadOf));
-        return threads.Where(thread => PreviewFrames.Holding(thread, _ours).Count == 0).ToList();
+        _others.ExceptWith(inside.ConvertAll(ThreadOf));
+        _others.RemoveWhere(thread => PreviewFrames.Holding(thread, _ours).Count > 0);
+        lock (Untied)
+            foreach (uint thread in _others)
+            {
+                Own(thread, _ours, atRest ? IsWindowVisible : _ => false);
+                Detach(thread, _ours);
+            }
     }
 
-    /// <summary>The same for the programs in another pane's frame: this file is about to be loaded by one of them.</summary>
-    public void PartFrom(IntPtr other)
+    /// <summary>
+    /// The same for the programs in another pane's frame: this file is about to be loaded by one of them. What it does with the
+    /// keyboard after that is no more wanted over there than here, until the user comes back.
+    /// </summary>
+    public void PartFrom(InputTie other)
     {
         lock (_gate)
             if (!_ended)
-                foreach (uint thread in Inside(other, _ours).ConvertAll(ThreadOf))
+                foreach (uint thread in Inside(other._frame, _ours).ConvertAll(ThreadOf))
                     if (Cut(thread, _ours, this)) _cut.Add((thread, _ours));
+        lock (other._gate)
+        {
+            GetCursorPos(out other._mouse);
+            other._touched = false;
+        }
     }
 
     /// <summary>
@@ -148,7 +162,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         Part();
         if (GetFocus() is var now && now != 0) { _users = now; return; }
         HashSet<uint> programs;
-        lock (_gate) programs = _cut.Select(tie => tie.Thread).ToHashSet();
+        lock (_gate) programs = _cut.Select(tie => tie.Thread).Union(_others).ToHashSet();
         if (_users == 0 || programs.Count == 0) return;
         IntPtr root = GetAncestor(_users, GA_ROOT), front = GetForegroundWindow();
         if (GetActiveWindow() == 0)
@@ -161,12 +175,6 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         if (PreviewFrames.Of(to) != null) to = GetAncestor(to, GA_PARENT);
         if (IsWindowVisible(to) && IsWindowEnabled(to) && !IsIconic(root)) SetFocus(to);
         else _users = 0;
-    }
-
-    /// <summary>The programs with a window in the frame, and those that had one when it was cut.</summary>
-    public List<uint> Programs()
-    {
-        lock (_gate) return Inside(_frame, _ours).ConvertAll(ThreadOf).Union(_cut.Where(tie => tie.With == _ours).Select(tie => tie.Thread)).ToList();
     }
 
     /// <summary>Whether every program with a window right in the frame answers within that time. On any thread.</summary>
@@ -348,6 +356,12 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             if (_cut.Count > 0 && _focus != 0 && GetFocus() == 0) SetFocus(_host);
             Suspicious = _heldTimes > 0 || _settling || _cut.Count > 0 && _silentSince == 0 && !_held && (!mended || JustClicked);
             KeepApart(well);
+            bool atRest = !_settling && !_held && _silentSince == 0;
+            if (atRest)
+                lock (Untied)
+                    foreach (uint thread in inside.ConvertAll(ThreadOf))
+                        if (!Untied.ContainsKey((thread, _ours))) Own(thread, _ours, SeenOrForInput);
+            Others(inside, atRest);
         }
     }
 
@@ -428,7 +442,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         if (_own is not { Tied: false, Left: false }) return;
         lock (Untied)
             if (_own.Programs() is var programs && !programs.Any(program => Untied.ContainsKey((program, _ours))))
-                foreach (uint program in programs) Cut(program, _ours);
+                foreach (uint program in programs) Cut(program, _ours, atRest: true);
     }
 
     /// <summary>A pane that has gone may have left something cut that has a window in this one as well.</summary>
@@ -438,7 +452,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             uint thread = ThreadOf(window);
             List<(uint, uint)> left;
-            lock (Untied) left = Untied.Where(tie => tie.Key.Thread == thread && tie.Value.By.Count == 0).Select(tie => tie.Key).Except(_cut).ToList();
+            lock (Untied) left = Untied.Where(tie => tie.Key.Thread == thread && tie.Value.Count == 0).Select(tie => tie.Key).Except(_cut).ToList();
             if (left.Count == 0 || !Answers(window, 50)) continue;
             _cut.UnionWith(left);
             _well = Environment.TickCount64;
@@ -459,7 +473,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             _focus = 0; // the user has moved on
             lock (Untied)
                 foreach (var tie in alone)
-                    if (Untied.TryGetValue(tie, out var untied)) untied.By.Remove(this); // another pane may see to it
+                    if (Untied.TryGetValue(tie, out var by)) by.Remove(this); // another pane may see to it
         }
         if (_cut.Count > alone.Count && (InTheMiddle() || !Answer(50)))
         {
@@ -485,53 +499,98 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     /// <summary>
     /// Cuts all ties between two threads: those of the frames that one has windows in, and those with windows that the other's
-    /// own. These lose their owner: tooltips, and the hidden one for keyboard input, which Windows gives to the window that has
-    /// the focus in it. Whenever a window comes to the front, Windows asks all it owns first. False: they had nothing to do with
-    /// each other.
+    /// own. These lose their owner; one that is <paramref name="atRest"/>, with no pane that keeps it cut, has it for those that can
+    /// be seen. False: they had nothing to do with each other.
     /// </summary>
-    internal static bool Cut(uint thread, uint with, InputTie? by = null)
+    internal static bool Cut(uint thread, uint with, InputTie? by = null, bool atRest = false)
     {
         lock (Untied)
         {
             bool tied = Untied.TryGetValue((thread, with), out var untied) | Detach(thread, with);
             untied ??= new();
-            EnumThreadWindows(thread, (window, _) =>
-            {
-                IntPtr owner = GetWindow(window, GW_OWNER);
-                if (owner == 0 || ThreadOf(owner) != with) return true;
-                // A question that is to be answered first: Windows gives the owner back to the user when it goes, if it has one then.
-                if (!IsWindowEnabled(owner) && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) return tied = true;
-                SetWindowLongPtrW(window, GWLP_HWNDPARENT, 0);
-                if (!IsForInput(window)) untied.Freed.Add((window, owner));
-                return tied = true;
-            }, 0);
+            if (by != null) untied.Add(by);
+            atRest &= untied.Count == 0;
+            tied |= Own(thread, with, atRest ? IsWindowVisible : _ => false);
+            Detach(thread, with); // to give one its owner back makes a tie
             foreach (var frame in PreviewFrames.Holding(thread, with)) (frame.Tied, tied) = (false, true);
-            if (!tied) return false;
-            if (by != null) untied.By.Add(by);
-            Untied[(thread, with)] = untied;
-            return true;
+            if (tied) Untied[(thread, with)] = untied;
+            return tied;
         }
     }
+
+    /// <summary>
+    /// Ours may own some of a program's windows: its tooltips, say, or a box to search with. Whenever ours comes to the front, opens a
+    /// menu or is hidden, Windows asks all of these first, and waits for each. So of one thread's windows that another's own, only
+    /// those that <paramref name="may"/> have their owner, and a question that is to be answered first; the others get it back when
+    /// they may. That is for those that can be seen: they are to stay in front of ours, and to go with it. Nobody sees a tooltip most
+    /// of the time. False: there are none.
+    /// </summary>
+    private static bool Own(uint thread, uint with, Func<IntPtr, bool> may)
+    {
+        bool any = false;
+        EnumThreadWindows(thread, (window, _) =>
+        {
+            IntPtr owner = OwnerOf(window);
+            if (ThreadOf(owner) != with) return true;
+            any = true;
+            bool has = GetWindow(window, GW_OWNER) != 0;
+            if (has == (may(window) || Asks(window, owner) && (has || IsWindowVisible(window)))) return true;
+            SetWindowLongPtrW(window, GWLP_HWNDPARENT, has ? 0 : owner);
+            if (has && !IsForInput(window)) Freed[window] = owner;
+            else Freed.Remove(window);
+            return true;
+        }, 0);
+        return any;
+    }
+
+    /// <summary>The one it has, or had before (see <see cref="Own"/>); 0 if none.</summary>
+    private static IntPtr OwnerOf(IntPtr window) => GetWindow(window, GW_OWNER) is var owner && owner != 0 ? owner : Freed.GetValueOrDefault(window);
+
+    /// <summary>For a program that is tied: the one for keyboard input is Windows' own business then.</summary>
+    private static bool SeenOrForInput(IntPtr window) => IsWindowVisible(window) || IsForInput(window);
+
+    /// <summary>
+    /// A question that is to be answered first: Windows gives the owner back to the user when it goes, if it has one then. (It may be
+    /// one of ours that locks the owner, though, so a tooltip is none. Those have no title.)
+    /// </summary>
+    private static bool Asks(IntPtr window, IntPtr owner) => !IsWindowEnabled(owner) &&
+        ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0 || (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION);
+
+    /// <summary>
+    /// Whether there is something that has to be answered before the window of ours around another one can be used again: one to be
+    /// seen that ours owns, or a dialog of our own, which may take a while to show. Null when ours isn't locked.
+    /// </summary>
+    internal static bool? Asked(IntPtr inside)
+    {
+        IntPtr ours = GetAncestor(inside, GA_ROOT);
+        if (ours == 0 || IsWindowEnabled(ours)) return null;
+        bool asked = false;
+        lock (Untied)
+            EnumWindows((window, _) =>
+            {
+                asked = ThreadOf(window) == GetCurrentThreadId() && (Control.FromHandle(window) is Form { Modal: true } || Is(window, "#32770"));
+                if (IsWindowVisible(window) && IsWindowEnabled(window))
+                    for (IntPtr owner = OwnerOf(window); !asked && owner != 0; owner = GetWindow(owner, GW_OWNER)) asked = owner == ours && Asks(window, ours);
+                return !asked;
+            }, 0);
+        return asked;
+    }
+
+    internal static void Unlock(IntPtr inside) => EnableWindow(GetAncestor(inside, GA_ROOT), true);
 
     /// <summary>
     /// Ties two threads: the frames that one has windows in, unless another program in there is still to stay cut; and, as Windows
     /// does itself, once for each window of the one's in or owned by one of the other's. It ends one with each of them that goes.
     /// So with fewer the keyboard would be lost, and what is left over would outlive them.
     /// </summary>
-    private static void Tie(uint thread, uint with)
+    private static void Tie(uint thread, uint with, Func<IntPtr, bool> owned)
     {
         lock (Untied)
         {
-            Detach(thread, with); // those of windows that are new since
-            int ties = 0;
-            if (Untied.Remove((thread, with), out var untied))
-                foreach (var (window, owner) in untied.Freed)
-                {
-                    if (ThreadOf(window) != thread || GetWindow(window, GW_OWNER) != 0) continue;
-                    SetWindowLongPtrW(window, GWLP_HWNDPARENT, owner);
-                    if (GetWindow(window, GW_OWNER) != 0) ties--; // that has made one
-                }
-            for (ties += Between(thread, with); ties > 0; ties--) AttachThreadInput(thread, with, true);
+            Untied.Remove((thread, with));
+            Own(thread, with, owned);
+            Detach(thread, with); // those of windows that are new since, or have their owner again
+            for (int ties = Between(thread, with); ties > 0; ties--) AttachThreadInput(thread, with, true);
             foreach (var frame in PreviewFrames.Holding(thread, with))
                 if (!frame.Programs().Any(other => Untied.ContainsKey((other, with)))) frame.Tied = true;
         }
@@ -545,10 +604,10 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     {
         lock (Untied)
         {
-            if (!Untied.TryGetValue(tie, out var untied)) return true;
-            if (untied.By.Any(by => by._loading || by._settling && !JustClicked)) return false;
-            foreach (var by in untied.By) by._settling = false;
-            Tie(tie.Thread, tie.With);
+            if (!Untied.TryGetValue(tie, out var by)) return true;
+            if (by.Any(pane => pane._loading || pane._settling && !JustClicked)) return false;
+            foreach (var pane in by) pane._settling = false;
+            Tie(tie.Thread, tie.With, tie.With == _ours ? SeenOrForInput : _ => true);
             return true;
         }
     }
@@ -565,6 +624,16 @@ internal sealed class InputTie : IMessageFilter, IDisposable
             Detach(thread, with);
             Untied.Remove((thread, with));
         }
+    }
+
+    /// <summary>That for all that had to do with this one, after its end.</summary>
+    public void Forget()
+    {
+        List<(uint, uint)> ties;
+        lock (_gate) ties = Inside(_frame, _ours).ConvertAll(ThreadOf).Union(_others).Select(thread => (thread, _ours)).Union(_cut).ToList();
+        foreach (var (thread, with) in ties) End(thread, with);
+        lock (Untied)
+            foreach (IntPtr window in Freed.Keys.Where(window => !IsWindow(window)).ToList()) Freed.Remove(window);
     }
 
     internal static bool Detach(uint thread, uint with)
@@ -594,10 +663,12 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     }
 
     /// <summary>The hidden window for a thread's keyboard input. Windows changes its owner with the focus, and makes no tie for it.</summary>
-    private static bool IsForInput(IntPtr window)
+    private static bool IsForInput(IntPtr window) => Is(window, "IME");
+
+    private static bool Is(IntPtr window, string type)
     {
         var name = new char[8];
-        return GetClassNameW(window, name, name.Length) == 3 && name.AsSpan(0, 3).SequenceEqual("IME");
+        return name.AsSpan(0, GetClassNameW(window, name, name.Length)).SequenceEqual(type);
     }
 
     internal static uint ThreadOf(IntPtr window) => GetWindowThreadProcessId(window, 0);
@@ -627,7 +698,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
         {
             _ended = true;
             lock (Untied)
-                foreach (var untied in Untied.Values) untied.By.Remove(this);
+                foreach (var by in Untied.Values) by.Remove(this);
         }
         _ask.Dispose();
         _keep.Dispose();
@@ -636,7 +707,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
 
     private const int WM_KEYDOWN = 0x100, WM_SYSKEYDOWN = 0x104, WM_LBUTTONDOWN = 0x201, WM_RBUTTONDOWN = 0x204, WM_MBUTTONDOWN = 0x207, WM_XBUTTONDOWN = 0x20B, WM_HOTKEY = 0x312;
     private const uint SMTO_ABORTIFHUNG = 2, QS_KEY = 1, QS_MOUSE = 6, GW_OWNER = 4, GA_PARENT = 1, GA_ROOT = 2;
-    private const int GWLP_HWNDPARENT = -8, GWL_EXSTYLE = -20, WS_EX_TOOLWINDOW = 0x80, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
+    private const int GWLP_HWNDPARENT = -8, GWL_STYLE = -16, GWL_EXSTYLE = -20, WS_CAPTION = 0xC00000, WS_EX_TOOLWINDOW = 0x80, VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, GUI_INMENUMODE = 4, GUI_POPUPMENUMODE = 0x10;
 
     private delegate bool EachWindow(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EachWindow each, IntPtr data);
@@ -658,6 +729,7 @@ internal sealed class InputTie : IMessageFilter, IDisposable
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool EnableWindow(IntPtr window, bool enabled);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint which);

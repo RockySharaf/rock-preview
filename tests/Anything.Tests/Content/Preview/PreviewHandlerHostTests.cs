@@ -306,6 +306,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
             IntPtr window = Window(host);
             Pump(() => !IsWindow(before), 3000);
             Assert.False(IsWindow(before));
+            Pump(() => SharesInput(host, window), 1000);
             Assert.True(SharesInput(host, window));
             uint its = ThreadOf(window), ours = ThreadOf(host.Handle);
             Assert.Equal(1, Ties(its, ours));
@@ -686,16 +687,18 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
     /// Starts a previewer that stops answering at a place ("rect 2": the second time it gets there; "rect 2 900": for 900
     /// milliseconds, "... +again" for as long every time from then on; "later 5": by itself, half a second after it showed the
     /// file, "shown": at once; "told": when its window gets message 0x8000; "... waits": but answers calls and sent messages meanwhile; "+three":
-    /// it has three windows in the frame, "+owned": one that ours owns, "+inner": another thread's in its own, "+both": which hangs when it does; "+replaces": it has a new window after the
+    /// it has three windows in the frame, "+owned": one that ours owns and that can be seen, "+tip": one that can't, "+inner": another thread's in its own, "+both": which hangs when it does; "+replaces": it has a new window after the
     /// hang; "+mute": four threads that never answer have windows in its own; "+elsewhere": the other thread has a window in another
     /// one of its own; "+focus": it gives its windows the keyboard as it loads, "+hidden": one of its own that nobody sees, as Excel does;
     /// "+stream": it takes the file as a stream, and reads it when its window gets message 0x8001, "+slowly": all of it as it loads, a
     /// little at a time; when the file is put away, "+leaves": it leaves its windows to us, "+late": it destroys them later, "+swaps":
-    /// with the next file; "nowhere 1 400 +rejects": for 400 milliseconds from the first call on, and again from message 0x8003 on, it
-    /// turns every call away as Office does when it is busy; "made": it stops right after its object was made, "destroy": as its window
+    /// with the next file; "nowhere 1 400 +rejects": for 400 milliseconds from the first call on, and again from message 0x8003 on (or for as
+    /// long as that says), it turns every call away as Office does when it is busy; "made": it stops right after its object was made, "destroy": as its window
     /// goes; "+asks": instead of stopping it asks a question, out of sight, which takes itself for answered in the end, "+loudly": one that
-    /// wants the keyboard; "+seizes": it gives its window the keyboard ten times a second once the file shows; "+afterwards": it puts its
-    /// window into ours only a second after that; "+beside": another of its threads has a window called "beside" that ours owns;
+    /// wants the keyboard, "+small": one with a small title bar, "+early": in a window it has had all the time, "+ends": and the program ends with that; "+takes": it gives its window
+    /// the keyboard when that gets message 0x8005; "+seizes": it gives its window the keyboard ten times a second once the file shows; "+afterwards": it puts its
+    /// window into ours only a second after that; "+beside": another of its threads has a window called "beside" that ours owns,
+    /// and stops at the place "beside";
     /// "+holds": it has the file open until it puts it away); its class. It writes the name of each file it is given, with "+tells" also
     /// "away" when it puts one away, and with "+counts" "free" when nobody has its object any more.
     /// </summary>
@@ -789,6 +792,9 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 static extern IntPtr CreateWindowEx(uint ex, string type, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
                 [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool repaint);
                 [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
+                [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+                [DllImport("user32.dll")] static extern bool EnableWindow(IntPtr window, bool enabled);
+                [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
                 [DllImport("user32.dll", CharSet = CharSet.Unicode)] protected static extern bool SetProp(IntPtr window, string name, IntPtr value);
                 [DllImport("user32.dll", EntryPoint = "SetFocus")] static extern IntPtr Focus(IntPtr window);
                 [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, int message, IntPtr w, IntPtr l);
@@ -799,7 +805,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 [DllImport("user32.dll")] static extern IntPtr SetTimer(IntPtr window, IntPtr id, int ms, IntPtr proc);
                 protected IntPtr _window;
                 protected IDisposable _open;
-                IntPtr _frame;
+                IntPtr _frame, _question;
                 int _told, _shows;
                 readonly System.Collections.Generic.List<IntPtr> _more = new System.Collections.Generic.List<IntPtr>();
 
@@ -814,6 +820,9 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                     if (Program.Has("+beside")) new Thread(delegate()
                     {
                         CreateWindowEx(0, "STATIC", "beside", 0x80000000, 0, 0, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                        var beside = new System.Windows.Forms.Timer { Interval = 100 };
+                        beside.Tick += delegate { Program.At("beside"); };
+                        beside.Start();
                         Application.Run();
                     }) { IsBackground = true }.Start();
                     if (Program.Has("+three")) for (int i = 0; i < 2; i++)
@@ -821,7 +830,12 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                         _more.Add(CreateWindowEx(0, "EDIT", "", 0x50000000, 5, 5, 20, 20, window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
                         if (Program.Has("+focus")) Focus(_more[i]);
                     }
-                    if (Program.Has("+owned")) _more.Add(CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                    if (Program.Has("+owned") || Program.Has("+tip"))
+                    {
+                        _more.Add(CreateWindowEx(0x80, "STATIC", "tip", 0x80000000, -30000, -30000, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                        if (Program.Has("+owned")) ShowWindow(_more[_more.Count - 1], 4); // without the keyboard
+                    }
+                    if (Program.Has("+early")) _question = CreateWindowEx(0x8000000, "STATIC", "question", 0x80000000, -30000, -30000, 10, 10, _window, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                     IntPtr elsewhere = Program.Has("+elsewhere") ? CreateWindowEx(0, "STATIC", "", 0x80000000, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) : IntPtr.Zero;
                     if (Program.Has("+inner")) new Thread(delegate()
                     {
@@ -869,12 +883,23 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 }
                 void Ask(int ms)
                 {
+                    if (_question != IntPtr.Zero)
+                    {
+                        EnableWindow(GetAncestor(_window, 2), false);
+                        ShowWindow(_question, 4);
+                        for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < ms; Thread.Sleep(10)) Application.DoEvents();
+                        EnableWindow(GetAncestor(_window, 2), true);
+                        ShowWindow(_question, 0);
+                        return;
+                    }
                     var looks = new byte[32]; // nothing in it
                     looks[3] = 0x80; // WS_POPUP
                     if (!Program.Has("+loudly")) looks[7] = 0x08; // WS_EX_NOACTIVATE
+                    if (Program.Has("+small")) { looks[2] = 0xC0; looks[4] = 0x80; } // WS_CAPTION, WS_EX_TOOLWINDOW
                     DialogBoxIndirectParam(IntPtr.Zero, looks, _window, delegate(IntPtr question, int message, IntPtr w, IntPtr l)
                     {
                         if (message == 0x110) { MoveWindow(question, -30000, -30000, 10, 10, false); SetTimer(question, (IntPtr)1, ms, IntPtr.Zero); }
+                        if (message == 0x113 && Program.Has("+ends")) Environment.FailFast(null);
                         if (message == 0x113) EndDialog(question, IntPtr.Zero);
                         return IntPtr.Zero;
                     }, IntPtr.Zero);
@@ -940,14 +965,17 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
 
             class Told : IMessageFilter
             {
+                [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
                 public bool PreFilterMessage(ref Message m)
                 {
                     if (m.Msg == 0x8000) Program.At("told");
                     if (m.Msg == 0x8001) Program.Reads();
                     if (m.Msg == 0x8002) Program.At("shown");
                     if (m.Msg == 0x8003) Rejects.Until = 0;
+                    if (m.Msg == 0x8003 && m.WParam != IntPtr.Zero) Program.Ms = (int)m.WParam;
                     if (m.Msg == 0x8004) Program.At("made");
-                    return m.Msg >= 0x8000 && m.Msg <= 0x8004;
+                    if (m.Msg == 0x8005) SetFocus(m.HWnd);
+                    return m.Msg >= 0x8000 && m.Msg <= 0x8005;
                 }
             }
 
@@ -999,7 +1027,7 @@ public sealed partial class PreviewHandlerHostTests : IDisposable
                 public static string Place { get { return _place; } }
                 static string _place, _options = "";
                 static int _times, _ms;
-                public static int Ms { get { return _ms; } }
+                public static int Ms { get { return _ms; } set { _ms = value; } }
                 public static bool Has(string option) { return _options.Contains(option); }
                 static bool _waits;
 

@@ -57,11 +57,19 @@ internal static class PreviewFixtures
         return loads;
     }
 
-    /// <summary>Has a file loaded like that and does what the window does meanwhile; whether it shows.</summary>
+    private static readonly System.Reflection.FieldInfo s_tie =
+        typeof(PreviewHandlerHost).GetField("_tie", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+    /// <summary>
+    /// Has a file loaded like that and does what the window does meanwhile; whether it shows. (A program that doesn't answer at
+    /// once then is tied a little later, and on a slow computer that happens to any.)
+    /// </summary>
     public static bool Load(this PreviewHandlerHost host, string path, Guid previewer, bool outOfProcess = false, int patienceMs = PreviewHandlerRules.PatienceMs)
     {
         var loads = host.Loads(path, previewer, outOfProcess, patienceMs);
         for (; !loads.IsCompleted; Thread.Sleep(1)) System.Windows.Forms.Application.DoEvents();
+        bool Waits() => host.Hang.SettleMs == 0 && s_tie.GetValue(host) is InputTie { Suspicious: true };
+        for (long end = Environment.TickCount64 + 1000; Waits() && Environment.TickCount64 < end; Thread.Sleep(1)) System.Windows.Forms.Application.DoEvents();
         return loads.GetAwaiter().GetResult();
     }
 

@@ -267,6 +267,10 @@ public sealed partial class PreviewHandlerHostTests
     [InlineData("preview 1 1000 +asks")]
     [InlineData("later 2 1000 +asks")] // right after the file shows
     [InlineData("later 15 1000 +asks")] // when its program is tied to the window
+    [InlineData("preview 1 1000 +asks +small")]
+    [InlineData("later 15 1000 +asks +small")]
+    [InlineData("preview 1 1000 +asks +ends")] // it never comes to an answer
+    [InlineData("later 15 1000 +asks +ends")]
     public void A_question_that_a_previewer_asks_leaves_the_window_usable(string place)
     {
         Guid asking = Start(place);
@@ -275,11 +279,72 @@ public sealed partial class PreviewHandlerHostTests
             using var form = new Away();
             bool asked = false;
             void Look() => asked |= !IsWindowEnabled(form.Handle); // Windows lets nobody into it until the question is answered
-            Assert.True(Goes(() => form.Host.Loads(File1, asking), Look), form.Host.Error);
+            Assert.True(Goes(() => form.Host.Loads(File1, asking), Look) || place == "preview 1 1000 +asks +ends", form.Host.Error);
             Pump(() => { Look(); return asked; }, 4000);
             Assert.True(asked);
+            Pump(() => IsWindowEnabled(form.Handle), place.EndsWith("+ends") ? 6000 : 1500);
+            Assert.True(IsWindowEnabled(form.Handle));
+        });
+    }
+
+    [Fact]
+    public void A_question_whose_program_ends_when_the_file_was_long_given_up_leaves_the_window_usable()
+    {
+        Guid asking = Start("preview 1 4000 +asks +ends");
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            Assert.False(Goes(() => form.Host.Loads(File1, asking, patienceMs: 1000)));
+            Pump(() => false, 1500);
+            Assert.False(IsWindowEnabled(form.Handle)); // it can still be answered
+            Pump(() => IsWindowEnabled(form.Handle), 8000);
+            Assert.True(IsWindowEnabled(form.Handle));
+        });
+    }
+
+    /// <summary>A dialog of Windows', to choose a file say, locks our window first and may take some seconds to show then.</summary>
+    [Theory]
+    [InlineData("#32770", true)]
+    [InlineData("STATIC", false)] // nothing that anybody could answer
+    public void A_question_of_our_own_that_is_on_its_way_keeps_the_window_locked(string type, bool locks)
+    {
+        Guid previewer = Start("nowhere");
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            Assert.True(form.Host.Load(File1, previewer, outOfProcess: true), form.Host.Error);
+            IntPtr dialog = CreateWindowExW(0, type, "", 0x80000000, -30_000, -30_000, 10, 10, 0, 0, 0, 0);
+            Assert.NotEqual(0, dialog);
+            EnableWindow(form.Handle, false);
+            Pump(() => IsWindowEnabled(form.Handle), 4000);
+            Assert.Equal(locks, !IsWindowEnabled(form.Handle));
+            DestroyWindow(dialog); // with nothing said to our window
             Pump(() => IsWindowEnabled(form.Handle), 4000);
             Assert.True(IsWindowEnabled(form.Handle));
+        });
+    }
+
+    [Theory]
+    [InlineData("preview 1 3500 +asks +early")]
+    [InlineData("later 15 3500 +asks +early")]
+    public void A_question_in_a_window_that_was_there_before_locks_ours_until_it_is_answered_and_stays_in_front(string place)
+    {
+        Guid asking = Start(place);
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            var locked = new Stopwatch();
+            bool ours = false;
+            void Look()
+            {
+                if (IsWindowEnabled(form.Handle)) { locked.Stop(); return; }
+                locked.Start();
+                ours |= WindowOf((uint)_programs[^1].Id, "question") is var question && IsWindowVisible(question) && GetWindow(question, 4) == form.Handle;
+            }
+            Assert.True(Goes(() => form.Host.Loads(File1, asking), Look), form.Host.Error);
+            Pump(() => { Look(); return locked.ElapsedMilliseconds > 0 && !locked.IsRunning; }, 8000);
+            Assert.InRange(locked.ElapsedMilliseconds, 3000, 6000);
+            Assert.True(ours);
         });
     }
 
@@ -300,16 +365,133 @@ public sealed partial class PreviewHandlerHostTests
                 else if (seen.ElapsedMilliseconds > 300) Assert.Equal((0, 0), Tied());
             }), form.Host.Error);
             Assert.NotEqual(0, beside);
-            Pump(() => Tied() == (form.Handle, 1), 3000);
-            Assert.Equal((form.Handle, 1), Tied());
+            Pump(() => Ties(ThreadOf(Window(form.Host)), ThreadOf(form.Handle)) == 1, 3000); // the user has come to the preview
+            Pump(() => Tied() != (0, 0), 1500);
+            Assert.Equal((0, 0), Tied());
         });
 
-        IntPtr Find()
+        IntPtr Find() => WindowOf(program, "beside");
+    }
+
+    /// <summary>A program's window with that name that is in no other one.</summary>
+    static IntPtr WindowOf(uint program, string name)
+    {
+        for (IntPtr window = 0; (window = FindWindowExW(0, window, null, name)) != 0;)
+            if (GetWindowThreadProcessId(window, out uint its) != 0 && its == program) return window;
+        return 0;
+    }
+
+    [Theory]
+    [InlineData("tip", false)]
+    [InlineData("tip", true)] // the user has come to the preview
+    [InlineData("beside", false)]
+    [InlineData("beside", true)]
+    public void A_window_of_the_previewers_is_owned_by_ours_only_while_it_can_be_seen(string name, bool comes)
+    {
+        Guid previewer = Start("nowhere +" + name);
+        uint program = (uint)_programs[^1].Id;
+        OnWindowThread(() =>
         {
-            for (IntPtr window = 0; (window = FindWindowExW(0, window, null, "beside")) != 0;)
-                if (GetWindowThreadProcessId(window, out uint its) != 0 && its == program) return window;
-            return 0;
-        }
+            using var form = new Away();
+            var host = form.Host;
+            Assert.True(Goes(() => comes ? host.Loads(File1, previewer) : host.LoadAsync(File1, previewer, outOfProcess: true)), host.Error);
+            uint its = ThreadOf(Window(host)), ours = ThreadOf(form.Handle);
+            Pump(() => WindowOf(program, name) != 0 && Ties(its, ours) == (comes ? 1 : 0), 3000);
+            IntPtr window = WindowOf(program, name);
+            foreach (bool seen in new[] { false, true, false })
+            {
+                ShowWindowAsync(window, seen ? 4 : 0); // without the keyboard
+                (IntPtr, int) expected = (seen ? form.Handle : 0, (comes ? 1 : 0) + (seen && comes && name == "tip" ? 1 : 0));
+                Pump(() => Now() == expected, 3000);
+                Assert.Equal(expected, Now());
+                Pump(() => Now() != expected, 1200);
+                Assert.Equal(expected, Now());
+            }
+            if (name == "beside") Assert.Equal(0, Ties(ThreadOf(window), ours));
+
+            (IntPtr, int) Now() => (GetWindow(window, 4), Ties(its, ours));
+        });
+    }
+
+    [Theory]
+    [InlineData("later 15 3000 +tip")]
+    [InlineData("beside 15 3000 +beside")] // another of its threads
+    public void One_that_stops_after_the_user_has_come_to_the_preview_holds_up_no_menu(string place)
+    {
+        Guid slow = Start(place);
+        uint program = (uint)_programs[^1].Id;
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            var host = form.Host;
+            Assert.True(host.Load(File1, slow, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => Ties(ThreadOf(window), ThreadOf(host.Handle)) == 1, 1400);
+            SetFocus(form.Box.Handle);
+            if (place.StartsWith("beside")) window = WindowOf(program, "beside");
+            for (var clock = Stopwatch.StartNew(); InputTie.Answers(window, 50) && clock.ElapsedMilliseconds < 5000;) Application.DoEvents();
+            Assert.False(InputTie.Answers(window, 50));
+            using var menu = new ContextMenuStrip();
+            menu.Items.Add("one");
+            Within(1200, () =>
+            {
+                menu.Show(form, -100, -100);
+                menu.Close();
+                form.Hide();
+                form.Show();
+                return true;
+            });
+            Assert.False(InputTie.Answers(window, 50)); // so that would have waited for it
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void One_that_loads_a_file_for_another_pane_doesnt_get_the_keyboard_through_the_one_where_the_user_was(bool window)
+    {
+        Guid program = Start("nowhere +takes");
+        OnWindowThread(() =>
+        {
+            using var form = new Away();
+            using var second = new Away();
+            PreviewHandlerHost one = form.Host, other = window ? second.Host : New(settle: 500);
+            if (!window) (other.Left, other.Parent) = (320, form);
+            Assert.True(one.Load(File1, program, outOfProcess: true, 20_000), one.Error); // the user comes to this one
+            uint its = ThreadOf(Window(one)), ours = ThreadOf(one.Handle);
+            Pump(() => Ties(its, ours) == 1, 3000);
+            Assert.Equal(1, Ties(its, ours));
+            SetFocus(form.Box.Handle);
+            Assert.True(Goes(() => other.LoadAsync(File2, program, outOfProcess: true)), other.Error);
+            Pump(() => Ties(its, ours) != 0, 2500);
+            PostMessageW(Window(other), 0x8005, 0, 0);
+            Pump(() => GetFocus() != form.Box.Handle, 500);
+            Assert.Equal((form.Box.Handle, 0), (GetFocus(), Ties(its, ours)));
+            one.Touch();
+            Pump(() => Ties(its, ours) == 2, 3000);
+            Assert.Equal(2, Ties(its, ours));
+        });
+    }
+
+    [Fact]
+    public void Nothing_is_kept_of_a_third_program_that_hung_inside_the_previewer_as_its_file_was_left()
+    {
+        Guid previewer = Start("inner 5 2000 +inner");
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(host.Load(File1, previewer, outOfProcess: true, 20_000), host.Error);
+            IntPtr window = Window(host);
+            Pump(() => GetWindow(window, 5) != 0, 3000);
+            uint inner = ThreadOf(GetWindow(window, 5));
+            Pump(() => Kept(inner), 6000);
+            Assert.True(Kept(inner));
+            host.Unload();
+            Pump(() => PreviewFrames.Mine().Count == 0 && !Kept(inner), 10_000);
+            Assert.Equal((0, false), (PreviewFrames.Mine().Count, Kept(inner)));
+        });
+
+        static bool Kept(uint thread) { lock (InputTie.Untied) return InputTie.Untied.Keys.Any(tie => tie.Thread == thread); }
     }
 
     [Theory]
@@ -560,6 +742,32 @@ public sealed partial class PreviewHandlerHostTests
         });
     }
 
+    [Fact]
+    public void One_that_turns_calls_away_for_long_is_told_to_put_the_file_away_all_the_same()
+    {
+        Guid busy = Start("nowhere 1 1 +rejects +tells +holds");
+        var said = _programs[^1].StandardOutput;
+        string first = _dir.File("first.file", [1]), path = _dir.File("some.file", [1]);
+        OnWindowThread(() =>
+        {
+            using var host = New();
+            Assert.True(Goes(() => host.Loads(first, busy)), host.Error); // so it has started
+            Assert.True(Goes(() => host.Loads(path, busy, patienceMs: 2000)), host.Error);
+            Assert.Equal((first, "away", path), (said.ReadLine(), said.ReadLine(), said.ReadLine()));
+            PostMessageW(Window(host), 0x8003, 4000, 0); // it has a question of its own on the screen, say
+            Thread.Sleep(100);
+            Within(1200, () => { host.Unload(); return true; });
+            var away = said.ReadLineAsync();
+            Pump(() => away.IsCompleted, 10_000);
+            Assert.True(away.IsCompleted, "it was never told to put the file away");
+            Assert.Equal("away", away.Result);
+            Pump(() => PreviewFrames.Mine().Count == 0, 3000);
+            Assert.Empty(PreviewFrames.Mine());
+            File.Delete(path);
+            Assert.True(Goes(() => host.Loads(first, busy)), host.Error);
+        });
+    }
+
     [Theory]
     [InlineData("init")]
     [InlineData("window")]
@@ -785,5 +993,10 @@ public sealed partial class PreviewHandlerHostTests
 
     [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool EnableWindow(IntPtr window, bool enabled);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowExW(uint ex, string type, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int how);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string? type, string? name);
 }
