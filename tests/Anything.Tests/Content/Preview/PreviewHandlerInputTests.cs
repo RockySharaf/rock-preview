@@ -440,7 +440,8 @@ public sealed partial class PreviewHandlerHostTests
     [ScreenTheory, Trait("Needs", "screen")]
     [InlineData("click 1 400", false)]
     [InlineData("click 1 1200", false)]
-    [InlineData("pressed 1 1200", true)]
+    [InlineData("pressed 1 1200", false)]
+    [InlineData("pressed 1 1200", true)] // cut off by then, so we have to pass it on, but not before the release: its box takes no letter until that
     [InlineData("pressed 1 1200 waits", true)]
     public void A_key_after_a_click_into_a_previewer_waits_until_that_is_through_with_the_click(string place, bool mouseIsBack)
     {
@@ -993,8 +994,14 @@ public sealed partial class PreviewHandlerHostTests
             Thread.Sleep(pause);
             Said.Append(InFront() ? "" : $"typed with {Tell(GetForegroundWindow())} in front; ");
             Key(letter);
+            Assert.True(Until(() => InPreview().Contains(letter), 3000), $"{Said}{letter} is not in \"{InPreview()}\"; {Focus()}");
+        }
+
+        /// <summary>What its box has taken so far.</summary>
+        public string InPreview()
+        {
             var text = new StringBuilder(100);
-            Assert.True(Until(() => SendMessageTimeoutW(_window, 0xD, 100, text, 2, 500, out _) != 0 && text.ToString().Contains(letter), 3000), $"{Said}{letter} is not in \"{text}\"; {Focus()}");
+            return SendMessageTimeoutW(_window, 0xD, 100, text, 2, 500, out _) != 0 ? text.ToString() : "";
         }
     }
 

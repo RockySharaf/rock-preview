@@ -61,6 +61,7 @@ internal sealed class InputTie : IDisposable
     private bool _its;                                // or what waits of the mouse is the program's (see Ours)
     private long _holds;                              // since when that has the mouse, though no button is pressed any more (see Holds),
     private bool _behind;                             // and whether a click of ours waits for it already
+    private readonly Queue<Message> _typed = new();   // keys that wait until it lets go of the mouse (see PassesOn)
     private bool _held, _ended, _had;
     private volatile bool _loading;                   // a program is loading a file for the frame: whatever it ties is cut
     private volatile bool _settling;                  // it is done, and may go on with it: that is cut still
@@ -247,6 +248,7 @@ internal sealed class InputTie : IDisposable
         {
             if (_ended) return;
             _users = GetFocus() is var now && (Within(now) || _lent && now == 0) ? _host : now;
+            _typed.Clear();
             (_loading, _settling, _apart, _lent, _focus) = (true, false, false, false, 0);
             _ask.Change(LoadingMs, System.Threading.Timeout.Infinite);
         }
@@ -360,6 +362,7 @@ internal sealed class InputTie : IDisposable
     {
         var inside = Inside(_frame, _ours);
         Late();
+        PassOn(); // before they are tied: what comes after that is taken after these
         _had |= inside.Count > 0;
         if (!_had || inside.Count > 0) _empty = 0;
         else if (_empty == 0) _empty = Environment.TickCount64;
@@ -390,7 +393,7 @@ internal sealed class InputTie : IDisposable
             // With the focus nowhere, Windows would tell that program, not us, when the user goes to another window.
             if (_cut.Count > 0 && _focus != 0 && !_lent && GetFocus() == 0) SetFocus(_host);
             Suspicious = _settling || Nowhere() || _silentSince == 0 && !_held && (JustClicked || _cut.Count > 0 && !mended);
-            KeepApart(well);
+            KeepApart(well || holds);
             bool atRest = !_settling && !_held && _silentSince == 0;
             if (atRest)
                 lock (Untied)
@@ -529,7 +532,21 @@ internal sealed class InputTie : IDisposable
     public bool PassesOn(in Message key)
     {
         if (!_lent || _focus == 0 || Elsewhere() || Control.ModifierKeys != Keys.None) return false;
-        return PostMessageW(_focus, key.Msg - WM_SYSKEYDOWN + WM_KEYDOWN, key.WParam, key.LParam);
+        _typed.Enqueue(Message.Create(_focus, key.Msg - WM_SYSKEYDOWN + WM_KEYDOWN, key.WParam, key.LParam));
+        PassOn();
+        return true;
+    }
+
+    /// <summary>
+    /// Sent like this, a key overtakes the release of the mouse button that waits for the program, too, and a text box takes no letter before it
+    /// has heard of that. So the keys wait until it has, but no longer than a program has to answer.
+    /// </summary>
+    private void PassOn()
+    {
+        if (_typed.Count == 0) return;
+        if (!HasTheMouse()) foreach (var key in _typed) PostMessageW(key.HWnd, key.Msg, key.WParam, key.LParam);
+        else if (Environment.TickCount64 - _holds < _patienceMs) return;
+        _typed.Clear();
     }
 
     /// <summary>
