@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using Anything.Core.Search;
+using Anything.Preview.UI;
 
 namespace Anything;
 
@@ -452,7 +453,7 @@ internal sealed class SearchHelpView : ScrollableControl
         }
         if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Copy &all", null, (_, _) => FileOps.SetClipboardText(AllText())) { ShortcutKeyDisplayString = "Ctrl+C" });
-        menu.Closed += (_, _) => menu.BeginInvoke(menu.Dispose);
+        menu.DisposeOnceClosed();
         menu.Show(this, client);
     }
 

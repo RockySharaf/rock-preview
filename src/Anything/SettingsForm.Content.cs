@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Anything.Core;
 using Anything.Core.Content;
 using Anything.Core.Indexing;
+using Anything.Preview.UI;
 
 namespace Anything;
 
@@ -625,7 +626,7 @@ internal sealed partial class SettingsForm
         var m = new ContextMenuStrip();
         m.Items.Add("For 1 hour", null, (_, _) => { _app.PauseContent(TimeSpan.FromHours(1)); RefreshContent(); });
         m.Items.Add("Until I resume or restart", null, (_, _) => { _app.PauseContent(null); RefreshContent(); });
-        m.Closed += (_, _) => m.BeginInvoke(m.Dispose);
+        m.DisposeOnceClosed();
         if (_pauseButton is { } b) m.Show(b, new Point(0, b.Height));
     }
 

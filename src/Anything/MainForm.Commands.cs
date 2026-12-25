@@ -1,6 +1,7 @@
 using Anything.Core;
 using Anything.Core.Phone;
 using Anything.Interop;
+using Anything.Preview.UI;
 
 namespace Anything;
 
@@ -920,7 +921,7 @@ internal sealed partial class MainForm
 
     static void ShowTransient(ContextMenuStrip m, Point screen)
     {
-        m.Closed += (_, _) => m.BeginInvoke(m.Dispose);
+        m.DisposeOnceClosed();
         m.Show(screen);
     }
 

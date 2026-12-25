@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using Anything.Preview.UI;
 using Microsoft.Win32;
 
 namespace Anything;
@@ -485,8 +486,8 @@ internal sealed class ExplorerToolStrip : ToolStrip
             foreach (var row in lent) row.DropDown = null!; // the button's own again: not disposed of with the row
             SetMoreOpen(false);
             if (!MenuShowing) TipsOn();
-            menu.BeginInvoke(menu.Dispose); // once the command chosen has run
         };
+        menu.DisposeOnceClosed();
         SetMoreOpen(true);
         TipsOff(waitForRelease: true);
         menu.Show(this, new Point(OverflowButton.Bounds.Right, OverflowButton.Bounds.Bottom), ToolStripDropDownDirection.BelowLeft);
