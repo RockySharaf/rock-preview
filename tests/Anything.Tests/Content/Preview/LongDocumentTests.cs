@@ -166,7 +166,7 @@ public sealed class LongDocumentTests
         return new PreviewResult("a.rtf", PreviewKind.Document, "RTF") { Rtf = rtf.Append('}').ToString() };
     }
 
-    static IReadOnlyList<(int, int)> Every(string s, string what)
+    internal static IReadOnlyList<(int, int)> Every(string s, string what)
     {
         var found = new List<(int, int)>();
         for (int at = 0; (at = s.IndexOf(what, at, StringComparison.Ordinal)) >= 0; at += what.Length) found.Add((at, what.Length));
@@ -188,19 +188,19 @@ public sealed class LongDocumentTests
         Shows(view, word);
     }
 
-    static void Shows(DocumentView view, string word)
+    internal static void Shows(DocumentView view, string word)
     {
         Assert.Equal(word, view.CurrentHitText);
         var (_, _, _, _, y, height) = view.MatchState;
         Assert.InRange(y, 0, height - 20);
     }
 
-    static void Pump(int ms)
+    internal static void Pump(int ms)
     {
         for (var clock = System.Diagnostics.Stopwatch.StartNew(); clock.ElapsedMilliseconds < ms; Thread.Sleep(1)) Application.DoEvents();
     }
 
-    static int FirstLine(DocumentView view) => (int)SendMessageW(view.Handle, 0x00CE, 0, 0); // EM_GETFIRSTVISIBLELINE
+    internal static int FirstLine(DocumentView view) => (int)SendMessageW(view.Handle, 0x00CE, 0, 0); // EM_GETFIRSTVISIBLELINE
 
     /// <summary>How high the text is as far as RichEdit knows it.</summary>
     static int Height(DocumentView view)
@@ -210,7 +210,7 @@ public sealed class LongDocumentTests
         return info.nMax;
     }
 
-    static void Run(Action<Form, DocumentView> test) => PreviewFixtures.OnWindowThread(() =>
+    internal static void Run(Action<Form, DocumentView> test) => PreviewFixtures.OnWindowThread(() =>
     {
         using var window = new Away { Bounds = new Rectangle(-30_000, -30_000, 700, 600) };
         var view = new DocumentView { Dock = DockStyle.Fill, LayOutMs = 0, MaxWaitMs = 60_000 }; // the window gets its turn after every step

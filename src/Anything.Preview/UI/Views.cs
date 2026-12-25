@@ -268,7 +268,7 @@ internal sealed class DocumentView : RichTextBox
     private const int FirstStep = 4 * 1024, MaxStep = 64 * 1024, StepMs = 20;
     // Matches F3 can visit in one document.
     private const int MaxHits = 100_000;
-    // An RTF file's matches are coloured one by one, each a selection and a format change whose cost grows with the
+    // An RTF file's matches are coloured one by one, each a format change whose cost grows with the
     // document (with UI Automation clients listening, about 18 ms each in a 5 MB file on this PC): so only the matches on
     // screen and the current one are coloured, more as the view scrolls, at most this many in all and per screen. Text
     // built here (Office files) has its matches coloured in the RTF itself, at no cost.
@@ -280,10 +280,9 @@ internal sealed class DocumentView : RichTextBox
     internal static long LastBatchMs;
     /// <summary>How long the last <see cref="Highlight"/> took on the UI thread (diagnostics, PreviewHarness --match).</summary>
     internal static long LastHighlightMs;
-    private const int WM_SETREDRAW = 0x000B, EM_GETEVENTMASK = 0x0400 + 59, EM_SETEVENTMASK = 0x0400 + 69, ENM_REQUESTRESIZE = 0x40000, EM_GETLINECOUNT = 0x00BA, EM_POSFROMCHAR = 0x00D6, EM_CHARFROMPOS = 0x00D7, EM_GETSCROLLPOS = 0x0400 + 221, EM_SETSCROLLPOS = 0x0400 + 222;
-    private const int EM_EXSETSEL = 0x0400 + 55, EM_GETCHARFORMAT = 0x0400 + 58, EM_SETCHARFORMAT = 0x0400 + 68, EM_GETTEXTRANGE = 0x0400 + 75,
-        EM_GETTEXTEX = 0x0400 + 94, EM_GETTEXTLENGTHEX = 0x0400 + 95;
-    private const int SCF_SELECTION = 1, CFM_BACKCOLOR = 0x04000000, CFE_AUTOBACKCOLOR = 0x04000000, CFM_COLOR = 0x40000000;
+    private const int WM_SETREDRAW = 0x000B, EM_SETREADONLY = 0x00CF, EM_GETEVENTMASK = 0x0400 + 59, EM_SETEVENTMASK = 0x0400 + 69, ENM_REQUESTRESIZE = 0x40000, EM_GETLINECOUNT = 0x00BA, EM_POSFROMCHAR = 0x00D6, EM_CHARFROMPOS = 0x00D7, EM_GETSCROLLPOS = 0x0400 + 221, EM_SETSCROLLPOS = 0x0400 + 222;
+    private const int EM_EXGETSEL = 0x0400 + 52, EM_EXSETSEL = 0x0400 + 55, EM_GETTEXTRANGE = 0x0400 + 75, EM_GETTEXTEX = 0x0400 + 94, EM_GETTEXTLENGTHEX = 0x0400 + 95;
+    private const int tomAutoColor = -9999997, tomUndefined = -9999999;
     private const int GT_RAWTEXT = 4, GTL_PRECISE = 2, GTL_NUMCHARS = 8, CP_UNICODE = 1200;
 
     private readonly List<(int Start, int Length)> _hits = new();
@@ -292,6 +291,7 @@ internal sealed class DocumentView : RichTextBox
     private int _pendingScroll = -1;
     private int _placed = -1;      // the character a match scroll put in view, placed again on resize until the user scrolls
     private int _seeking = -1;     // the character to scroll to as soon as the text before it is laid out
+    private CHARRANGE? _selectAgain; // what was selected before the document was loaded again, until it is again
     private int _laidOut, _laidOutFor; // the text is laid out up to here at least, for this width
     private int _step;
     private readonly System.Windows.Forms.Timer _goOn = new() { Interval = 10 }; // comes only when no input waits
@@ -301,7 +301,7 @@ internal sealed class DocumentView : RichTextBox
     private Func<string, IReadOnlyList<(int Start, int Length)>>? _builtWith; // the finder whose matches the built RTF colours
     // Back colours of the ranges coloured one by one, as they were before, in the order saved (put back in reverse, so
     // overlapping ranges end with their first colour); the hits saved and the hits coloured; and whether one couldn't be saved.
-    private readonly List<(int Start, int Length, int Effects, int Color)> _saved = new();
+    private readonly List<(int Start, int Length, int Color)> _saved = new();
     private readonly HashSet<int> _savedHits = new();
     private readonly HashSet<int> _coloured = new();
     private bool _restoreByReload;
@@ -327,6 +327,7 @@ internal sealed class DocumentView : RichTextBox
         {
             _goOn.Stop();
             if (_seeking >= 0) ScrollToChar(_seeking);
+            SelectAgain();
         };
     }
 
@@ -347,6 +348,7 @@ internal sealed class DocumentView : RichTextBox
     {
         ForgetMatches();
         ForgetSaved();
+        _selectAgain = null;
         _text = null;
         _laidOut = 0;
         _blocks = r.Rtf == null ? r.Document ?? Array.Empty<DocBlock>() : null;
@@ -384,6 +386,7 @@ internal sealed class DocumentView : RichTextBox
     {
         ForgetMatches();
         ForgetSaved();
+        _selectAgain = null;
         _text = null;
         _laidOut = 0;
         _shownRtf = null;
@@ -485,13 +488,18 @@ internal sealed class DocumentView : RichTextBox
     public void Highlight(Func<string, IReadOnlyList<(int Start, int Length)>>? find, string? anchorLine = null)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        try { HighlightCore(find, anchorLine); }
+        try
+        {
+            HighlightCore(find, anchorLine);
+            SelectAgain();
+        }
         finally { LastHighlightMs = clock.ElapsedMilliseconds; }
     }
 
     private void HighlightCore(Func<string, IReadOnlyList<(int Start, int Length)>>? find, string? anchorLine)
     {
         if (!IsHandleCreated) _ = Handle;
+        var selected = _selectAgain ?? Selected();
         bool reloaded = false;
         if (_blocks != null && !ReferenceEquals(find, _builtWith))
         {
@@ -507,6 +515,7 @@ internal sealed class DocumentView : RichTextBox
         // The colours of the last matches go back to what they were (a reload already did that).
         if (reloaded) ForgetSaved();
         else Restore();
+        _selectAgain = selected.cpMin < selected.cpMax && selected != Selected() ? selected : null; // loaded again, nothing is
         ForgetMatches();
         if (find == null) return;
         // Positions in RichEdit's own text are what Select takes; RichTextBox.Text leaves out table delimiters.
@@ -598,12 +607,7 @@ internal sealed class DocumentView : RichTextBox
                 }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException) { }
             }
-            WithoutRedraw(() =>
-            {
-                SelectAll();
-                SelectionBackColor = BackColor;
-                _laidOut = 0;
-            });
+            WithoutRedraw(() => SetBack(0, TextLength, tomAutoColor));
             return;
         }
         if (_saved.Count > 0)
@@ -613,7 +617,7 @@ internal sealed class DocumentView : RichTextBox
                 for (int i = _saved.Count - 1; i >= 0; i--)
                 {
                     var s = _saved[i];
-                    SetBack(s.Start, s.Length, s.Effects, s.Color);
+                    SetBack(s.Start, s.Length, s.Color);
                 }
             });
         }
@@ -680,9 +684,9 @@ internal sealed class DocumentView : RichTextBox
         if (_blocks != null && PreviewColors.Now.MatchText is { } onMatch)
         {
             _restoreByReload = true;
-            SetBack(start, length, 0, ColorTranslator.ToWin32(color), ColorTranslator.ToWin32(onMatch));
+            SetBack(start, length, ColorTranslator.ToWin32(color), ColorTranslator.ToWin32(onMatch));
         }
-        else SetBack(start, length, 0, ColorTranslator.ToWin32(color));
+        else SetBack(start, length, ColorTranslator.ToWin32(color));
     }
 
     /// <summary>Saves the back colours of one match's characters (its runs, when they differ), once per match.</summary>
@@ -703,10 +707,10 @@ internal sealed class DocumentView : RichTextBox
                 return;
             }
             var (s, l) = todo.Pop();
-            var cf = GetFormat(s, l);
-            if ((cf.dwMask & CFM_BACKCOLOR) != 0 || l == 1)
+            int color = GetBack(s, l);
+            if (color != tomUndefined || l == 1)
             {
-                _saved.Add((s, l, cf.dwEffects & CFE_AUTOBACKCOLOR, cf.crBackColor));
+                _saved.Add((s, l, color));
                 continue;
             }
             // Not one colour over the range: its halves, the first one on top.
@@ -716,37 +720,62 @@ internal sealed class DocumentView : RichTextBox
         }
     }
 
-    /// <summary>Selects a range by character position (EM_EXSETSEL), with no check against the text length.</summary>
-    private void SelectRange(int start, int length)
+    private CHARRANGE Selected()
     {
-        var range = new CHARRANGE { cpMin = start, cpMax = start + length };
-        SendMessage(Handle, EM_EXSETSEL, IntPtr.Zero, ref range);
-    }
-
-    private CHARFORMAT2W GetFormat(int start, int length)
-    {
-        SelectRange(start, length);
-        var cf = new CHARFORMAT2W { cbSize = Marshal.SizeOf<CHARFORMAT2W>(), szFaceName = "" };
-        SendMessage(Handle, EM_GETCHARFORMAT, (IntPtr)SCF_SELECTION, ref cf);
-        return cf;
+        var range = new CHARRANGE();
+        SendMessage(Handle, EM_EXGETSEL, IntPtr.Zero, ref range);
+        return range;
     }
 
     /// <summary>
-    /// Sets the back colour of a range: automatic (the window's) when effects has CFE_AUTOBACKCOLOR, else the colour;
-    /// with <paramref name="text"/>, the text colour too.
+    /// Selects what was selected before the document was loaded again, once the text up to there is laid out: RichEdit does that first
+    /// in any case, and the window waits. The match goes before it.
     /// </summary>
-    private void SetBack(int start, int length, int effects, int color, int? text = null)
+    private void SelectAgain()
+    {
+        if (_seeking >= 0 || _selectAgain is not { } range) return;
+        if (!LaidOut(range.cpMax))
+        {
+            _goOn.Start();
+            return;
+        }
+        _selectAgain = null;
+        WithoutRedraw(() => SendMessage(Handle, EM_EXSETSEL, IntPtr.Zero, ref range));
+    }
+
+    /// <summary>The back colour of a range: tomAutoColor when it is the window's, tomUndefined when there are several.</summary>
+    private int GetBack(int start, int length)
+    {
+        int color = tomUndefined;
+        WithFont(start, length, font => font.GetBackColor(out color));
+        return color;
+    }
+
+    /// <summary>Sets the back colour of a range (tomAutoColor: the window's), with <paramref name="text"/> the text colour too.</summary>
+    private void SetBack(int start, int length, int color, int? text = null)
     {
         _changes++;
         _laidOut = Math.Min(_laidOut, start);
-        SelectRange(start, length);
-        var cf = new CHARFORMAT2W { cbSize = Marshal.SizeOf<CHARFORMAT2W>(), dwMask = CFM_BACKCOLOR, dwEffects = effects, crBackColor = color, szFaceName = "" };
-        if (text is { } ink)
+        WithFont(start, length, font =>
         {
-            cf.dwMask |= CFM_COLOR;
-            cf.crTextColor = ink;
+            font.SetBackColor(color);
+            if (text is { } ink) font.SetForeColor(ink);
+        });
+    }
+
+    /// <summary>
+    /// The format of a range, by RichEdit's object model: its messages only know the format of what is selected, and the selection is
+    /// the user's. Nor would it do to put that back each time: for a selection far down, RichEdit lays out all the text before it.
+    /// </summary>
+    private void WithFont(int start, int length, Action<ITextFont> use)
+    {
+        if (TextDocument() is not { } tom || tom.Range(start, start + length, out var range) != 0) return;
+        if (range.GetFont(out var font) == 0)
+        {
+            use(font);
+            Marshal.ReleaseComObject(font);
         }
-        SendMessage(Handle, EM_SETCHARFORMAT, (IntPtr)SCF_SELECTION, ref cf);
+        Marshal.ReleaseComObject(range);
     }
 
     /// <summary>
@@ -784,7 +813,7 @@ internal sealed class DocumentView : RichTextBox
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct CHARRANGE { public int cpMin, cpMax; }
+    private record struct CHARRANGE { public int cpMin, cpMax; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct TEXTRANGE { public CHARRANGE chrg; public IntPtr lpstrText; }
@@ -795,27 +824,11 @@ internal sealed class DocumentView : RichTextBox
     [StructLayout(LayoutKind.Sequential)]
     private struct GETTEXTEX { public int cb, flags, codepage; public IntPtr lpDefaultChar, lpUsedDefChar; }
 
-    /// <summary>richedit.h CHARFORMAT2W (116 bytes).</summary>
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct CHARFORMAT2W
-    {
-        public int cbSize, dwMask, dwEffects, yHeight, yOffset, crTextColor;
-        public byte bCharSet, bPitchAndFamily;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szFaceName;
-        public short wWeight, sSpacing;
-        public int crBackColor, lcid, dwReserved;
-        public short sStyle, wKerning;
-        public byte bUnderlineType, bAnimation, bRevAuthor, bUnderlineColor;
-    }
-
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref CHARRANGE lParam);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref TEXTRANGE lParam);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref CHARFORMAT2W lParam);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, ref GETTEXTLENGTHEX wParam, IntPtr lParam);
@@ -824,7 +837,7 @@ internal sealed class DocumentView : RichTextBox
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, ref GETTEXTEX wParam, [Out] char[] lParam);
 
     /// <summary>
-    /// Runs a batch of selections and format changes without painting or scrolling, then shows the result once; the
+    /// Runs a batch of format changes without painting or scrolling, then shows the result once; the
     /// time it took per colour change is what putting colours back is reckoned at (against loading the document again).
     /// </summary>
     private void WithoutRedraw(Action change)
@@ -835,17 +848,15 @@ internal sealed class DocumentView : RichTextBox
         SendMessage(Handle, EM_GETSCROLLPOS, IntPtr.Zero, ref scroll);
         SendMessage(Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
         var mask = SendMessage(Handle, EM_SETEVENTMASK, IntPtr.Zero, IntPtr.Zero);
+        SendMessage(Handle, EM_SETREADONLY, IntPtr.Zero, IntPtr.Zero); // or its object model refuses the changes
         var tom = TextDocument();
         int frozen = 0;
         tom?.Freeze(out frozen);
-        try
-        {
-            change();
-            Select(0, 0);
-        }
+        try { change(); }
         finally
         {
             tom?.Unfreeze(out frozen);
+            SendMessage(Handle, EM_SETREADONLY, (IntPtr)1, IntPtr.Zero);
             SendMessage(Handle, EM_SETSCROLLPOS, IntPtr.Zero, ref scroll);
             SendMessage(Handle, EM_SETEVENTMASK, IntPtr.Zero, mask);
             SendMessage(Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
@@ -963,6 +974,7 @@ internal sealed class DocumentView : RichTextBox
         // The user scrolls, clicks or types: leave the view where they put it (and colour the matches it brings).
         bool user = m.Msg is 0x0115 /* WM_VSCROLL */ or 0x020A /* WM_MOUSEWHEEL */ or 0x0201 /* WM_LBUTTONDOWN */ or 0x0100 /* WM_KEYDOWN */;
         if (user) _placed = _seeking = -1;
+        if (m.Msg is 0x0201 or 0x0100) _selectAgain = null; // a click or a key goes on from another place
         base.WndProc(ref m);
         if (user) QueueColourVisible();
     }
@@ -1022,7 +1034,7 @@ internal sealed class DocumentView : RichTextBox
     }
 
     /// <summary>
-    /// RichEdit's text object model (Freeze/Unfreeze): format changes made while it is frozen cost about a fifth as much
+    /// RichEdit's text object model. Format changes made while it is frozen cost about a fifth as much
     /// (2,000 one by one: 2.8 s instead of 14 s on this PC). Null when it isn't available.
     /// </summary>
     private ITextDocument? TextDocument()
@@ -1039,7 +1051,7 @@ internal sealed class DocumentView : RichTextBox
         return _tom;
     }
 
-    /// <summary>The start of TOM's ITextDocument, up to Unfreeze (tom.h order).</summary>
+    /// <summary>The start of TOM's ITextDocument, up to Range (tom.h order).</summary>
     [ComImport, Guid("8CC497C0-A1DF-11CE-8098-00AA0047BE5D"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     private interface ITextDocument
     {
@@ -1056,6 +1068,25 @@ internal sealed class DocumentView : RichTextBox
         [PreserveSig] int Save(IntPtr var, int flags, int codePage);
         [PreserveSig] int Freeze(out int count);
         [PreserveSig] int Unfreeze(out int count);
+        void _VtblGap1_4(); // BeginEditCollection to Redo
+        [PreserveSig] int Range(int start, int end, out ITextRange range);
+    }
+
+    [ComImport, Guid("8CC497C2-A1DF-11CE-8098-00AA0047BE5D"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface ITextRange
+    {
+        void _VtblGap1_11(); // GetText to SetEnd
+        [PreserveSig] int GetFont(out ITextFont font);
+    }
+
+    [ComImport, Guid("8CC497C3-A1DF-11CE-8098-00AA0047BE5D"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface ITextFont
+    {
+        void _VtblGap1_11(); // GetDuplicate to SetAnimation
+        [PreserveSig] int GetBackColor(out int color);
+        [PreserveSig] int SetBackColor(int color);
+        void _VtblGap2_5(); // GetBold to GetForeColor
+        [PreserveSig] int SetForeColor(int color);
     }
 
     [DllImport("user32.dll")]
